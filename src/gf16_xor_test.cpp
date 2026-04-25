@@ -148,6 +148,8 @@ bool test_program_interpreter_matches_reference() {
 
   gf16_xor_aarch64_program setProgram{};
   gf16_xor_aarch64_program applyProgram{};
+  gf16_xor_aarch64_certificate setCertificate{};
+  gf16_xor_aarch64_certificate applyCertificate{};
   unsigned setOps = gf16_xor_aarch64_build_program_set(0x1234u, &setProgram);
   unsigned applyOps = gf16_xor_aarch64_build_program_apply(0x1234u, &applyProgram);
   if (!require(setOps == setProgram.opCount, "set program builder should report the stored op count")) return false;
@@ -162,19 +164,35 @@ bool test_program_interpreter_matches_reference() {
     if (!require(applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR2,
                  "apply program should currently use XOR2 only")) return false;
   }
+  gf16_xor_aarch64_encode_program(&setProgram, &setCertificate);
+  gf16_xor_aarch64_encode_program(&applyProgram, &applyCertificate);
+  if (!require(setCertificate.opCount == setProgram.opCount, "set certificate should preserve op count")) return false;
+  if (!require(applyCertificate.opCount == applyProgram.opCount, "apply certificate should preserve op count")) return false;
 
   gf16_xor_aarch64_execute_program_set(&setProgram, preparedSet.data(), preparedSrc.data());
   gf16_xor_aarch64_execute_program_apply(&applyProgram, preparedApply.data(), preparedSrc.data());
+  auto preparedSetCert = dstBytes;
+  auto preparedApplyCert = dstBytes;
+  gf16_xor_prepare_aarch64(preparedSetCert.data(), dstBytes.data(), preparedSetCert.size());
+  gf16_xor_prepare_aarch64(preparedApplyCert.data(), dstBytes.data(), preparedApplyCert.size());
+  gf16_xor_aarch64_execute_certificate_set(&setCertificate, preparedSetCert.data(), preparedSrc.data());
+  gf16_xor_aarch64_execute_certificate_apply(&applyCertificate, preparedApplyCert.data(), preparedSrc.data());
   gf16_xor_finish_aarch64(preparedSet.data(), preparedSet.size());
   gf16_xor_finish_aarch64(preparedApply.data(), preparedApply.size());
+  gf16_xor_finish_aarch64(preparedSetCert.data(), preparedSetCert.size());
+  gf16_xor_finish_aarch64(preparedApplyCert.data(), preparedApplyCert.size());
 
   auto* setWords = reinterpret_cast<const uint16_t*>(preparedSet.data());
   auto* applyWords = reinterpret_cast<const uint16_t*>(preparedApply.data());
+  auto* setCertWords = reinterpret_cast<const uint16_t*>(preparedSetCert.data());
+  auto* applyCertWords = reinterpret_cast<const uint16_t*>(preparedApplyCert.data());
   for (size_t i = 0; i < kWords; i++) {
     uint16_t expectedSet = gf16_mul_ref(srcWords[i], 0x1234u);
     uint16_t expectedApply = static_cast<uint16_t>(dstWords[i] ^ expectedSet);
     if (!require(setWords[i] == expectedSet, "interpreted SET program mismatch")) return false;
     if (!require(applyWords[i] == expectedApply, "interpreted APPLY program mismatch")) return false;
+    if (!require(setCertWords[i] == expectedSet, "encoded SET certificate mismatch")) return false;
+    if (!require(applyCertWords[i] == expectedApply, "encoded APPLY certificate mismatch")) return false;
   }
 
   gf16_xor_aarch64_program zeroProgram{};
