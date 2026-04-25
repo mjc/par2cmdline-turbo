@@ -20,6 +20,16 @@ struct gf16_xor_aarch64_scratch {
 	uint16_t polynomial;
 };
 
+struct gf16_xor_aarch64_mutscratch {
+	uint16_t coefficient;
+	uint8_t mode;
+	uint8_t valid;
+	gf16_xor_aarch64_program program;
+};
+
+#define GF16_XOR_AARCH64_MODE_SET 1
+#define GF16_XOR_AARCH64_MODE_APPLY 2
+
 typedef struct {
 	uint64_t lo;
 	uint64_t hi;
@@ -141,6 +151,29 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_program(
 		}
 	}
 	gf16_xor_aarch64_store_regs(dst, regs);
+}
+
+static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_program* gf16_xor_aarch64_get_program(
+	void *HEDLEY_RESTRICT mutScratch, uint16_t coefficient, uint8_t mode, gf16_xor_aarch64_program* localProgram
+) {
+	if(mutScratch) {
+		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)mutScratch;
+		if(!cache->valid || cache->coefficient != coefficient || cache->mode != mode) {
+			cache->coefficient = coefficient;
+			cache->mode = mode;
+			cache->valid = 1;
+			if(mode == GF16_XOR_AARCH64_MODE_SET)
+				gf16_xor_aarch64_build_program_set(coefficient, &cache->program);
+			else
+				gf16_xor_aarch64_build_program_apply(coefficient, &cache->program);
+		}
+		return &cache->program;
+	}
+	if(mode == GF16_XOR_AARCH64_MODE_SET)
+		gf16_xor_aarch64_build_program_set(coefficient, localProgram);
+	else
+		gf16_xor_aarch64_build_program_apply(coefficient, localProgram);
+	return localProgram;
 }
 
 void gf16_xor_aarch64_execute_program_set(const gf16_xor_aarch64_program* program, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
@@ -289,40 +322,51 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 #ifdef PARPAR_INVERT_SUPPORT
 void gf16_xor_jit_mul_aarch64(const void *HEDLEY_RESTRICT scratch, void* dst, const void* src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) {
 	UNUSED(scratch);
-	UNUSED(mutScratch);
 	if(coefficient == 0) {
 		memset(dst, 0, len);
 		return;
 	}
-	gf16_xor_aarch64_program program;
-	gf16_xor_aarch64_build_program_set(coefficient, &program);
+	gf16_xor_aarch64_program localProgram;
+	const gf16_xor_aarch64_program* program = gf16_xor_aarch64_get_program(mutScratch, coefficient, GF16_XOR_AARCH64_MODE_SET, &localProgram);
 	uint8_t* out = (uint8_t*)dst + len;
 	const uint8_t* in = (const uint8_t*)src + len;
 	if(dst == src) {
 		uint8_t tmp[GF16_XOR_AARCH64_STRIDE];
 		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
-			gf16_xor_aarch64_execute_program_set(&program, tmp, in + ptr);
+			gf16_xor_aarch64_execute_program_set(program, tmp, in + ptr);
 			memcpy(out + ptr, tmp, sizeof(tmp));
 		}
 	} else {
 		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE)
-			gf16_xor_aarch64_execute_program_set(&program, out + ptr, in + ptr);
+			gf16_xor_aarch64_execute_program_set(program, out + ptr, in + ptr);
 	}
 }
 #endif
 
 void gf16_xor_jit_muladd_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) {
-	UNUSED(mutScratch);
+	UNUSED(scratch);
 	if(coefficient == 0)
 		return;
-	gf16_muladd_single(scratch, &gf16_xor_muladd_x_aarch64, dst, src, len, coefficient);
+	gf16_xor_aarch64_program localProgram;
+	const gf16_xor_aarch64_program* program = gf16_xor_aarch64_get_program(mutScratch, coefficient, GF16_XOR_AARCH64_MODE_APPLY, &localProgram);
+	uint8_t* out = (uint8_t*)dst + len;
+	const uint8_t* in = (const uint8_t*)src + len;
+	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE)
+		gf16_xor_aarch64_execute_program_apply(program, out + ptr, in + ptr);
 }
 
 void gf16_xor_jit_muladd_prefetch_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch, const void *HEDLEY_RESTRICT prefetch) {
-	UNUSED(mutScratch);
+	UNUSED(scratch);
 	if(coefficient == 0)
 		return;
-	gf16_muladd_prefetch_single(scratch, &gf16_xor_muladd_x_aarch64, dst, src, len, coefficient, prefetch);
+	if(prefetch)
+		__builtin_prefetch(prefetch, 0, 2);
+	gf16_xor_aarch64_program localProgram;
+	const gf16_xor_aarch64_program* program = gf16_xor_aarch64_get_program(mutScratch, coefficient, GF16_XOR_AARCH64_MODE_APPLY, &localProgram);
+	uint8_t* out = (uint8_t*)dst + len;
+	const uint8_t* in = (const uint8_t*)src + len;
+	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE)
+		gf16_xor_aarch64_execute_program_apply(program, out + ptr, in + ptr);
 }
 
 #if defined(PARPAR_INVERT_SUPPORT)
@@ -348,7 +392,10 @@ void* gf16_xor_jit_init_aarch64(int polynomial, int jitOptStrat) {
 }
 
 void* gf16_xor_jit_init_mut_aarch64() {
-	return NULL;
+	struct gf16_xor_aarch64_mutscratch* ret;
+	ALIGN_ALLOC(ret, sizeof(*ret), 16);
+	memset(ret, 0, sizeof(*ret));
+	return ret;
 }
 
 #else

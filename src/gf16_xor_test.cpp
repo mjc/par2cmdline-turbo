@@ -422,6 +422,7 @@ bool test_galois16mul_aarch64_method() {
   gf.prepare(preparedDst.data(), dstBytes.data(), preparedDst.size());
 
   void* mutScratch = gf.mutScratch_alloc();
+  if (!require(mutScratch != nullptr, "AArch64 XOR-JIT should allocate mutable scratch")) return false;
   gf.mul_add(preparedDst.data(), preparedSrc.data(), preparedDst.size(), 0x2345u, mutScratch);
   gf.mutScratch_free(mutScratch);
   gf.finish(preparedDst.data(), preparedDst.size());
