@@ -173,12 +173,20 @@ bool test_program_interpreter_matches_reference() {
   gf16_xor_aarch64_program applyProgram{};
   gf16_xor_aarch64_certificate setCertificate{};
   gf16_xor_aarch64_certificate applyCertificate{};
+  gf16_xor_aarch64_certificate setDirectCertificate{};
+  gf16_xor_aarch64_certificate applyDirectCertificate{};
   unsigned setOps = gf16_xor_aarch64_build_program_set(0x1234u, &setProgram);
   unsigned applyOps = gf16_xor_aarch64_build_program_apply(0x1234u, &applyProgram);
+  unsigned setDirectOps = gf16_xor_aarch64_build_certificate_set(0x1234u, &setDirectCertificate);
+  unsigned applyDirectOps = gf16_xor_aarch64_build_certificate_apply(0x1234u, &applyDirectCertificate);
   if (!require(setOps == setProgram.opCount, "set program builder should report the stored op count")) return false;
   if (!require(applyOps == applyProgram.opCount, "apply program builder should report the stored op count")) return false;
+  if (!require(setDirectOps == setDirectCertificate.opCount, "direct set certificate builder should report the stored op count")) return false;
+  if (!require(applyDirectOps == applyDirectCertificate.opCount, "direct apply certificate builder should report the stored op count")) return false;
   if (!require(setOps <= GF16_XOR_AARCH64_MAX_OPS, "set program exceeds max op count")) return false;
   if (!require(applyOps <= GF16_XOR_AARCH64_MAX_OPS, "apply program exceeds max op count")) return false;
+  if (!require(setDirectOps == setOps, "direct set certificate op count should match encoded program")) return false;
+  if (!require(applyDirectOps == applyOps, "direct apply certificate op count should match encoded program")) return false;
   for (unsigned i = 0; i < setOps; i++) {
     if (!require(setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_MOV || setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR2,
                  "set program should currently use MOV/XOR2 only")) return false;
@@ -191,24 +199,40 @@ bool test_program_interpreter_matches_reference() {
   gf16_xor_aarch64_encode_program(&applyProgram, &applyCertificate);
   if (!require(setCertificate.opCount == setProgram.opCount, "set certificate should preserve op count")) return false;
   if (!require(applyCertificate.opCount == applyProgram.opCount, "apply certificate should preserve op count")) return false;
+  for (unsigned i = 0; i < setOps; i++) {
+    if (!require(setDirectCertificate.ops[i] == setCertificate.ops[i], "direct set certificate should match encoded program")) return false;
+  }
+  for (unsigned i = 0; i < applyOps; i++) {
+    if (!require(applyDirectCertificate.ops[i] == applyCertificate.ops[i], "direct apply certificate should match encoded program")) return false;
+  }
 
   gf16_xor_aarch64_execute_program_set(&setProgram, preparedSet.data(), preparedSrc.data());
   gf16_xor_aarch64_execute_program_apply(&applyProgram, preparedApply.data(), preparedSrc.data());
   auto preparedSetCert = dstBytes;
   auto preparedApplyCert = dstBytes;
+  auto preparedSetDirectCert = dstBytes;
+  auto preparedApplyDirectCert = dstBytes;
   gf16_xor_prepare_aarch64(preparedSetCert.data(), dstBytes.data(), preparedSetCert.size());
   gf16_xor_prepare_aarch64(preparedApplyCert.data(), dstBytes.data(), preparedApplyCert.size());
+  gf16_xor_prepare_aarch64(preparedSetDirectCert.data(), dstBytes.data(), preparedSetDirectCert.size());
+  gf16_xor_prepare_aarch64(preparedApplyDirectCert.data(), dstBytes.data(), preparedApplyDirectCert.size());
   gf16_xor_aarch64_execute_certificate_set(&setCertificate, preparedSetCert.data(), preparedSrc.data());
   gf16_xor_aarch64_execute_certificate_apply(&applyCertificate, preparedApplyCert.data(), preparedSrc.data());
+  gf16_xor_aarch64_execute_certificate_set(&setDirectCertificate, preparedSetDirectCert.data(), preparedSrc.data());
+  gf16_xor_aarch64_execute_certificate_apply(&applyDirectCertificate, preparedApplyDirectCert.data(), preparedSrc.data());
   gf16_xor_finish_aarch64(preparedSet.data(), preparedSet.size());
   gf16_xor_finish_aarch64(preparedApply.data(), preparedApply.size());
   gf16_xor_finish_aarch64(preparedSetCert.data(), preparedSetCert.size());
   gf16_xor_finish_aarch64(preparedApplyCert.data(), preparedApplyCert.size());
+  gf16_xor_finish_aarch64(preparedSetDirectCert.data(), preparedSetDirectCert.size());
+  gf16_xor_finish_aarch64(preparedApplyDirectCert.data(), preparedApplyDirectCert.size());
 
   auto* setWords = reinterpret_cast<const uint16_t*>(preparedSet.data());
   auto* applyWords = reinterpret_cast<const uint16_t*>(preparedApply.data());
   auto* setCertWords = reinterpret_cast<const uint16_t*>(preparedSetCert.data());
   auto* applyCertWords = reinterpret_cast<const uint16_t*>(preparedApplyCert.data());
+  auto* setDirectCertWords = reinterpret_cast<const uint16_t*>(preparedSetDirectCert.data());
+  auto* applyDirectCertWords = reinterpret_cast<const uint16_t*>(preparedApplyDirectCert.data());
   for (size_t i = 0; i < kWords; i++) {
     uint16_t expectedSet = gf16_mul_ref(srcWords[i], 0x1234u);
     uint16_t expectedApply = static_cast<uint16_t>(dstWords[i] ^ expectedSet);
@@ -216,11 +240,16 @@ bool test_program_interpreter_matches_reference() {
     if (!require(applyWords[i] == expectedApply, "interpreted APPLY program mismatch")) return false;
     if (!require(setCertWords[i] == expectedSet, "encoded SET certificate mismatch")) return false;
     if (!require(applyCertWords[i] == expectedApply, "encoded APPLY certificate mismatch")) return false;
+    if (!require(setDirectCertWords[i] == expectedSet, "direct SET certificate mismatch")) return false;
+    if (!require(applyDirectCertWords[i] == expectedApply, "direct APPLY certificate mismatch")) return false;
   }
 
   gf16_xor_aarch64_program zeroProgram{};
+  gf16_xor_aarch64_certificate zeroCertificate{};
   if (!require(gf16_xor_aarch64_build_program_set(0, &zeroProgram) == 0, "zero SET coefficient should build an empty program")) return false;
   if (!require(gf16_xor_aarch64_build_program_apply(0, &zeroProgram) == 0, "zero APPLY coefficient should build an empty program")) return false;
+  if (!require(gf16_xor_aarch64_build_certificate_set(0, &zeroCertificate) == 0, "zero SET coefficient should build an empty certificate")) return false;
+  if (!require(gf16_xor_aarch64_build_certificate_apply(0, &zeroCertificate) == 0, "zero APPLY coefficient should build an empty certificate")) return false;
   return true;
 #else
   return true;
