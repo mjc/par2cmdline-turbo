@@ -35,7 +35,7 @@ typedef struct {
 	uint64_t hi;
 } gf16_xor_aarch64_vec;
 
-void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]) {
+void gf16_xor_aarch64_calc_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]) {
 	for(int i=0; i<GF16_XOR_AARCH64_LANES; i++)
 		masks[i] = 0;
 	
@@ -48,6 +48,10 @@ void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_
 		}
 		col = GF16_MULTBY_TWO(col);
 	}
+}
+
+void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]) {
+	memcpy(masks, gf16_xor_aarch64_generated_masks[coefficient], sizeof(uint16_t) * GF16_XOR_AARCH64_LANES);
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit(

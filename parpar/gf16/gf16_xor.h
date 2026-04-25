@@ -52,6 +52,9 @@ typedef struct {
 	uint32_t ops[GF16_XOR_AARCH64_MAX_OPS];
 } gf16_xor_aarch64_certificate;
 
+extern const uint16_t gf16_xor_aarch64_generated_masks[65536][GF16_XOR_AARCH64_LANES];
+
+void gf16_xor_aarch64_calc_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]);
 void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]);
 unsigned gf16_xor_aarch64_build_program_set(uint16_t coefficient, gf16_xor_aarch64_program* program);
 unsigned gf16_xor_aarch64_build_program_apply(uint16_t coefficient, gf16_xor_aarch64_program* program);

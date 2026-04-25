@@ -92,7 +92,12 @@ bool test_dependency_builder() {
   const uint16_t coeffs[] = {0x0u, 0x1u, 0x2u, 0x31u, 0x1234u, 0xbadu, 0xffffu};
   for (uint16_t coeff : coeffs) {
     uint16_t masks[GF16_XOR_AARCH64_LANES];
+    uint16_t calcMasks[GF16_XOR_AARCH64_LANES];
     gf16_xor_aarch64_build_masks(coeff, masks);
+    gf16_xor_aarch64_calc_masks(coeff, calcMasks);
+    for (unsigned lane = 0; lane < GF16_XOR_AARCH64_LANES; lane++) {
+      if (!require(masks[lane] == calcMasks[lane], "generated masks should match the scalar dependency builder")) return false;
+    }
     for (unsigned inBit = 0; inBit < 16; inBit++) {
       unsigned srcLane = 15 - inBit;
       uint16_t product = gf16_mul_ref(static_cast<uint16_t>(1u << inBit), coeff);
@@ -101,6 +106,24 @@ bool test_dependency_builder() {
         unsigned actual = (masks[dstLane] >> srcLane) & 1u;
         unsigned expected = (product >> outBit) & 1u;
         if (!require(actual == expected, "dependency builder produced the wrong bit matrix")) return false;
+      }
+    }
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_generated_mask_table() {
+#if defined(__aarch64__)
+  for (unsigned coeff = 0; coeff < 65536; coeff++) {
+    uint16_t calcMasks[GF16_XOR_AARCH64_LANES];
+    gf16_xor_aarch64_calc_masks(static_cast<uint16_t>(coeff), calcMasks);
+    for (unsigned lane = 0; lane < GF16_XOR_AARCH64_LANES; lane++) {
+      if (!require(gf16_xor_aarch64_generated_masks[coeff][lane] == calcMasks[lane],
+                   "generated mask table entry mismatch")) {
+        return false;
       }
     }
   }
@@ -623,6 +646,7 @@ int main() {
   if (!test_prepare_finish_roundtrip()) return 1;
   if (!test_lane_order()) return 1;
   if (!test_dependency_builder()) return 1;
+  if (!test_generated_mask_table()) return 1;
   if (!test_replace_word()) return 1;
   if (!test_program_interpreter_matches_reference()) return 1;
   if (!test_mul_matches_reference()) return 1;
