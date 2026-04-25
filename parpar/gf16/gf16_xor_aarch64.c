@@ -180,16 +180,16 @@ static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_subs_imm(unsigned rd,
 	return 0xF1000000u | ((imm12 & 0xfffu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
 }
 
-static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_ldr64(unsigned rt, unsigned rn, unsigned offsetBytes) {
-	return 0xF9400000u | (((offsetBytes >> 3) & 0xfffu) << 10) | ((rn & 31u) << 5) | (rt & 31u);
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_ldrq(unsigned vt, unsigned rn, unsigned offsetBytes) {
+	return 0x3DC00000u | (((offsetBytes >> 4) & 0xfffu) << 10) | ((rn & 31u) << 5) | (vt & 31u);
 }
 
-static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_str64(unsigned rt, unsigned rn, unsigned offsetBytes) {
-	return 0xF9000000u | (((offsetBytes >> 3) & 0xfffu) << 10) | ((rn & 31u) << 5) | (rt & 31u);
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_strq(unsigned vt, unsigned rn, unsigned offsetBytes) {
+	return 0x3D800000u | (((offsetBytes >> 4) & 0xfffu) << 10) | ((rn & 31u) << 5) | (vt & 31u);
 }
 
-static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_eor64(unsigned rd, unsigned rn, unsigned rm) {
-	return 0xCA000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_eor16b(unsigned vd, unsigned vn, unsigned vm) {
+	return 0x6E201C00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u);
 }
 
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_b_cond(int32_t wordOffset, unsigned cond) {
@@ -197,7 +197,7 @@ static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_b_cond(int32_t wordOf
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_load_logical(
-	uint32_t** code, uint8_t logicalReg, unsigned loReg, unsigned hiReg
+	uint32_t** code, uint8_t logicalReg, unsigned vecReg
 ) {
 	unsigned baseReg;
 	unsigned offset;
@@ -208,16 +208,14 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_load_logical(
 		baseReg = 1;
 		offset = (unsigned)(logicalReg - 16) * GF16_XOR_AARCH64_WIDTH;
 	}
-	write32((*code)++, gf16_xor_aarch64_emit_ldr64(loReg, baseReg, offset));
-	write32((*code)++, gf16_xor_aarch64_emit_ldr64(hiReg, baseReg, offset + 8));
+	write32((*code)++, gf16_xor_aarch64_emit_ldrq(vecReg, baseReg, offset));
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_store_lane(
-	uint32_t** code, uint8_t lane, unsigned loReg, unsigned hiReg
+	uint32_t** code, uint8_t lane, unsigned vecReg
 ) {
 	unsigned offset = lane * GF16_XOR_AARCH64_WIDTH;
-	write32((*code)++, gf16_xor_aarch64_emit_str64(loReg, 0, offset));
-	write32((*code)++, gf16_xor_aarch64_emit_str64(hiReg, 0, offset + 8));
+	write32((*code)++, gf16_xor_aarch64_emit_strq(vecReg, 0, offset));
 }
 #endif
 
@@ -424,10 +422,10 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 		gf16_xor_aarch64_op op = gf16_xor_aarch64_unpack_op(cache->certificate.ops[i]);
 		switch(op.kind) {
 			case GF16_XOR_AARCH64_OP_MOV:
-				words += 4;
+				words += 2;
 			break;
 			case GF16_XOR_AARCH64_OP_XOR2:
-				words += 8;
+				words += 4;
 			break;
 			default:
 				cache->jitFn = NULL;
@@ -445,15 +443,14 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 		gf16_xor_aarch64_op op = gf16_xor_aarch64_unpack_op(cache->certificate.ops[i]);
 		switch(op.kind) {
 			case GF16_XOR_AARCH64_OP_MOV:
-				gf16_xor_aarch64_emit_load_logical(&code, op.src1, 9, 10);
-				gf16_xor_aarch64_emit_store_lane(&code, op.dst, 9, 10);
+				gf16_xor_aarch64_emit_load_logical(&code, op.src1, 0);
+				gf16_xor_aarch64_emit_store_lane(&code, op.dst, 0);
 			break;
 			case GF16_XOR_AARCH64_OP_XOR2:
-				gf16_xor_aarch64_emit_load_logical(&code, op.src1, 9, 10);
-				gf16_xor_aarch64_emit_load_logical(&code, op.src2, 11, 12);
-				write32(code++, gf16_xor_aarch64_emit_eor64(9, 9, 11));
-				write32(code++, gf16_xor_aarch64_emit_eor64(10, 10, 12));
-				gf16_xor_aarch64_emit_store_lane(&code, op.dst, 9, 10);
+				gf16_xor_aarch64_emit_load_logical(&code, op.src1, 0);
+				gf16_xor_aarch64_emit_load_logical(&code, op.src2, 1);
+				write32(code++, gf16_xor_aarch64_emit_eor16b(0, 0, 1));
+				gf16_xor_aarch64_emit_store_lane(&code, op.dst, 0);
 			break;
 			default:
 				gf16_xor_aarch64_jit_write_end(cache->jitPage, 0);
