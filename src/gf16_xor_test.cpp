@@ -76,6 +76,29 @@ bool test_lane_order() {
 #endif
 }
 
+bool test_dependency_builder() {
+#if defined(__aarch64__)
+  const uint16_t coeffs[] = {0x0u, 0x1u, 0x2u, 0x31u, 0x1234u, 0xbadu, 0xffffu};
+  for (uint16_t coeff : coeffs) {
+    uint16_t masks[GF16_XOR_AARCH64_LANES];
+    gf16_xor_aarch64_build_masks(coeff, masks);
+    for (unsigned inBit = 0; inBit < 16; inBit++) {
+      unsigned srcLane = 15 - inBit;
+      uint16_t product = gf16_mul_ref(static_cast<uint16_t>(1u << inBit), coeff);
+      for (unsigned outBit = 0; outBit < 16; outBit++) {
+        unsigned dstLane = 15 - outBit;
+        unsigned actual = (masks[dstLane] >> srcLane) & 1u;
+        unsigned expected = (product >> outBit) & 1u;
+        if (!require(actual == expected, "dependency builder produced the wrong bit matrix")) return false;
+      }
+    }
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_replace_word() {
 #if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   std::vector<uint8_t> prepared(kBlockBytes, 0);
@@ -88,6 +111,64 @@ bool test_replace_word() {
     if (i == 9) continue;
     if (!require(words[i] == 0, "replace_word should not disturb other words")) return false;
   }
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_program_interpreter_matches_reference() {
+#if defined(__aarch64__)
+  auto srcBytes = make_block();
+  auto dstBytes = make_block();
+  std::rotate(dstBytes.begin(), dstBytes.begin() + 9, dstBytes.end());
+
+  std::vector<uint16_t> srcWords(kWords);
+  std::vector<uint16_t> dstWords(kWords);
+  std::memcpy(srcWords.data(), srcBytes.data(), srcBytes.size());
+  std::memcpy(dstWords.data(), dstBytes.data(), dstBytes.size());
+
+  auto preparedSrc = srcBytes;
+  auto preparedSet = dstBytes;
+  auto preparedApply = dstBytes;
+  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
+  gf16_xor_prepare_aarch64(preparedSet.data(), dstBytes.data(), preparedSet.size());
+  gf16_xor_prepare_aarch64(preparedApply.data(), dstBytes.data(), preparedApply.size());
+
+  gf16_xor_aarch64_program setProgram{};
+  gf16_xor_aarch64_program applyProgram{};
+  unsigned setOps = gf16_xor_aarch64_build_program_set(0x1234u, &setProgram);
+  unsigned applyOps = gf16_xor_aarch64_build_program_apply(0x1234u, &applyProgram);
+  if (!require(setOps == setProgram.opCount, "set program builder should report the stored op count")) return false;
+  if (!require(applyOps == applyProgram.opCount, "apply program builder should report the stored op count")) return false;
+  if (!require(setOps <= GF16_XOR_AARCH64_MAX_OPS, "set program exceeds max op count")) return false;
+  if (!require(applyOps <= GF16_XOR_AARCH64_MAX_OPS, "apply program exceeds max op count")) return false;
+  for (unsigned i = 0; i < setOps; i++) {
+    if (!require(setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_MOV || setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR2,
+                 "set program should currently use MOV/XOR2 only")) return false;
+  }
+  for (unsigned i = 0; i < applyOps; i++) {
+    if (!require(applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR2,
+                 "apply program should currently use XOR2 only")) return false;
+  }
+
+  gf16_xor_aarch64_execute_program_set(&setProgram, preparedSet.data(), preparedSrc.data());
+  gf16_xor_aarch64_execute_program_apply(&applyProgram, preparedApply.data(), preparedSrc.data());
+  gf16_xor_finish_aarch64(preparedSet.data(), preparedSet.size());
+  gf16_xor_finish_aarch64(preparedApply.data(), preparedApply.size());
+
+  auto* setWords = reinterpret_cast<const uint16_t*>(preparedSet.data());
+  auto* applyWords = reinterpret_cast<const uint16_t*>(preparedApply.data());
+  for (size_t i = 0; i < kWords; i++) {
+    uint16_t expectedSet = gf16_mul_ref(srcWords[i], 0x1234u);
+    uint16_t expectedApply = static_cast<uint16_t>(dstWords[i] ^ expectedSet);
+    if (!require(setWords[i] == expectedSet, "interpreted SET program mismatch")) return false;
+    if (!require(applyWords[i] == expectedApply, "interpreted APPLY program mismatch")) return false;
+  }
+
+  gf16_xor_aarch64_program zeroProgram{};
+  if (!require(gf16_xor_aarch64_build_program_set(0, &zeroProgram) == 0, "zero SET coefficient should build an empty program")) return false;
+  if (!require(gf16_xor_aarch64_build_program_apply(0, &zeroProgram) == 0, "zero APPLY coefficient should build an empty program")) return false;
   return true;
 #else
   return true;
@@ -361,7 +442,9 @@ bool test_galois16mul_aarch64_method() {
 int main() {
   if (!test_prepare_finish_roundtrip()) return 1;
   if (!test_lane_order()) return 1;
+  if (!test_dependency_builder()) return 1;
   if (!test_replace_word()) return 1;
+  if (!test_program_interpreter_matches_reference()) return 1;
   if (!test_mul_matches_reference()) return 1;
   if (!test_mul_insitu_matches_reference()) return 1;
   if (!test_muladd_matches_reference()) return 1;

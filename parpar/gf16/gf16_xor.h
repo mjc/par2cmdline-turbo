@@ -25,6 +25,34 @@ FUNCS(aarch64);
 
 #undef FUNCS
 
+#define GF16_XOR_AARCH64_LANES 16
+#define GF16_XOR_AARCH64_WIDTH 16
+#define GF16_XOR_AARCH64_STRIDE 256
+#define GF16_XOR_AARCH64_MAX_OPS 256
+
+#define GF16_XOR_AARCH64_OP_MOV 1
+#define GF16_XOR_AARCH64_OP_XOR2 2
+#define GF16_XOR_AARCH64_OP_XOR3 3
+
+typedef struct {
+	uint8_t kind;
+	uint8_t dst;
+	uint8_t src1;
+	uint8_t src2;
+	uint8_t src3;
+} gf16_xor_aarch64_op;
+
+typedef struct {
+	uint16_t opCount;
+	gf16_xor_aarch64_op ops[GF16_XOR_AARCH64_MAX_OPS];
+} gf16_xor_aarch64_program;
+
+void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]);
+unsigned gf16_xor_aarch64_build_program_set(uint16_t coefficient, gf16_xor_aarch64_program* program);
+unsigned gf16_xor_aarch64_build_program_apply(uint16_t coefficient, gf16_xor_aarch64_program* program);
+void gf16_xor_aarch64_execute_program_set(const gf16_xor_aarch64_program* program, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src);
+void gf16_xor_aarch64_execute_program_apply(const gf16_xor_aarch64_program* program, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src);
+
 #ifdef PARPAR_INVERT_SUPPORT
 #define FUNCS(v) \
 	void gf16_xor_prepare_##v(void* dst, const void* src, size_t srcLen); \

@@ -3,6 +3,7 @@
 #include "gf16_muladd_multi.h"
 #include "gf16_neon_common.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -13,16 +14,18 @@ int gf16_xor_available_aarch64 = 0;
 
 #if defined(__aarch64__)
 
-#define GF16_XOR_AARCH64_STRIDE 256
-#define GF16_XOR_AARCH64_WIDTH 16
-#define GF16_XOR_AARCH64_LANES 16
 #define GF16_XOR_AARCH64_WORDS 128
 
 struct gf16_xor_aarch64_scratch {
 	uint16_t polynomial;
 };
 
-static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]) {
+typedef struct {
+	uint64_t lo;
+	uint64_t hi;
+} gf16_xor_aarch64_vec;
+
+void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]) {
 	for(int i=0; i<GF16_XOR_AARCH64_LANES; i++)
 		masks[i] = 0;
 	
@@ -37,36 +40,115 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_build_masks(uint16_t coefficie
 	}
 }
 
-static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_set_block(uint8_t* dst, const uint8_t* src, const uint16_t masks[GF16_XOR_AARCH64_LANES]) {
-	for(int lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
-		uint64_t lo = 0;
-		uint64_t hi = 0;
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit(
+	gf16_xor_aarch64_program* program, uint8_t kind, uint8_t dst, uint8_t src1, uint8_t src2, uint8_t src3
+) {
+	ASSUME(program->opCount < GF16_XOR_AARCH64_MAX_OPS);
+	gf16_xor_aarch64_op* op = &program->ops[program->opCount++];
+	op->kind = kind;
+	op->dst = dst;
+	op->src1 = src1;
+	op->src2 = src2;
+	op->src3 = src3;
+}
+
+static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_build_program(
+	uint16_t coefficient, gf16_xor_aarch64_program* program, int apply
+) {
+	uint16_t masks[GF16_XOR_AARCH64_LANES];
+	gf16_xor_aarch64_build_masks(coefficient, masks);
+	program->opCount = 0;
+	for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
 		uint16_t mask = masks[lane];
-		for(int srcLane=0; srcLane<GF16_XOR_AARCH64_LANES; srcLane++) {
-			if(mask & (1u << srcLane)) {
-				lo ^= read64(src + srcLane*GF16_XOR_AARCH64_WIDTH);
-				hi ^= read64(src + srcLane*GF16_XOR_AARCH64_WIDTH + 8);
-			}
+		if(!mask)
+			continue;
+		if(!apply) {
+			uint8_t srcLane = (uint8_t)__builtin_ctz(mask);
+			gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_MOV, lane, (uint8_t)(16 + srcLane), 0, 0);
+			mask &= (uint16_t)(mask - 1);
 		}
-		write64(dst + lane*GF16_XOR_AARCH64_WIDTH, lo);
-		write64(dst + lane*GF16_XOR_AARCH64_WIDTH + 8, hi);
+		while(mask) {
+			uint8_t srcLane = (uint8_t)__builtin_ctz(mask);
+			gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR2, lane, lane, (uint8_t)(16 + srcLane), 0);
+			mask &= (uint16_t)(mask - 1);
+		}
+	}
+	return program->opCount;
+}
+
+unsigned gf16_xor_aarch64_build_program_set(uint16_t coefficient, gf16_xor_aarch64_program* program) {
+	return gf16_xor_aarch64_build_program(coefficient, program, 0);
+}
+
+unsigned gf16_xor_aarch64_build_program_apply(uint16_t coefficient, gf16_xor_aarch64_program* program) {
+	return gf16_xor_aarch64_build_program(coefficient, program, 1);
+}
+
+static HEDLEY_ALWAYS_INLINE gf16_xor_aarch64_vec gf16_xor_aarch64_load_lane(const uint8_t* src, uint8_t lane) {
+	gf16_xor_aarch64_vec value;
+	value.lo = read64(src + lane*GF16_XOR_AARCH64_WIDTH);
+	value.hi = read64(src + lane*GF16_XOR_AARCH64_WIDTH + 8);
+	return value;
+}
+
+static HEDLEY_ALWAYS_INLINE gf16_xor_aarch64_vec gf16_xor_aarch64_read_reg(
+	const gf16_xor_aarch64_vec regs[GF16_XOR_AARCH64_LANES], const uint8_t* src, uint8_t reg
+) {
+	if(reg < GF16_XOR_AARCH64_LANES)
+		return regs[reg];
+	return gf16_xor_aarch64_load_lane(src, (uint8_t)(reg - 16));
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_store_regs(
+	uint8_t* dst, const gf16_xor_aarch64_vec regs[GF16_XOR_AARCH64_LANES]
+) {
+	for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
+		write64(dst + lane*GF16_XOR_AARCH64_WIDTH, regs[lane].lo);
+		write64(dst + lane*GF16_XOR_AARCH64_WIDTH + 8, regs[lane].hi);
 	}
 }
 
-static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_muladd_block(uint8_t* dst, const uint8_t* src, const uint16_t masks[GF16_XOR_AARCH64_LANES]) {
-	for(int lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
-		uint64_t lo = read64(dst + lane*GF16_XOR_AARCH64_WIDTH);
-		uint64_t hi = read64(dst + lane*GF16_XOR_AARCH64_WIDTH + 8);
-		uint16_t mask = masks[lane];
-		for(int srcLane=0; srcLane<GF16_XOR_AARCH64_LANES; srcLane++) {
-			if(mask & (1u << srcLane)) {
-				lo ^= read64(src + srcLane*GF16_XOR_AARCH64_WIDTH);
-				hi ^= read64(src + srcLane*GF16_XOR_AARCH64_WIDTH + 8);
-			}
-		}
-		write64(dst + lane*GF16_XOR_AARCH64_WIDTH, lo);
-		write64(dst + lane*GF16_XOR_AARCH64_WIDTH + 8, hi);
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_program(
+	const gf16_xor_aarch64_program* program, uint8_t* dst, const uint8_t* src, int apply
+) {
+	gf16_xor_aarch64_vec regs[GF16_XOR_AARCH64_LANES];
+	for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
+		if(apply)
+			regs[lane] = gf16_xor_aarch64_load_lane(dst, lane);
+		else
+			regs[lane].lo = regs[lane].hi = 0;
 	}
+	for(uint16_t i=0; i<program->opCount; i++) {
+		const gf16_xor_aarch64_op* op = &program->ops[i];
+		gf16_xor_aarch64_vec a = gf16_xor_aarch64_read_reg(regs, src, op->src1);
+		switch(op->kind) {
+			case GF16_XOR_AARCH64_OP_MOV:
+				regs[op->dst] = a;
+			break;
+			case GF16_XOR_AARCH64_OP_XOR2: {
+				gf16_xor_aarch64_vec b = gf16_xor_aarch64_read_reg(regs, src, op->src2);
+				regs[op->dst].lo = a.lo ^ b.lo;
+				regs[op->dst].hi = a.hi ^ b.hi;
+			} break;
+			case GF16_XOR_AARCH64_OP_XOR3: {
+				gf16_xor_aarch64_vec b = gf16_xor_aarch64_read_reg(regs, src, op->src2);
+				gf16_xor_aarch64_vec c = gf16_xor_aarch64_read_reg(regs, src, op->src3);
+				regs[op->dst].lo = a.lo ^ b.lo ^ c.lo;
+				regs[op->dst].hi = a.hi ^ b.hi ^ c.hi;
+			} break;
+			default:
+				abort();
+		}
+	}
+	gf16_xor_aarch64_store_regs(dst, regs);
+}
+
+void gf16_xor_aarch64_execute_program_set(const gf16_xor_aarch64_program* program, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
+	gf16_xor_aarch64_execute_program(program, (uint8_t*)dst, (const uint8_t*)src, 0);
+}
+
+void gf16_xor_aarch64_execute_program_apply(const gf16_xor_aarch64_program* program, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
+	gf16_xor_aarch64_execute_program(program, (uint8_t*)dst, (const uint8_t*)src, 1);
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_prepare_block_scalar(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
@@ -187,16 +269,19 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 	
 	if(doPrefetch && _pf)
 		__builtin_prefetch(_pf, 1, 2);
+
+	gf16_xor_aarch64_program programs[18];
+	for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
+		if(coefficients[srcIndex])
+			gf16_xor_aarch64_build_program_apply(coefficients[srcIndex], &programs[srcIndex]);
+	}
 	
 	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
 		uint8_t* dst = _dst + ptr;
 		for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
-			uint16_t coefficient = coefficients[srcIndex];
-			if(!coefficient)
+			if(!coefficients[srcIndex])
 				continue;
-			uint16_t masks[GF16_XOR_AARCH64_LANES];
-			gf16_xor_aarch64_build_masks(coefficient, masks);
-			gf16_xor_aarch64_muladd_block(dst, srcList[srcIndex] + ptr*srcScale, masks);
+			gf16_xor_aarch64_execute_program_apply(&programs[srcIndex], dst, srcList[srcIndex] + ptr*srcScale);
 		}
 	}
 }
@@ -209,19 +294,19 @@ void gf16_xor_jit_mul_aarch64(const void *HEDLEY_RESTRICT scratch, void* dst, co
 		memset(dst, 0, len);
 		return;
 	}
-	uint16_t masks[GF16_XOR_AARCH64_LANES];
-	gf16_xor_aarch64_build_masks(coefficient, masks);
+	gf16_xor_aarch64_program program;
+	gf16_xor_aarch64_build_program_set(coefficient, &program);
 	uint8_t* out = (uint8_t*)dst + len;
 	const uint8_t* in = (const uint8_t*)src + len;
 	if(dst == src) {
 		uint8_t tmp[GF16_XOR_AARCH64_STRIDE];
 		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
-			gf16_xor_aarch64_set_block(tmp, in + ptr, masks);
+			gf16_xor_aarch64_execute_program_set(&program, tmp, in + ptr);
 			memcpy(out + ptr, tmp, sizeof(tmp));
 		}
 	} else {
 		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE)
-			gf16_xor_aarch64_set_block(out + ptr, in + ptr, masks);
+			gf16_xor_aarch64_execute_program_set(&program, out + ptr, in + ptr);
 	}
 }
 #endif
