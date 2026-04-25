@@ -342,13 +342,21 @@ bool test_single_region_mutscratch_matches_interpreter() {
   auto preparedSrc = srcBytes;
   auto preparedMulInterp = srcBytes;
   auto preparedMulJit = srcBytes;
+  auto preparedMulInsituInterp = srcBytes;
+  auto preparedMulInsituJit = srcBytes;
   auto preparedApplyInterp = dstBytes;
   auto preparedApplyJit = dstBytes;
+  auto preparedApplyPfInterp = dstBytes;
+  auto preparedApplyPfJit = dstBytes;
   gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
   gf16_xor_prepare_aarch64(preparedMulInterp.data(), srcBytes.data(), preparedMulInterp.size());
   gf16_xor_prepare_aarch64(preparedMulJit.data(), srcBytes.data(), preparedMulJit.size());
+  gf16_xor_prepare_aarch64(preparedMulInsituInterp.data(), srcBytes.data(), preparedMulInsituInterp.size());
+  gf16_xor_prepare_aarch64(preparedMulInsituJit.data(), srcBytes.data(), preparedMulInsituJit.size());
   gf16_xor_prepare_aarch64(preparedApplyInterp.data(), dstBytes.data(), preparedApplyInterp.size());
   gf16_xor_prepare_aarch64(preparedApplyJit.data(), dstBytes.data(), preparedApplyJit.size());
+  gf16_xor_prepare_aarch64(preparedApplyPfInterp.data(), dstBytes.data(), preparedApplyPfInterp.size());
+  gf16_xor_prepare_aarch64(preparedApplyPfJit.data(), dstBytes.data(), preparedApplyPfJit.size());
 
   void* mutScratch = gf16_xor_jit_init_mut_aarch64();
   if (!require(mutScratch != nullptr, "single-region mutScratch should allocate")) return false;
@@ -360,9 +368,23 @@ bool test_single_region_mutscratch_matches_interpreter() {
     return false;
   }
 
+  gf16_xor_jit_mul_aarch64(nullptr, preparedMulInsituInterp.data(), preparedMulInsituInterp.data(), preparedMulInsituInterp.size(), 0x1234u, nullptr);
+  gf16_xor_jit_mul_aarch64(nullptr, preparedMulInsituJit.data(), preparedMulInsituJit.data(), preparedMulInsituJit.size(), 0x1234u, mutScratch);
+  if (!require(preparedMulInsituJit == preparedMulInsituInterp, "in-situ mutScratch _mul should fall back to interpreter semantics")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
   gf16_xor_jit_muladd_aarch64(nullptr, preparedApplyInterp.data(), preparedSrc.data(), preparedApplyInterp.size(), 0x4455u, nullptr);
   gf16_xor_jit_muladd_aarch64(nullptr, preparedApplyJit.data(), preparedSrc.data(), preparedApplyJit.size(), 0x4455u, mutScratch);
   if (!require(preparedApplyJit == preparedApplyInterp, "mutScratch _mul_add path should match interpreter fallback exactly")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  gf16_xor_jit_muladd_prefetch_aarch64(nullptr, preparedApplyPfInterp.data(), preparedSrc.data(), preparedApplyPfInterp.size(), 0x4455u, nullptr, preparedSrc.data());
+  gf16_xor_jit_muladd_prefetch_aarch64(nullptr, preparedApplyPfJit.data(), preparedSrc.data(), preparedApplyPfJit.size(), 0x4455u, mutScratch, preparedSrc.data());
+  if (!require(preparedApplyPfJit == preparedApplyPfInterp, "mutScratch _mul_add_prefetch path should match interpreter fallback exactly")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
