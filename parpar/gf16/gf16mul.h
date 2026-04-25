@@ -60,6 +60,7 @@ enum Galois16Methods {
 	GF16_XOR_JIT_SSE2,
 	GF16_XOR_JIT_AVX2,
 	GF16_XOR_JIT_AVX512,  // *
+	GF16_XOR_JIT_AARCH64,
 	GF16_AFFINE_GFNI,
 	GF16_AFFINE_AVX2,
 	GF16_AFFINE_AVX10,
@@ -96,6 +97,7 @@ static const char* Galois16MethodsText[] = {
 	"Xor-Jit (SSE2)",
 	"Xor-Jit (AVX2)",
 	"Xor-Jit (AVX512)",
+	"Xor-Jit (AArch64)",
 	"Affine (GFNI)",
 	"Affine (GFNI+AVX2)",
 	"Affine (GFNI+AVX10)",

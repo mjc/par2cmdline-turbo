@@ -5,7 +5,7 @@
 
 #include <string.h>
 
-#if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
 int gf16_xor_available_aarch64 = 1;
 #else
 int gf16_xor_available_aarch64 = 0;
