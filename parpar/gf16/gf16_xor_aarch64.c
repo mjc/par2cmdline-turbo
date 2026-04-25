@@ -242,6 +242,28 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_blocku_aarch64(void* dst, cons
 	gf16_xor_aarch64_prepare_block_scalar(dst, tmp);
 }
 
+void gf16_xor_finish_block_aarch64(void *HEDLEY_RESTRICT dst);
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_checksum_prepare_aarch64(
+	void *HEDLEY_RESTRICT dst, void *HEDLEY_RESTRICT checksum, const size_t blockLen, gf16_transform_block_rst prepareBlock
+) {
+	ASSUME(blockLen == GF16_XOR_AARCH64_STRIDE);
+	ALIGN_TO(16, uint8_t tmp[GF16_XOR_AARCH64_STRIDE]) = {0};
+	vst1q_u8(tmp, gf16_checksum_load(checksum));
+	prepareBlock(dst, tmp);
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_checksum_decode_aarch64(void *HEDLEY_RESTRICT checksum, const void *HEDLEY_RESTRICT src) {
+	ALIGN_TO(16, uint8_t tmp[GF16_XOR_AARCH64_STRIDE]);
+	memcpy(tmp, src, sizeof(tmp));
+	gf16_xor_finish_block_aarch64(tmp);
+	memcpy(checksum, tmp, sizeof(uint8x16_t));
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_checksum_encode_aarch64(void *HEDLEY_RESTRICT dst, void *HEDLEY_RESTRICT checksum) {
+	gf16_xor_checksum_prepare_aarch64(dst, checksum, GF16_XOR_AARCH64_STRIDE, gf16_xor_prepare_block_aarch64);
+}
+
 void gf16_xor_finish_block_aarch64(void *HEDLEY_RESTRICT dst) {
 	gf16_xor_aarch64_finish_block_scalar(dst);
 }
@@ -393,12 +415,154 @@ GF16_MULADD_MULTI_FUNCS(gf16_xor_jit, _aarch64, gf16_xor_muladd_x_aarch64, 18, G
 GF16_MULADD_MULTI_FUNCS_STUB(gf16_xor_jit, _aarch64)
 #endif
 
+void gf16_xor_prepare_packed_cksum_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen) {
+	ALIGN_TO(16, uint8_t checksum[sizeof(uint8x16_t)]) = {0};
+	gf16_prepare_packed(
+		dst, src, srcLen, sliceLen, GF16_XOR_AARCH64_STRIDE,
+		&gf16_xor_prepare_block_aarch64, &gf16_xor_prepare_blocku_aarch64,
+		inputPackSize, inputNum, chunkLen, 1,
+		0, srcLen,
+		checksum, &gf16_checksum_block_neon, &gf16_checksum_blocku_neon, &gf16_checksum_exp_neon, &gf16_xor_checksum_prepare_aarch64
+	);
+}
+
+void gf16_xor_prepare_partial_packsum_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen, size_t partOffset, size_t partLen) {
+	ALIGN_TO(16, uint8_t checksum[sizeof(uint8x16_t)]);
+	void* dstChecksum = gf16_checksum_ptr(dst, sliceLen, GF16_XOR_AARCH64_STRIDE, inputPackSize, inputNum, chunkLen, 1);
+	if(partOffset == 0)
+		memset(checksum, 0, sizeof(checksum));
+	else
+		gf16_xor_checksum_decode_aarch64(checksum, dstChecksum);
+	gf16_prepare_packed(
+		dst, src, srcLen, sliceLen, GF16_XOR_AARCH64_STRIDE,
+		&gf16_xor_prepare_block_aarch64, &gf16_xor_prepare_blocku_aarch64,
+		inputPackSize, inputNum, chunkLen, 1,
+		partOffset, partLen,
+		checksum, &gf16_checksum_block_neon, &gf16_checksum_blocku_neon, &gf16_checksum_exp_neon, &gf16_xor_checksum_prepare_aarch64
+	);
+	gf16_xor_checksum_encode_aarch64(dstChecksum, checksum);
+}
+
 #ifdef PARPAR_INCLUDE_BASIC_OPS
-GF_PREPARE_PACKED_FUNCS(gf16_xor, _aarch64, GF16_XOR_AARCH64_STRIDE, gf16_xor_prepare_block_aarch64, gf16_xor_prepare_blocku_aarch64, 1, (void)0, uint8x16_t checksum = vdupq_n_u8(0), gf16_checksum_block_neon, gf16_checksum_blocku_neon, gf16_checksum_exp_neon, gf16_checksum_prepare_neon, sizeof(uint8x16_t))
-GF_FINISH_PACKED_FUNCS(gf16_xor, _aarch64, GF16_XOR_AARCH64_STRIDE, gf16_xor_finish_copy_block_aarch64, gf16_xor_finish_copy_blocku_aarch64, 1, (void)0, gf16_checksum_block_neon, gf16_checksum_blocku_neon, gf16_checksum_exp_neon, &gf16_xor_finish_block_aarch64, sizeof(uint8x16_t))
-#else
-GF_PREPARE_PACKED_FUNCS_STUB(gf16_xor, _aarch64)
-GF_FINISH_PACKED_FUNCS_STUB(gf16_xor, _aarch64)
+void gf16_xor_prepare_packed_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen) {
+	gf16_prepare_packed(
+		dst, src, srcLen, sliceLen, GF16_XOR_AARCH64_STRIDE,
+		&gf16_xor_prepare_block_aarch64, &gf16_xor_prepare_blocku_aarch64,
+		inputPackSize, inputNum, chunkLen, 1,
+		0, srcLen,
+		NULL, NULL, NULL, NULL, NULL
+	);
+}
+#endif
+
+static HEDLEY_ALWAYS_INLINE int gf16_xor_finish_packed_cksum_internal_aarch64(
+	void *HEDLEY_RESTRICT dst, void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen, size_t partOffset, size_t partLen
+) {
+	size_t alignedSliceLen = sliceLen + GF16_XOR_AARCH64_STRIDE-1;
+	alignedSliceLen -= alignedSliceLen % GF16_XOR_AARCH64_STRIDE;
+	ASSUME(outputNum < numOutputs);
+	ASSUME(chunkLen <= alignedSliceLen + GF16_XOR_AARCH64_STRIDE);
+	ASSUME(chunkLen % GF16_XOR_AARCH64_STRIDE == 0);
+	ASSUME(sliceLen % 2 == 0);
+	ASSUME(partOffset % GF16_XOR_AARCH64_STRIDE == 0);
+	ASSUME(partOffset + partLen == sliceLen || partLen % GF16_XOR_AARCH64_STRIDE == 0);
+	ASSUME(partOffset + partLen <= sliceLen);
+
+	dst = (char*)dst - partOffset;
+
+	ALIGN_TO(16, uint8_t checksum[sizeof(uint8x16_t)]);
+	void* cksumPtr = gf16_checksum_ptr(src, alignedSliceLen, GF16_XOR_AARCH64_STRIDE, numOutputs, outputNum, chunkLen, 1);
+	gf16_xor_checksum_decode_aarch64(checksum, cksumPtr);
+	if(partOffset == 0)
+		gf16_checksum_exp_neon(checksum, gf16_exp(65535 - ((alignedSliceLen / GF16_XOR_AARCH64_STRIDE) % 65535)));
+
+	size_t partLeft = partLen;
+	if(partOffset + partLen == sliceLen)
+		partLeft += GF16_XOR_AARCH64_STRIDE;
+	size_t dataChunkLen = chunkLen;
+	if(dataChunkLen > alignedSliceLen) dataChunkLen = alignedSliceLen;
+
+	size_t checksumLen = GF16_XOR_AARCH64_STRIDE;
+	size_t effectiveLastChunkLen = (alignedSliceLen + checksumLen) % chunkLen;
+	if(effectiveLastChunkLen == 0) effectiveLastChunkLen = chunkLen;
+
+	unsigned fullChunks = (unsigned)(alignedSliceLen / dataChunkLen);
+	size_t remaining = sliceLen - fullChunks*dataChunkLen;
+	size_t chunkStride = chunkLen * numOutputs;
+	size_t pos = partOffset % dataChunkLen;
+	uint8_t* srcBase = (uint8_t*)src + outputNum * chunkLen;
+	for(unsigned chunk = (unsigned)(partOffset / dataChunkLen); chunk < fullChunks; chunk++) {
+		uint8_t* _src = srcBase + chunkStride*chunk;
+		uint8_t* _dst = (uint8_t*)dst + dataChunkLen*chunk;
+		if(dataChunkLen*(chunk+1) > sliceLen) {
+			for(; pos<dataChunkLen-GF16_XOR_AARCH64_STRIDE; pos+=GF16_XOR_AARCH64_STRIDE) {
+				if(!partLeft) goto finish_done;
+				gf16_xor_finish_copy_block_aarch64(_dst + pos, _src + pos);
+				gf16_checksum_block_neon(_dst + pos, checksum, GF16_XOR_AARCH64_STRIDE, 0);
+				partLeft -= GF16_XOR_AARCH64_STRIDE;
+			}
+			if(!partLeft) goto finish_done;
+			remaining = sliceLen - dataChunkLen*chunk - pos;
+			gf16_xor_finish_copy_blocku_aarch64(_dst + pos, _src + pos, remaining);
+			gf16_checksum_blocku_neon(_dst + pos, remaining, checksum);
+			remaining = 0;
+		} else {
+			for(; pos<dataChunkLen; pos+=GF16_XOR_AARCH64_STRIDE) {
+				if(!partLeft) goto finish_done;
+				gf16_xor_finish_copy_block_aarch64(_dst + pos, _src + pos);
+				gf16_checksum_block_neon(_dst + pos, checksum, GF16_XOR_AARCH64_STRIDE, 0);
+				partLeft -= GF16_XOR_AARCH64_STRIDE;
+			}
+		}
+		pos = 0;
+	}
+
+	if(remaining) {
+		uint8_t* _src = (uint8_t*)src + outputNum * effectiveLastChunkLen + chunkStride*fullChunks;
+		uint8_t* _dst = (uint8_t*)dst + dataChunkLen*fullChunks;
+		for(; pos < (remaining - (remaining%GF16_XOR_AARCH64_STRIDE)); pos+=GF16_XOR_AARCH64_STRIDE) {
+			if(!partLeft) goto finish_done;
+			gf16_xor_finish_copy_block_aarch64(_dst + pos, _src + pos);
+			gf16_checksum_block_neon(_dst + pos, checksum, GF16_XOR_AARCH64_STRIDE, 0);
+			partLeft -= GF16_XOR_AARCH64_STRIDE;
+		}
+		if(!partLeft) goto finish_done;
+		if(pos < remaining) {
+			gf16_xor_finish_copy_blocku_aarch64(_dst + pos, _src + pos, remaining - pos);
+			gf16_checksum_blocku_neon(_dst + pos, remaining-pos, checksum);
+		}
+	}
+
+finish_done:
+	if(partOffset + partLen == sliceLen) {
+		for(unsigned i=0; i<sizeof(checksum); i++) {
+			if(checksum[i])
+				return 0;
+		}
+		return 1;
+	}
+	gf16_xor_checksum_encode_aarch64(cksumPtr, checksum);
+	return 1;
+}
+
+int gf16_xor_finish_packed_cksum_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen) {
+	return gf16_xor_finish_packed_cksum_internal_aarch64(dst, (void*)src, sliceLen, numOutputs, outputNum, chunkLen, 0, sliceLen);
+}
+
+int gf16_xor_finish_partial_packsum_aarch64(void *HEDLEY_RESTRICT dst, void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen, size_t partOffset, size_t partLen) {
+	return gf16_xor_finish_packed_cksum_internal_aarch64(dst, src, sliceLen, numOutputs, outputNum, chunkLen, partOffset, partLen);
+}
+
+#ifdef PARPAR_INCLUDE_BASIC_OPS
+void gf16_xor_finish_packed_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen) {
+	gf16_finish_packed(
+		dst, (void*)src, sliceLen, GF16_XOR_AARCH64_STRIDE,
+		&gf16_xor_finish_copy_block_aarch64, &gf16_xor_finish_copy_blocku_aarch64,
+		numOutputs, outputNum, chunkLen, 1,
+		0, sliceLen,
+		NULL, NULL, NULL, NULL, sizeof(uint8x16_t)
+	);
+}
 #endif
 
 void* gf16_xor_jit_init_aarch64(int polynomial, int jitOptStrat) {

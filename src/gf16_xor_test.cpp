@@ -1,5 +1,6 @@
 #include "libpar2internal.h"
 
+#include "parpar/gf16/controller_cpu.h"
 #include "parpar/gf16/gf16_global.h"
 #include "parpar/gf16/gf16mul.h"
 #include "parpar/gf16/gf16_xor.h"
@@ -495,8 +496,102 @@ bool test_galois16mul_aarch64_partial_packsum() {
 
   gf.prepare_packed_cksum(packed.data(), src.data(), src.size(), kSliceLen, 1, 0, kChunkLen);
   gf.prepare_partial_packsum(partialPacked.data(), src.data(), src.size(), kSliceLen, 1, 0, kChunkLen, 0, kBlockBytes);
-  gf.prepare_partial_packsum(partialPacked.data(), src.data(), src.size(), kSliceLen, 1, 0, kChunkLen, kBlockBytes, kBlockBytes);
-  if (!require(partialPacked == packed, "partial packsum prepare should reproduce the full packed checksum layout")) return false;
+  gf.prepare_partial_packsum(partialPacked.data(), src.data() + kBlockBytes, src.size(), kSliceLen, 1, 0, kChunkLen, kBlockBytes, kBlockBytes);
+  if (partialPacked != packed) {
+    size_t diff = 0;
+    while (diff < packed.size() && partialPacked[diff] == packed[diff]) diff++;
+    std::cerr << "partial packsum diff at " << diff << ": "
+              << static_cast<unsigned>(partialPacked[diff]) << " vs "
+              << static_cast<unsigned>(packed[diff]) << std::endl;
+    return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_controller_cpu_aarch64_xorjit_roundtrip() {
+#if defined(__APPLE__) && defined(__aarch64__)
+  auto src = make_block();
+  auto srcWords = load_words(src);
+  std::vector<uint8_t> out(kBlockBytes, 0);
+  const uint16_t coeffs[1] = {0x2345u};
+
+  PAR2ProcCPU proc(2);
+  proc.setSliceSize(kBlockBytes);
+  if (!require(proc.init(GF16_XOR_JIT_AARCH64, 1, 0), "PAR2ProcCPU init should succeed for AArch64 XOR-JIT")) return false;
+  proc.setNumThreads(1);
+  if (!require(proc.setCurrentSliceSize(kBlockBytes), "PAR2ProcCPU should accept the test slice size")) return false;
+  if (!require(proc.setRecoverySlices(1), "PAR2ProcCPU should allocate one recovery slice")) return false;
+
+  auto addFuture = proc.addInput(src.data(), src.size(), coeffs, true);
+  addFuture.get();
+  auto endFuture = proc.endInput();
+  endFuture.get();
+
+  auto outFuture = proc.getOutput(0, out.data());
+  bool valid = outFuture.get();
+
+  auto* outWords = reinterpret_cast<const uint16_t*>(out.data());
+  bool dataOk = true;
+  for (size_t i = 0; i < kWords; i++) {
+    uint16_t expected = gf16_mul_ref(srcWords[i], coeffs[0]);
+    if (outWords[i] != expected) dataOk = false;
+  }
+  if (!require(dataOk, "controller round-trip output mismatch")) return false;
+  if (!require(valid, "controller output checksum should validate")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_direct_packed_aarch64_xorjit_roundtrip() {
+#if defined(__APPLE__) && defined(__aarch64__)
+  auto src = make_block();
+  auto srcWords = load_words(src);
+  std::vector<uint8_t> packed(kBlockBytes * 2, 0);
+  std::vector<uint8_t> processed(kBlockBytes * 2, 0);
+  std::vector<uint8_t> out(kBlockBytes, 0);
+  std::vector<uint8_t> manualOut(kBlockBytes, 0);
+  std::vector<uint8_t> prepared(kBlockBytes, 0);
+  std::vector<uint8_t> singleMul(kBlockBytes, 0);
+
+  Galois16Mul gf(GF16_XOR_JIT_AARCH64);
+  const uint16_t coeffs[1] = {0x2345u};
+  void* mutScratch = gf.mutScratch_alloc();
+  if (!require(mutScratch != nullptr, "direct packed test should allocate mutable scratch")) return false;
+
+  gf.prepare(prepared.data(), src.data(), src.size());
+  gf.prepare_packed_cksum(packed.data(), src.data(), src.size(), kBlockBytes, 1, 0, kBlockBytes * 2);
+  if (std::memcmp(prepared.data(), packed.data(), kBlockBytes) != 0) {
+    size_t diff = 0;
+    while (diff < kBlockBytes && prepared[diff] == packed[diff]) diff++;
+    std::cerr << "packed checksum first block diff at " << diff << ": "
+              << static_cast<unsigned>(prepared[diff]) << " vs "
+              << static_cast<unsigned>(packed[diff]) << std::endl;
+    return false;
+  }
+  gf.mul_add_multi_packed(1, 1, processed.data(), packed.data(), processed.size(), coeffs, mutScratch);
+  gf.mul(singleMul.data(), prepared.data(), singleMul.size(), coeffs[0], mutScratch);
+  if (!require(std::memcmp(singleMul.data(), processed.data(), kBlockBytes) == 0,
+               "packed compute first block should match single-region mul")) return false;
+  std::memcpy(manualOut.data(), processed.data(), kBlockBytes);
+  gf.finish(manualOut.data(), manualOut.size());
+  int valid = gf.finish_packed_cksum(out.data(), processed.data(), kBlockBytes, 1, 0, kBlockBytes * 2);
+  gf.mutScratch_free(mutScratch);
+
+  bool dataOk = true;
+  auto* outWords = reinterpret_cast<const uint16_t*>(out.data());
+  auto* manualWords = reinterpret_cast<const uint16_t*>(manualOut.data());
+  for (size_t i = 0; i < kWords; i++) {
+    uint16_t expected = gf16_mul_ref(srcWords[i], coeffs[0]);
+    if (outWords[i] != expected) dataOk = false;
+    if (!require(manualWords[i] == expected, "manual finish of packed data block mismatch")) return false;
+  }
+  if (!require(dataOk, "direct packed round-trip output mismatch")) return false;
+  if (!require(valid == 1, "direct packed checksum should validate")) return false;
   return true;
 #else
   return true;
@@ -506,6 +601,7 @@ bool test_galois16mul_aarch64_partial_packsum() {
 }  // namespace
 
 int main() {
+  gfmat_init();
   if (!test_prepare_finish_roundtrip()) return 1;
   if (!test_lane_order()) return 1;
   if (!test_dependency_builder()) return 1;
@@ -520,6 +616,8 @@ int main() {
   if (!test_muladd_multi_packpf_matches_reference()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
   if (!test_aarch64_exact_xor_layout()) return 1;
+  if (!test_direct_packed_aarch64_xorjit_roundtrip()) return 1;
+  if (!test_controller_cpu_aarch64_xorjit_roundtrip()) return 1;
   if (!test_galois16mul_aarch64_partial_packsum()) return 1;
   std::cout << "SUCCESS: gf16_xor_test complete." << std::endl;
   return 0;
