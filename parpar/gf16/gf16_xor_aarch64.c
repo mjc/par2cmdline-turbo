@@ -31,6 +31,7 @@ struct gf16_xor_aarch64_mutscratch {
 #if defined(__APPLE__)
 	void* jitPage;
 	size_t jitLen;
+	void (*jitFn)(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len);
 #endif
 	gf16_xor_aarch64_certificate certificate;
 };
@@ -150,6 +151,27 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit(
 }
 
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_pack_op(const gf16_xor_aarch64_op* op);
+
+#if defined(__APPLE__)
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_movz(unsigned reg, uint16_t imm16, unsigned shift) {
+	return 0xD2800000u | ((shift & 3u) << 21) | ((uint32_t)imm16 << 5) | (reg & 31u);
+}
+
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_movk(unsigned reg, uint16_t imm16, unsigned shift) {
+	return 0xF2800000u | ((shift & 3u) << 21) | ((uint32_t)imm16 << 5) | (reg & 31u);
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_mov_imm64(uint32_t** code, unsigned reg, uintptr_t value) {
+	write32((*code)++, gf16_xor_aarch64_emit_movz(reg, (uint16_t)(value & 0xffffu), 0));
+	write32((*code)++, gf16_xor_aarch64_emit_movk(reg, (uint16_t)((value >> 16) & 0xffffu), 1));
+	write32((*code)++, gf16_xor_aarch64_emit_movk(reg, (uint16_t)((value >> 32) & 0xffffu), 2));
+	write32((*code)++, gf16_xor_aarch64_emit_movk(reg, (uint16_t)((value >> 48) & 0xffffu), 3));
+}
+
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_br(unsigned reg) {
+	return 0xD61F0000u | ((reg & 31u) << 5);
+}
+#endif
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_packed(
 	gf16_xor_aarch64_certificate* certificate, uint8_t kind, uint8_t dst, uint8_t src1, uint8_t src2, uint8_t src3
@@ -313,6 +335,69 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_ops(
 	gf16_xor_aarch64_store_regs(dst, regs);
 }
 
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_run_set_blocks(
+	void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len,
+	const gf16_xor_aarch64_certificate* certificate
+) {
+	uint8_t* out = (uint8_t*)dst + len;
+	const uint8_t* in = (const uint8_t*)src + len;
+	if(dst == src) {
+		uint8_t tmp[GF16_XOR_AARCH64_STRIDE];
+		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
+			gf16_xor_aarch64_execute_certificate_set(certificate, tmp, in + ptr);
+			memcpy(out + ptr, tmp, sizeof(tmp));
+		}
+	} else {
+		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE)
+			gf16_xor_aarch64_execute_certificate_set(certificate, out + ptr, in + ptr);
+	}
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_run_apply_blocks(
+	void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len,
+	const gf16_xor_aarch64_certificate* certificate
+) {
+	uint8_t* out = (uint8_t*)dst + len;
+	const uint8_t* in = (const uint8_t*)src + len;
+	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE)
+		gf16_xor_aarch64_execute_certificate_apply(certificate, out + ptr, in + ptr);
+}
+
+static void gf16_xor_aarch64_jit_helper_set(
+	void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len,
+	const gf16_xor_aarch64_certificate* certificate
+) {
+	gf16_xor_aarch64_run_set_blocks(dst, src, len, certificate);
+}
+
+static void gf16_xor_aarch64_jit_helper_apply(
+	void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len,
+	const gf16_xor_aarch64_certificate* certificate
+) {
+	gf16_xor_aarch64_run_apply_blocks(dst, src, len, certificate);
+}
+
+#if defined(__APPLE__)
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
+	struct gf16_xor_aarch64_mutscratch* cache, uint8_t mode
+) {
+	if(!cache->jitPage) {
+		cache->jitFn = NULL;
+		return;
+	}
+	uint32_t* code = (uint32_t*)cache->jitPage;
+	void* helper = (mode == GF16_XOR_AARCH64_MODE_SET)
+		? (void*)&gf16_xor_aarch64_jit_helper_set
+		: (void*)&gf16_xor_aarch64_jit_helper_apply;
+	gf16_xor_aarch64_jit_write_begin();
+	gf16_xor_aarch64_emit_mov_imm64(&code, 3, (uintptr_t)&cache->certificate);
+	gf16_xor_aarch64_emit_mov_imm64(&code, 4, (uintptr_t)helper);
+	write32(code++, gf16_xor_aarch64_emit_br(4));
+	gf16_xor_aarch64_jit_write_end(cache->jitPage, (size_t)((uint8_t*)code - (uint8_t*)cache->jitPage));
+	cache->jitFn = (void(*)(void *HEDLEY_RESTRICT, const void *HEDLEY_RESTRICT, size_t))cache->jitPage;
+}
+#endif
+
 static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64_get_certificate(
 	void *HEDLEY_RESTRICT mutScratch, uint16_t coefficient, uint8_t mode,
 	gf16_xor_aarch64_certificate* localCertificate
@@ -327,6 +412,9 @@ static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64
 				gf16_xor_aarch64_build_certificate_set(coefficient, &cache->certificate);
 			else
 				gf16_xor_aarch64_build_certificate_apply(coefficient, &cache->certificate);
+#if defined(__APPLE__)
+			gf16_xor_aarch64_write_jit(cache, mode);
+#endif
 		}
 		return &cache->certificate;
 	}
@@ -541,18 +629,16 @@ void gf16_xor_jit_mul_aarch64(const void *HEDLEY_RESTRICT scratch, void* dst, co
 	}
 	gf16_xor_aarch64_certificate localCertificate;
 	const gf16_xor_aarch64_certificate* certificate = gf16_xor_aarch64_get_certificate(mutScratch, coefficient, GF16_XOR_AARCH64_MODE_SET, &localCertificate);
-	uint8_t* out = (uint8_t*)dst + len;
-	const uint8_t* in = (const uint8_t*)src + len;
-	if(dst == src) {
-		uint8_t tmp[GF16_XOR_AARCH64_STRIDE];
-		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
-			gf16_xor_aarch64_execute_certificate_set(certificate, tmp, in + ptr);
-			memcpy(out + ptr, tmp, sizeof(tmp));
+	if(mutScratch) {
+#if defined(__APPLE__)
+		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)mutScratch;
+		if(cache->jitFn) {
+			cache->jitFn(dst, src, len);
+			return;
 		}
-	} else {
-		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE)
-			gf16_xor_aarch64_execute_certificate_set(certificate, out + ptr, in + ptr);
+#endif
 	}
+	gf16_xor_aarch64_run_set_blocks(dst, src, len, certificate);
 }
 #endif
 
@@ -562,10 +648,16 @@ void gf16_xor_jit_muladd_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDL
 		return;
 	gf16_xor_aarch64_certificate localCertificate;
 	const gf16_xor_aarch64_certificate* certificate = gf16_xor_aarch64_get_certificate(mutScratch, coefficient, GF16_XOR_AARCH64_MODE_APPLY, &localCertificate);
-	uint8_t* out = (uint8_t*)dst + len;
-	const uint8_t* in = (const uint8_t*)src + len;
-	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE)
-		gf16_xor_aarch64_execute_certificate_apply(certificate, out + ptr, in + ptr);
+	if(mutScratch) {
+#if defined(__APPLE__)
+		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)mutScratch;
+		if(cache->jitFn) {
+			cache->jitFn(dst, src, len);
+			return;
+		}
+#endif
+	}
+	gf16_xor_aarch64_run_apply_blocks(dst, src, len, certificate);
 }
 
 void gf16_xor_jit_muladd_prefetch_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch, const void *HEDLEY_RESTRICT prefetch) {
@@ -576,10 +668,16 @@ void gf16_xor_jit_muladd_prefetch_aarch64(const void *HEDLEY_RESTRICT scratch, v
 		__builtin_prefetch(prefetch, 0, 2);
 	gf16_xor_aarch64_certificate localCertificate;
 	const gf16_xor_aarch64_certificate* certificate = gf16_xor_aarch64_get_certificate(mutScratch, coefficient, GF16_XOR_AARCH64_MODE_APPLY, &localCertificate);
-	uint8_t* out = (uint8_t*)dst + len;
-	const uint8_t* in = (const uint8_t*)src + len;
-	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE)
-		gf16_xor_aarch64_execute_certificate_apply(certificate, out + ptr, in + ptr);
+	if(mutScratch) {
+#if defined(__APPLE__)
+		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)mutScratch;
+		if(cache->jitFn) {
+			cache->jitFn(dst, src, len);
+			return;
+		}
+#endif
+	}
+	gf16_xor_aarch64_run_apply_blocks(dst, src, len, certificate);
 }
 
 #if defined(PARPAR_INVERT_SUPPORT)

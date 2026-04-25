@@ -333,6 +333,47 @@ bool test_muladd_matches_reference() {
 #endif
 }
 
+bool test_single_region_mutscratch_matches_interpreter() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  auto srcBytes = make_block();
+  auto dstBytes = make_block();
+  std::rotate(dstBytes.begin(), dstBytes.begin() + 23, dstBytes.end());
+
+  auto preparedSrc = srcBytes;
+  auto preparedMulInterp = srcBytes;
+  auto preparedMulJit = srcBytes;
+  auto preparedApplyInterp = dstBytes;
+  auto preparedApplyJit = dstBytes;
+  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
+  gf16_xor_prepare_aarch64(preparedMulInterp.data(), srcBytes.data(), preparedMulInterp.size());
+  gf16_xor_prepare_aarch64(preparedMulJit.data(), srcBytes.data(), preparedMulJit.size());
+  gf16_xor_prepare_aarch64(preparedApplyInterp.data(), dstBytes.data(), preparedApplyInterp.size());
+  gf16_xor_prepare_aarch64(preparedApplyJit.data(), dstBytes.data(), preparedApplyJit.size());
+
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "single-region mutScratch should allocate")) return false;
+
+  gf16_xor_jit_mul_aarch64(nullptr, preparedMulInterp.data(), preparedSrc.data(), preparedMulInterp.size(), 0x1234u, nullptr);
+  gf16_xor_jit_mul_aarch64(nullptr, preparedMulJit.data(), preparedSrc.data(), preparedMulJit.size(), 0x1234u, mutScratch);
+  if (!require(preparedMulJit == preparedMulInterp, "mutScratch _mul path should match interpreter fallback exactly")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  gf16_xor_jit_muladd_aarch64(nullptr, preparedApplyInterp.data(), preparedSrc.data(), preparedApplyInterp.size(), 0x4455u, nullptr);
+  gf16_xor_jit_muladd_aarch64(nullptr, preparedApplyJit.data(), preparedSrc.data(), preparedApplyJit.size(), 0x4455u, mutScratch);
+  if (!require(preparedApplyJit == preparedApplyInterp, "mutScratch _mul_add path should match interpreter fallback exactly")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+  return true;
+#else
+  return true;
+#endif
+}
+
 std::vector<uint16_t> load_words(const std::vector<uint8_t>& bytes) {
   std::vector<uint16_t> words(kWords);
   std::memcpy(words.data(), bytes.data(), bytes.size());
@@ -685,6 +726,7 @@ int main() {
   if (!test_mul_matches_reference()) return 1;
   if (!test_mul_insitu_matches_reference()) return 1;
   if (!test_muladd_matches_reference()) return 1;
+  if (!test_single_region_mutscratch_matches_interpreter()) return 1;
   if (!test_muladd_multi_matches_reference()) return 1;
   if (!test_muladd_multi_stridepf_matches_reference()) return 1;
   if (!test_muladd_multi_packed_matches_reference()) return 1;
