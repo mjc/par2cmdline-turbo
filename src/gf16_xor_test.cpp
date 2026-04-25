@@ -484,6 +484,10 @@ bool test_galois16mul_aarch64_method() {
     return false;
   }
 
+  void* rawMutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(rawMutScratch != nullptr, "raw AArch64 XOR-JIT mutScratch allocation should succeed")) return false;
+  gf16_xor_jit_uninit_aarch64(rawMutScratch);
+
   Galois16Mul gf(GF16_XOR_JIT_AARCH64);
   if (!require(gf.info().id == GF16_XOR_JIT_AARCH64, "explicit AArch64 XOR-JIT selection should stick")) return false;
   if (!require(gf.info().alignment == 16, "AArch64 XOR-JIT alignment should be 16")) return false;

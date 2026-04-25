@@ -7,14 +7,18 @@
 #include <string.h>
 
 #if defined(__APPLE__) && defined(__aarch64__)
-int gf16_xor_available_aarch64 = 1;
-#else
-int gf16_xor_available_aarch64 = 0;
+# include <pthread.h>
+# include <sys/mman.h>
+# include <unistd.h>
+# include <libkern/OSCacheControl.h>
 #endif
+
+int gf16_xor_available_aarch64 = 0;
 
 #if defined(__aarch64__)
 
 #define GF16_XOR_AARCH64_WORDS 128
+#define GF16_XOR_AARCH64_RET 0xD65F03C0u
 
 struct gf16_xor_aarch64_scratch {
 	uint16_t polynomial;
@@ -24,6 +28,10 @@ struct gf16_xor_aarch64_mutscratch {
 	uint16_t coefficient;
 	uint8_t mode;
 	uint8_t valid;
+#if defined(__APPLE__)
+	void* jitPage;
+	size_t jitLen;
+#endif
 	gf16_xor_aarch64_certificate certificate;
 };
 
@@ -34,6 +42,81 @@ typedef struct {
 	uint64_t lo;
 	uint64_t hi;
 } gf16_xor_aarch64_vec;
+
+#if defined(__APPLE__)
+static HEDLEY_ALWAYS_INLINE size_t gf16_xor_aarch64_jit_pagesize(void) {
+	long pageSize = sysconf(_SC_PAGESIZE);
+	return pageSize > 0 ? (size_t)pageSize : (size_t)16384;
+}
+
+static HEDLEY_ALWAYS_INLINE void* gf16_xor_aarch64_jit_alloc_page(size_t* len) {
+	size_t pageLen = gf16_xor_aarch64_jit_pagesize();
+	void* mem = mmap(NULL, pageLen, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE |
+# ifdef MAP_ANONYMOUS
+		MAP_ANONYMOUS |
+# else
+		MAP_ANON |
+# endif
+		MAP_JIT, -1, 0);
+	if(mem == MAP_FAILED)
+		return NULL;
+	*len = pageLen;
+	return mem;
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_free_page(void* page, size_t len) {
+	if(page)
+		munmap(page, len);
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_write_begin(void) {
+# if defined(__has_builtin)
+#  if __has_builtin(__builtin_available)
+	if(__builtin_available(macOS 11.0, *)) {
+		if(pthread_jit_write_protect_supported_np())
+			pthread_jit_write_protect_np(0);
+	}
+#  endif
+# else
+	if(pthread_jit_write_protect_supported_np())
+		pthread_jit_write_protect_np(0);
+# endif
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_write_end(void* page, size_t len) {
+# if defined(__has_builtin)
+#  if __has_builtin(__builtin_available)
+	if(__builtin_available(macOS 11.0, *)) {
+		if(pthread_jit_write_protect_supported_np())
+			pthread_jit_write_protect_np(1);
+	}
+#  endif
+# else
+	if(pthread_jit_write_protect_supported_np())
+		pthread_jit_write_protect_np(1);
+# endif
+	sys_icache_invalidate(page, len);
+}
+
+static int gf16_xor_aarch64_jit_probe(void) {
+	typedef void(*gf16_xor_aarch64_jit_probe_fn)(void);
+	size_t len = 0;
+	void* page = gf16_xor_aarch64_jit_alloc_page(&len);
+	if(!page)
+		return 0;
+	gf16_xor_aarch64_jit_write_begin();
+	write32(page, GF16_XOR_AARCH64_RET);
+	gf16_xor_aarch64_jit_write_end(page, sizeof(uint32_t));
+	((gf16_xor_aarch64_jit_probe_fn)page)();
+	gf16_xor_aarch64_jit_free_page(page, len);
+	return 1;
+}
+
+__attribute__((constructor))
+static void gf16_xor_aarch64_probe_ctor(void) {
+	gf16_xor_available_aarch64 = gf16_xor_aarch64_jit_probe();
+}
+#endif
 
 void gf16_xor_aarch64_calc_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]) {
 	for(int i=0; i<GF16_XOR_AARCH64_LANES; i++)
@@ -667,7 +750,27 @@ void* gf16_xor_jit_init_mut_aarch64() {
 	struct gf16_xor_aarch64_mutscratch* ret;
 	ALIGN_ALLOC(ret, sizeof(*ret), 16);
 	memset(ret, 0, sizeof(*ret));
+#if defined(__APPLE__)
+	if(gf16_xor_available_aarch64) {
+		ret->jitPage = gf16_xor_aarch64_jit_alloc_page(&ret->jitLen);
+		if(!ret->jitPage) {
+			ALIGN_FREE(ret);
+			gf16_xor_available_aarch64 = 0;
+			return NULL;
+		}
+	}
+#endif
 	return ret;
+}
+
+void gf16_xor_jit_uninit_aarch64(void* scratch) {
+	struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)scratch;
+	if(!cache)
+		return;
+#if defined(__APPLE__)
+	gf16_xor_aarch64_jit_free_page(cache->jitPage, cache->jitLen);
+#endif
+	ALIGN_FREE(cache);
 }
 
 #else
@@ -687,6 +790,9 @@ void* gf16_xor_jit_init_aarch64(int polynomial, int jitOptStrat) {
 }
 void* gf16_xor_jit_init_mut_aarch64() {
 	return NULL;
+}
+void gf16_xor_jit_uninit_aarch64(void* scratch) {
+	UNUSED(scratch);
 }
 void gf16_xor_jit_muladd_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) {
 	UNUSED(scratch); UNUSED(dst); UNUSED(src); UNUSED(len); UNUSED(coefficient); UNUSED(mutScratch);

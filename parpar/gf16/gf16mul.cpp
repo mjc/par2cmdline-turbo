@@ -1581,7 +1581,7 @@ void Galois16Mul::mutScratch_free(void* mutScratch) const {
 			gf16_xor_jit_uninit(mutScratch);
 		break;
 		case GF16_XOR_JIT_AARCH64:
-			ALIGN_FREE(mutScratch);
+			gf16_xor_jit_uninit_aarch64(mutScratch);
 		break;
 		default: break;
 	}
