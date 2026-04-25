@@ -1,0 +1,312 @@
+#include "gf16_xor.h"
+#include "gf16_global.h"
+#include "gf16_muladd_multi.h"
+#include "gf16_neon_common.h"
+
+#include <string.h>
+
+#if defined(__aarch64__)
+int gf16_xor_available_aarch64 = 1;
+#else
+int gf16_xor_available_aarch64 = 0;
+#endif
+
+#if defined(__aarch64__)
+
+#define GF16_XOR_AARCH64_STRIDE 256
+#define GF16_XOR_AARCH64_WIDTH 16
+#define GF16_XOR_AARCH64_LANES 16
+#define GF16_XOR_AARCH64_WORDS 128
+
+struct gf16_xor_aarch64_scratch {
+	uint16_t polynomial;
+};
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]) {
+	for(int i=0; i<GF16_XOR_AARCH64_LANES; i++)
+		masks[i] = 0;
+	
+	uint16_t col = coefficient;
+	for(int inBit=0; inBit<16; inBit++) {
+		unsigned srcLane = 15 - inBit;
+		for(int outBit=0; outBit<16; outBit++) {
+			if(col & (1u << outBit))
+				masks[15 - outBit] |= (uint16_t)(1u << srcLane);
+		}
+		col = GF16_MULTBY_TWO(col);
+	}
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_set_block(uint8_t* dst, const uint8_t* src, const uint16_t masks[GF16_XOR_AARCH64_LANES]) {
+	for(int lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
+		uint64_t lo = 0;
+		uint64_t hi = 0;
+		uint16_t mask = masks[lane];
+		for(int srcLane=0; srcLane<GF16_XOR_AARCH64_LANES; srcLane++) {
+			if(mask & (1u << srcLane)) {
+				lo ^= read64(src + srcLane*GF16_XOR_AARCH64_WIDTH);
+				hi ^= read64(src + srcLane*GF16_XOR_AARCH64_WIDTH + 8);
+			}
+		}
+		write64(dst + lane*GF16_XOR_AARCH64_WIDTH, lo);
+		write64(dst + lane*GF16_XOR_AARCH64_WIDTH + 8, hi);
+	}
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_muladd_block(uint8_t* dst, const uint8_t* src, const uint16_t masks[GF16_XOR_AARCH64_LANES]) {
+	for(int lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
+		uint64_t lo = read64(dst + lane*GF16_XOR_AARCH64_WIDTH);
+		uint64_t hi = read64(dst + lane*GF16_XOR_AARCH64_WIDTH + 8);
+		uint16_t mask = masks[lane];
+		for(int srcLane=0; srcLane<GF16_XOR_AARCH64_LANES; srcLane++) {
+			if(mask & (1u << srcLane)) {
+				lo ^= read64(src + srcLane*GF16_XOR_AARCH64_WIDTH);
+				hi ^= read64(src + srcLane*GF16_XOR_AARCH64_WIDTH + 8);
+			}
+		}
+		write64(dst + lane*GF16_XOR_AARCH64_WIDTH, lo);
+		write64(dst + lane*GF16_XOR_AARCH64_WIDTH + 8, hi);
+	}
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_prepare_block_scalar(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
+	uint8_t* out = (uint8_t*)dst;
+	const uint16_t* in = (const uint16_t*)src;
+	memset(out, 0, GF16_XOR_AARCH64_STRIDE);
+	
+	for(unsigned word=0; word<GF16_XOR_AARCH64_WORDS; word++) {
+		uint16_t value = in[word];
+		unsigned byteIndex = word >> 3;
+		uint8_t bitMask = (uint8_t)(1u << (word & 7));
+		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
+			if(value & (uint16_t)(1u << (15 - lane)))
+				out[lane*GF16_XOR_AARCH64_WIDTH + byteIndex] |= bitMask;
+		}
+	}
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_finish_block_scalar(void *HEDLEY_RESTRICT dst) {
+	const uint8_t* in = (const uint8_t*)dst;
+	uint16_t words[GF16_XOR_AARCH64_WORDS];
+	for(unsigned word=0; word<GF16_XOR_AARCH64_WORDS; word++) {
+		unsigned byteIndex = word >> 3;
+		uint8_t bitMask = (uint8_t)(1u << (word & 7));
+		uint16_t value = 0;
+		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
+			value <<= 1;
+			value |= !!(in[lane*GF16_XOR_AARCH64_WIDTH + byteIndex] & bitMask);
+		}
+		words[word] = value;
+	}
+	memcpy(dst, words, sizeof(words));
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_block_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
+	gf16_xor_aarch64_prepare_block_scalar(dst, src);
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_block_insitu_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
+	uint8_t tmp[GF16_XOR_AARCH64_STRIDE];
+	gf16_xor_aarch64_prepare_block_scalar(tmp, src);
+	memcpy(dst, tmp, sizeof(tmp));
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_blocku_aarch64(void* dst, const void* src, size_t remaining) {
+	uint8_t tmp[GF16_XOR_AARCH64_STRIDE] = {0};
+	memcpy(tmp, src, remaining);
+	gf16_xor_aarch64_prepare_block_scalar(dst, tmp);
+}
+
+void gf16_xor_finish_block_aarch64(void *HEDLEY_RESTRICT dst) {
+	gf16_xor_aarch64_finish_block_scalar(dst);
+}
+
+void gf16_xor_finish_copy_block_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
+	uint8_t tmp[GF16_XOR_AARCH64_STRIDE];
+	memcpy(tmp, src, sizeof(tmp));
+	gf16_xor_aarch64_finish_block_scalar(tmp);
+	memcpy(dst, tmp, sizeof(tmp));
+}
+
+void gf16_xor_finish_copy_blocku_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t bytes) {
+	uint8_t block[GF16_XOR_AARCH64_STRIDE];
+	gf16_xor_finish_copy_block_aarch64(block, src);
+	memcpy(dst, block, bytes);
+}
+
+#ifdef PARPAR_INVERT_SUPPORT
+void gf16_xor_prepare_aarch64(void* dst, const void* src, size_t srcLen) {
+	if(dst == src) {
+		ASSUME(srcLen % GF16_XOR_AARCH64_STRIDE == 0);
+		gf16_prepare(dst, src, srcLen, GF16_XOR_AARCH64_STRIDE, &gf16_xor_prepare_block_insitu_aarch64, &gf16_xor_prepare_blocku_aarch64);
+	} else {
+		gf16_prepare(dst, src, srcLen, GF16_XOR_AARCH64_STRIDE, &gf16_xor_prepare_block_aarch64, &gf16_xor_prepare_blocku_aarch64);
+	}
+}
+
+void gf16_xor_finish_aarch64(void *HEDLEY_RESTRICT dst, size_t len) {
+	gf16_finish(dst, len, GF16_XOR_AARCH64_STRIDE, &gf16_xor_finish_block_aarch64);
+}
+#endif
+
+static HEDLEY_ALWAYS_INLINE uint16_t gf16_xor_aarch64_replace_word(void* data, size_t index, uint16_t newValue) {
+	uint8_t* base = (uint8_t*)data + (index & ~(GF16_XOR_AARCH64_WIDTH*8-1)) * 2;
+	base += (index >> 3) & (GF16_XOR_AARCH64_WIDTH-1);
+	
+	unsigned bitIndex = index & 7;
+	uint8_t byteMask = (uint8_t)(1u << bitIndex);
+	uint16_t oldValue = 0;
+	unsigned shiftedNew = (unsigned)newValue << bitIndex;
+	for(int lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
+		uint8_t byte = base[lane*GF16_XOR_AARCH64_WIDTH];
+		oldValue <<= 1;
+		oldValue |= (byte >> bitIndex) & 1;
+		shiftedNew <<= 1;
+		base[lane*GF16_XOR_AARCH64_WIDTH] = (byte & ~byteMask) | ((shiftedNew >> 16) & byteMask);
+	}
+	return oldValue;
+}
+
+#ifdef PARPAR_INVERT_SUPPORT
+uint16_t gf16_xor16_replace_word_aarch64(void* data, size_t index, uint16_t newValue) {
+	return gf16_xor_aarch64_replace_word(data, index, newValue);
+}
+#endif
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
+	const void *HEDLEY_RESTRICT scratch, uint8_t *HEDLEY_RESTRICT _dst, const unsigned srcScale,
+	GF16_MULADD_MULTI_SRCLIST, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients,
+	const int doPrefetch, const char* _pf
+) {
+	UNUSED(scratch);
+	GF16_MULADD_MULTI_SRC_UNUSED(18);
+	const uint8_t* srcList[18] = {
+		_src1, _src2, _src3, _src4, _src5, _src6, _src7, _src8, _src9,
+		_src10, _src11, _src12, _src13, _src14, _src15, _src16, _src17, _src18
+	};
+	
+	if(doPrefetch && _pf)
+		__builtin_prefetch(_pf, 1, 2);
+	
+	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
+		uint8_t* dst = _dst + ptr;
+		for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
+			uint16_t coefficient = coefficients[srcIndex];
+			if(!coefficient)
+				continue;
+			uint16_t masks[GF16_XOR_AARCH64_LANES];
+			gf16_xor_aarch64_build_masks(coefficient, masks);
+			gf16_xor_aarch64_muladd_block(dst, srcList[srcIndex] + ptr*srcScale, masks);
+		}
+	}
+}
+
+#ifdef PARPAR_INVERT_SUPPORT
+void gf16_xor_jit_mul_aarch64(const void *HEDLEY_RESTRICT scratch, void* dst, const void* src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) {
+	UNUSED(scratch);
+	UNUSED(mutScratch);
+	if(coefficient == 0) {
+		memset(dst, 0, len);
+		return;
+	}
+	uint16_t masks[GF16_XOR_AARCH64_LANES];
+	gf16_xor_aarch64_build_masks(coefficient, masks);
+	uint8_t* out = (uint8_t*)dst + len;
+	const uint8_t* in = (const uint8_t*)src + len;
+	if(dst == src) {
+		uint8_t tmp[GF16_XOR_AARCH64_STRIDE];
+		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
+			gf16_xor_aarch64_set_block(tmp, in + ptr, masks);
+			memcpy(out + ptr, tmp, sizeof(tmp));
+		}
+	} else {
+		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE)
+			gf16_xor_aarch64_set_block(out + ptr, in + ptr, masks);
+	}
+}
+#endif
+
+void gf16_xor_jit_muladd_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) {
+	UNUSED(mutScratch);
+	if(coefficient == 0)
+		return;
+	gf16_muladd_single(scratch, &gf16_xor_muladd_x_aarch64, dst, src, len, coefficient);
+}
+
+void gf16_xor_jit_muladd_prefetch_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch, const void *HEDLEY_RESTRICT prefetch) {
+	UNUSED(mutScratch);
+	if(coefficient == 0)
+		return;
+	gf16_muladd_prefetch_single(scratch, &gf16_xor_muladd_x_aarch64, dst, src, len, coefficient, prefetch);
+}
+
+#if defined(PARPAR_INVERT_SUPPORT)
+GF16_MULADD_MULTI_FUNCS(gf16_xor_jit, _aarch64, gf16_xor_muladd_x_aarch64, 18, GF16_XOR_AARCH64_STRIDE, 0, (void)0)
+#else
+GF16_MULADD_MULTI_FUNCS_STUB(gf16_xor_jit, _aarch64)
+#endif
+
+#ifdef PARPAR_INCLUDE_BASIC_OPS
+GF_PREPARE_PACKED_FUNCS(gf16_xor, _aarch64, GF16_XOR_AARCH64_STRIDE, gf16_xor_prepare_block_aarch64, gf16_xor_prepare_blocku_aarch64, 1, (void)0, uint8x16_t checksum = vdupq_n_u8(0), gf16_checksum_block_neon, gf16_checksum_blocku_neon, gf16_checksum_exp_neon, gf16_checksum_prepare_neon, sizeof(uint8x16_t))
+GF_FINISH_PACKED_FUNCS(gf16_xor, _aarch64, GF16_XOR_AARCH64_STRIDE, gf16_xor_finish_copy_block_aarch64, gf16_xor_finish_copy_blocku_aarch64, 1, (void)0, gf16_checksum_block_neon, gf16_checksum_blocku_neon, gf16_checksum_exp_neon, &gf16_xor_finish_block_aarch64, sizeof(uint8x16_t))
+#else
+GF_PREPARE_PACKED_FUNCS_STUB(gf16_xor, _aarch64)
+GF_FINISH_PACKED_FUNCS_STUB(gf16_xor, _aarch64)
+#endif
+
+void* gf16_xor_jit_init_aarch64(int polynomial, int jitOptStrat) {
+	UNUSED(jitOptStrat);
+	struct gf16_xor_aarch64_scratch* ret;
+	ALIGN_ALLOC(ret, sizeof(*ret), 16);
+	ret->polynomial = (uint16_t)polynomial;
+	return ret;
+}
+
+void* gf16_xor_jit_init_mut_aarch64() {
+	return NULL;
+}
+
+#else
+
+void gf16_xor_finish_block_aarch64(void *HEDLEY_RESTRICT dst) {
+	UNUSED(dst);
+}
+void gf16_xor_finish_copy_block_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
+	UNUSED(dst); UNUSED(src);
+}
+void gf16_xor_finish_copy_blocku_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t bytes) {
+	UNUSED(dst); UNUSED(src); UNUSED(bytes);
+}
+void* gf16_xor_jit_init_aarch64(int polynomial, int jitOptStrat) {
+	UNUSED(polynomial); UNUSED(jitOptStrat);
+	return NULL;
+}
+void* gf16_xor_jit_init_mut_aarch64() {
+	return NULL;
+}
+void gf16_xor_jit_muladd_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) {
+	UNUSED(scratch); UNUSED(dst); UNUSED(src); UNUSED(len); UNUSED(coefficient); UNUSED(mutScratch);
+}
+void gf16_xor_jit_muladd_prefetch_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch, const void *HEDLEY_RESTRICT prefetch) {
+	UNUSED(scratch); UNUSED(dst); UNUSED(src); UNUSED(len); UNUSED(coefficient); UNUSED(mutScratch); UNUSED(prefetch);
+}
+#ifdef PARPAR_INVERT_SUPPORT
+void gf16_xor_prepare_aarch64(void* dst, const void* src, size_t srcLen) {
+	UNUSED(dst); UNUSED(src); UNUSED(srcLen);
+}
+void gf16_xor_finish_aarch64(void *HEDLEY_RESTRICT dst, size_t len) {
+	UNUSED(dst); UNUSED(len);
+}
+void gf16_xor_jit_mul_aarch64(const void *HEDLEY_RESTRICT scratch, void* dst, const void* src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) {
+	UNUSED(scratch); UNUSED(dst); UNUSED(src); UNUSED(len); UNUSED(coefficient); UNUSED(mutScratch);
+}
+uint16_t gf16_xor16_replace_word_aarch64(void* data, size_t index, uint16_t newValue) {
+	UNUSED(data); UNUSED(index); UNUSED(newValue);
+	return 0;
+}
+#endif
+GF16_MULADD_MULTI_FUNCS_STUB(gf16_xor_jit, _aarch64)
+GF_PREPARE_PACKED_FUNCS_STUB(gf16_xor, _aarch64)
+GF_FINISH_PACKED_FUNCS_STUB(gf16_xor, _aarch64)
+
+#endif
