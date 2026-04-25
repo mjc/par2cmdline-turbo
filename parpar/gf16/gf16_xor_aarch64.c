@@ -185,33 +185,43 @@ void gf16_xor_aarch64_execute_program_apply(const gf16_xor_aarch64_program* prog
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_prepare_block_scalar(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
-	uint8_t* out = (uint8_t*)dst;
+	uint16_t* out = (uint16_t*)dst;
 	const uint16_t* in = (const uint16_t*)src;
 	memset(out, 0, GF16_XOR_AARCH64_STRIDE);
 	
-	for(unsigned word=0; word<GF16_XOR_AARCH64_WORDS; word++) {
-		uint16_t value = in[word];
-		unsigned byteIndex = word >> 3;
-		uint8_t bitMask = (uint8_t)(1u << (word & 7));
-		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
-			if(value & (uint16_t)(1u << (15 - lane)))
-				out[lane*GF16_XOR_AARCH64_WIDTH + byteIndex] |= bitMask;
+	for(unsigned group=0; group<8; group++) {
+		for(unsigned word=0; word<16; word++) {
+			uint16_t value = in[group*16 + word];
+			uint16_t bitMask = (uint16_t)(1u << word);
+			for(unsigned lane=0; lane<8; lane++) {
+				if(value & (uint16_t)(1u << (15 - lane)))
+					out[lane*8 + group] |= bitMask;
+			}
+			for(unsigned lane=0; lane<8; lane++) {
+				if(value & (uint16_t)(1u << (7 - lane)))
+					out[64 + lane*8 + group] |= bitMask;
+			}
 		}
 	}
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_finish_block_scalar(void *HEDLEY_RESTRICT dst) {
-	const uint8_t* in = (const uint8_t*)dst;
+	const uint16_t* in = (const uint16_t*)dst;
 	uint16_t words[GF16_XOR_AARCH64_WORDS];
-	for(unsigned word=0; word<GF16_XOR_AARCH64_WORDS; word++) {
-		unsigned byteIndex = word >> 3;
-		uint8_t bitMask = (uint8_t)(1u << (word & 7));
-		uint16_t value = 0;
-		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
-			value <<= 1;
-			value |= !!(in[lane*GF16_XOR_AARCH64_WIDTH + byteIndex] & bitMask);
+	for(unsigned group=0; group<8; group++) {
+		for(unsigned word=0; word<16; word++) {
+			uint16_t bitMask = (uint16_t)(1u << word);
+			uint16_t value = 0;
+			for(unsigned lane=0; lane<8; lane++) {
+				value <<= 1;
+				value |= !!(in[lane*8 + group] & bitMask);
+			}
+			for(unsigned lane=0; lane<8; lane++) {
+				value <<= 1;
+				value |= !!(in[64 + lane*8 + group] & bitMask);
+			}
+			words[group*16 + word] = value;
 		}
-		words[word] = value;
 	}
 	memcpy(dst, words, sizeof(words));
 }
@@ -265,19 +275,27 @@ void gf16_xor_finish_aarch64(void *HEDLEY_RESTRICT dst, size_t len) {
 #endif
 
 static HEDLEY_ALWAYS_INLINE uint16_t gf16_xor_aarch64_replace_word(void* data, size_t index, uint16_t newValue) {
-	uint8_t* base = (uint8_t*)data + (index & ~(GF16_XOR_AARCH64_WIDTH*8-1)) * 2;
-	base += (index >> 3) & (GF16_XOR_AARCH64_WIDTH-1);
-	
-	unsigned bitIndex = index & 7;
-	uint8_t byteMask = (uint8_t)(1u << bitIndex);
+	uint16_t* base = (uint16_t*)data;
+	unsigned group = (unsigned)(index >> 4);
+	uint16_t wordMask = (uint16_t)(1u << (index & 15));
 	uint16_t oldValue = 0;
-	unsigned shiftedNew = (unsigned)newValue << bitIndex;
-	for(int lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
-		uint8_t byte = base[lane*GF16_XOR_AARCH64_WIDTH];
+	for(unsigned lane=0; lane<8; lane++) {
+		uint16_t word = base[lane*8 + group];
 		oldValue <<= 1;
-		oldValue |= (byte >> bitIndex) & 1;
-		shiftedNew <<= 1;
-		base[lane*GF16_XOR_AARCH64_WIDTH] = (byte & ~byteMask) | ((shiftedNew >> 16) & byteMask);
+		oldValue |= !!(word & wordMask);
+		if(newValue & (uint16_t)(1u << (15 - lane)))
+			base[lane*8 + group] = word | wordMask;
+		else
+			base[lane*8 + group] = word & (uint16_t)~wordMask;
+	}
+	for(unsigned lane=0; lane<8; lane++) {
+		uint16_t word = base[64 + lane*8 + group];
+		oldValue <<= 1;
+		oldValue |= !!(word & wordMask);
+		if(newValue & (uint16_t)(1u << (7 - lane)))
+			base[64 + lane*8 + group] = word | wordMask;
+		else
+			base[64 + lane*8 + group] = word & (uint16_t)~wordMask;
 	}
 	return oldValue;
 }

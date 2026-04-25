@@ -43,6 +43,16 @@ std::vector<uint8_t> make_block() {
   return data;
 }
 
+std::vector<uint8_t> make_bytes(size_t size) {
+  std::vector<uint8_t> data(size);
+  uint32_t x = 0x9e3779b9u;
+  for (size_t i = 0; i < data.size(); i++) {
+    x = x * 1103515245u + 12345u;
+    data[i] = static_cast<uint8_t>(x >> 16);
+  }
+  return data;
+}
+
 bool test_prepare_finish_roundtrip() {
 #if defined(__aarch64__)
   auto src = make_block();
@@ -438,6 +448,61 @@ bool test_galois16mul_aarch64_method() {
 #endif
 }
 
+bool test_aarch64_exact_xor_layout() {
+#if defined(__APPLE__) && defined(__aarch64__)
+  std::vector<uint16_t> words(kWords, 0);
+  std::vector<uint8_t> prepared(kBlockBytes, 0);
+
+  words[0] = 0x8000u;
+  gf16_xor_prepare_aarch64(prepared.data(), words.data(), prepared.size());
+  if (!require(prepared[0] == 0x01u && prepared[1] == 0x00u, "word 0 bit 15 should map to lane 0 group 0 mask bit 0")) return false;
+
+  std::fill(words.begin(), words.end(), 0);
+  words[15] = 0x8000u;
+  gf16_xor_prepare_aarch64(prepared.data(), words.data(), prepared.size());
+  if (!require(prepared[0] == 0x00u && prepared[1] == 0x80u, "word 15 bit 15 should map to lane 0 group 0 mask bit 15")) return false;
+
+  std::fill(words.begin(), words.end(), 0);
+  words[16] = 0x8000u;
+  gf16_xor_prepare_aarch64(prepared.data(), words.data(), prepared.size());
+  if (!require(prepared[2] == 0x01u && prepared[3] == 0x00u, "word 16 bit 15 should map to lane 0 group 1 mask bit 0")) return false;
+
+  std::fill(words.begin(), words.end(), 0);
+  words[0] = 0x0080u;
+  gf16_xor_prepare_aarch64(prepared.data(), words.data(), prepared.size());
+  if (!require(prepared[8*16] == 0x01u && prepared[8*16 + 1] == 0x00u, "word 0 bit 7 should map to lane 8 group 0 mask bit 0")) return false;
+
+  std::fill(words.begin(), words.end(), 0);
+  words[0] = 0x0001u;
+  gf16_xor_prepare_aarch64(prepared.data(), words.data(), prepared.size());
+  if (!require(prepared[15*16] == 0x01u && prepared[15*16 + 1] == 0x00u, "word 0 bit 0 should map to lane 15 group 0 mask bit 0")) return false;
+
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_galois16mul_aarch64_partial_packsum() {
+#if defined(__APPLE__) && defined(__aarch64__)
+  Galois16Mul gf(GF16_XOR_JIT_AARCH64);
+
+  constexpr size_t kSliceLen = kBlockBytes * 2;
+  constexpr size_t kChunkLen = kBlockBytes * 3;
+  auto src = make_bytes(kSliceLen);
+  std::vector<uint8_t> packed(kChunkLen);
+  std::vector<uint8_t> partialPacked(kChunkLen);
+
+  gf.prepare_packed_cksum(packed.data(), src.data(), src.size(), kSliceLen, 1, 0, kChunkLen);
+  gf.prepare_partial_packsum(partialPacked.data(), src.data(), src.size(), kSliceLen, 1, 0, kChunkLen, 0, kBlockBytes);
+  gf.prepare_partial_packsum(partialPacked.data(), src.data(), src.size(), kSliceLen, 1, 0, kChunkLen, kBlockBytes, kBlockBytes);
+  if (!require(partialPacked == packed, "partial packsum prepare should reproduce the full packed checksum layout")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -454,6 +519,8 @@ int main() {
   if (!test_muladd_multi_packed_matches_reference()) return 1;
   if (!test_muladd_multi_packpf_matches_reference()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
+  if (!test_aarch64_exact_xor_layout()) return 1;
+  if (!test_galois16mul_aarch64_partial_packsum()) return 1;
   std::cout << "SUCCESS: gf16_xor_test complete." << std::endl;
   return 0;
 }
