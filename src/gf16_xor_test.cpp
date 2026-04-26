@@ -1016,6 +1016,46 @@ bool test_multi_region_jit_reuse_after_single() {
 #endif
 }
 
+bool test_multi_region_two_key_jit_reuse() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "two-key multi-region JIT mutScratch should allocate")) return false;
+
+  const uint16_t coeffsA[2] = {0x1234u, 0x2201u};
+  const uint16_t coeffsB[2] = {0x3345u, 0x5567u};
+  for (unsigned round = 0; round < 4; round++) {
+    auto src0 = make_bytes(3 * kBlockBytes);
+    auto src1 = make_bytes(3 * kBlockBytes);
+    auto dst = make_bytes(3 * kBlockBytes);
+    std::rotate(src0.begin(), src0.begin() + (7 + round * 9), src0.end());
+    std::rotate(src1.begin(), src1.begin() + (13 + round * 11), src1.end());
+
+    auto preparedSrc0 = src0;
+    auto preparedSrc1 = src1;
+    auto direct = dst;
+    auto jit = dst;
+    gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
+    gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
+    gf16_xor_prepare_aarch64(direct.data(), dst.data(), direct.size());
+    gf16_xor_prepare_aarch64(jit.data(), dst.data(), jit.size());
+
+    const void* srcPtrs[2] = {preparedSrc0.data(), preparedSrc1.data()};
+    const uint16_t* coeffs = (round & 1) ? coeffsB : coeffsA;
+    gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, direct.data(), srcPtrs, direct.size(), coeffs, nullptr);
+    gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, jit.data(), srcPtrs, jit.size(), coeffs, mutScratch);
+    if (!require(jit == direct, "two-key multi-region JIT reuse should match direct execution")) {
+      gf16_xor_jit_uninit_aarch64(mutScratch);
+      return false;
+    }
+  }
+
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_manual_multi_jit_certificate() {
 #if defined(__APPLE__) && defined(__aarch64__)
   auto srcBytes = make_bytes(2 * kBlockBytes);
@@ -1274,6 +1314,7 @@ int main() {
   if (!test_multi_region_cached_jit_reuse()) return 1;
   if (!test_multi_region_partial_coefficient_reuse()) return 1;
   if (!test_multi_region_jit_reuse_after_single()) return 1;
+  if (!test_multi_region_two_key_jit_reuse()) return 1;
   if (!test_manual_multi_jit_certificate()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
   if (!test_aarch64_exact_xor_layout()) return 1;
