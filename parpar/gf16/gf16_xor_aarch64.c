@@ -508,17 +508,32 @@ static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_build_program(
 	program->opCount = 0;
 	for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
 		uint16_t mask = masks[lane];
+		uint8_t srcLanes[GF16_XOR_AARCH64_LANES];
+		unsigned srcCount = 0;
 		if(!mask)
 			continue;
-		if(!apply) {
-			uint8_t srcLane = (uint8_t)__builtin_ctz(mask);
-			gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_MOV, lane, (uint8_t)(16 + srcLane), 0, 0);
+		while(mask) {
+			srcLanes[srcCount++] = (uint8_t)(16 + __builtin_ctz(mask));
 			mask &= (uint16_t)(mask - 1);
 		}
-		while(mask) {
-			uint8_t srcLane = (uint8_t)__builtin_ctz(mask);
-			gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR2, lane, lane, (uint8_t)(16 + srcLane), 0);
-			mask &= (uint16_t)(mask - 1);
+		if(apply) {
+			if(srcCount == 1) {
+				gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[0], 0);
+			} else {
+				gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR3, lane, lane, srcLanes[0], srcLanes[1]);
+				for(unsigned srcIndex=2; srcIndex<srcCount; srcIndex++)
+					gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[srcIndex], 0);
+			}
+		} else {
+			if(srcCount == 1) {
+				gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_MOV, lane, srcLanes[0], 0, 0);
+			} else if(srcCount == 2) {
+				gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR2, lane, srcLanes[0], srcLanes[1], 0);
+			} else {
+				gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR3, lane, srcLanes[0], srcLanes[1], srcLanes[2]);
+				for(unsigned srcIndex=3; srcIndex<srcCount; srcIndex++)
+					gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[srcIndex], 0);
+			}
 		}
 	}
 	return program->opCount;
@@ -540,17 +555,32 @@ static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_build_certificate(
 	certificate->opCount = 0;
 	for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
 		uint16_t mask = masks[lane];
+		uint8_t srcLanes[GF16_XOR_AARCH64_LANES];
+		unsigned srcCount = 0;
 		if(!mask)
 			continue;
-		if(!apply) {
-			uint8_t srcLane = (uint8_t)__builtin_ctz(mask);
-			gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_MOV, lane, (uint8_t)(16 + srcLane), 0, 0);
+		while(mask) {
+			srcLanes[srcCount++] = (uint8_t)(16 + __builtin_ctz(mask));
 			mask &= (uint16_t)(mask - 1);
 		}
-		while(mask) {
-			uint8_t srcLane = (uint8_t)__builtin_ctz(mask);
-			gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR2, lane, lane, (uint8_t)(16 + srcLane), 0);
-			mask &= (uint16_t)(mask - 1);
+		if(apply) {
+			if(srcCount == 1) {
+				gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[0], 0);
+			} else {
+				gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR3, lane, lane, srcLanes[0], srcLanes[1]);
+				for(unsigned srcIndex=2; srcIndex<srcCount; srcIndex++)
+					gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[srcIndex], 0);
+			}
+		} else {
+			if(srcCount == 1) {
+				gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_MOV, lane, srcLanes[0], 0, 0);
+			} else if(srcCount == 2) {
+				gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR2, lane, srcLanes[0], srcLanes[1], 0);
+			} else {
+				gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR3, lane, srcLanes[0], srcLanes[1], srcLanes[2]);
+				for(unsigned srcIndex=3; srcIndex<srcCount; srcIndex++)
+					gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[srcIndex], 0);
+			}
 		}
 	}
 	return certificate->opCount;

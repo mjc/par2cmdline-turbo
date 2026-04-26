@@ -170,12 +170,13 @@ bool test_program_interpreter_matches_reference() {
   if (!require(setBuiltOps == setOps, "built set certificate op count should match encoded program")) return false;
   if (!require(applyBuiltOps == applyOps, "built apply certificate op count should match encoded program")) return false;
   for (unsigned i = 0; i < setOps; i++) {
-    if (!require(setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_MOV || setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR2,
-                 "set program should currently use MOV/XOR2 only")) return false;
+    if (!require(setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_MOV || setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR2 ||
+                 setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3,
+                 "set program should only use MOV/XOR2/XOR3")) return false;
   }
   for (unsigned i = 0; i < applyOps; i++) {
-    if (!require(applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR2,
-                 "apply program should currently use XOR2 only")) return false;
+    if (!require(applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR2 || applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3,
+                 "apply program should only use XOR2/XOR3")) return false;
   }
   gf16_xor_aarch64_encode_program(&setProgram, &setCertificate);
   gf16_xor_aarch64_encode_program(&applyProgram, &applyCertificate);
@@ -232,6 +233,30 @@ bool test_program_interpreter_matches_reference() {
   if (!require(gf16_xor_aarch64_build_program_apply(0, &zeroProgram) == 0, "zero APPLY coefficient should build an empty program")) return false;
   if (!require(gf16_xor_aarch64_build_certificate_set(0, &zeroCertificate) == 0, "zero SET coefficient should build an empty certificate")) return false;
   if (!require(gf16_xor_aarch64_build_certificate_apply(0, &zeroCertificate) == 0, "zero APPLY coefficient should build an empty certificate")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_builder_emits_xor3() {
+#if defined(__aarch64__)
+  bool foundSetXor3 = false;
+  bool foundApplyXor3 = false;
+  for (uint32_t coeff = 1; coeff <= 0xffffu && (!foundSetXor3 || !foundApplyXor3); coeff++) {
+    gf16_xor_aarch64_program setProgram{};
+    gf16_xor_aarch64_program applyProgram{};
+    gf16_xor_aarch64_build_program_set(static_cast<uint16_t>(coeff), &setProgram);
+    gf16_xor_aarch64_build_program_apply(static_cast<uint16_t>(coeff), &applyProgram);
+    for (unsigned i = 0; i < setProgram.opCount; i++) {
+      if (setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3) foundSetXor3 = true;
+    }
+    for (unsigned i = 0; i < applyProgram.opCount; i++) {
+      if (applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3) foundApplyXor3 = true;
+    }
+  }
+  if (!require(foundSetXor3, "set builder should emit XOR3 for at least one coefficient")) return false;
+  if (!require(foundApplyXor3, "apply builder should emit XOR3 for at least one coefficient")) return false;
   return true;
 #else
   return true;
@@ -1197,6 +1222,7 @@ int main() {
   if (!test_dependency_builder()) return 1;
   if (!test_replace_word()) return 1;
   if (!test_program_interpreter_matches_reference()) return 1;
+  if (!test_builder_emits_xor3()) return 1;
   if (!test_mul_matches_reference()) return 1;
   if (!test_mul_insitu_matches_reference()) return 1;
   if (!test_muladd_matches_reference()) return 1;
