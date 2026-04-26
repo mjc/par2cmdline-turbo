@@ -549,10 +549,10 @@ bool test_muladd_multi_packpf_matches_reference() {
 
 bool test_multi_region_mutscratch_matches_interpreter() {
 #if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
-  auto src0 = make_block();
-  auto src1 = make_block();
+  auto src0 = make_bytes(3 * kBlockBytes);
+  auto src1 = make_bytes(3 * kBlockBytes);
   std::rotate(src1.begin(), src1.begin() + 31, src1.end());
-  auto dst = make_block();
+  auto dst = make_bytes(3 * kBlockBytes);
 
   auto preparedSrc0 = src0;
   auto preparedSrc1 = src1;
@@ -575,23 +575,26 @@ bool test_multi_region_mutscratch_matches_interpreter() {
     return false;
   }
 
-  std::vector<uint8_t> preparedStride(2 * kBlockBytes);
-  gf16_xor_prepare_aarch64(preparedStride.data(), src0.data(), kBlockBytes);
-  gf16_xor_prepare_aarch64(preparedStride.data() + kBlockBytes, src1.data(), kBlockBytes);
+  std::vector<uint8_t> preparedStride(2 * src0.size());
+  gf16_xor_prepare_aarch64(preparedStride.data(), src0.data(), src0.size());
+  gf16_xor_prepare_aarch64(preparedStride.data() + src0.size(), src1.data(), src1.size());
   auto strideInterp = dst;
   auto strideJit = dst;
   gf16_xor_prepare_aarch64(strideInterp.data(), dst.data(), strideInterp.size());
   gf16_xor_prepare_aarch64(strideJit.data(), dst.data(), strideJit.size());
-  gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, kBlockBytes, strideInterp.data(), preparedStride.data(), strideInterp.size(), coeffs, nullptr, preparedStride.data());
-  gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, kBlockBytes, strideJit.data(), preparedStride.data(), strideJit.size(), coeffs, mutScratch, preparedStride.data());
+  gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, src0.size(), strideInterp.data(), preparedStride.data(), strideInterp.size(), coeffs, nullptr, preparedStride.data());
+  gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, src0.size(), strideJit.data(), preparedStride.data(), strideJit.size(), coeffs, mutScratch, preparedStride.data());
   if (!require(strideJit == strideInterp, "mutScratch stridepf path should match interpreter fallback exactly")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
 
-  std::vector<uint8_t> packed(2 * kBlockBytes);
-  gf16_xor_prepare_aarch64(packed.data(), src0.data(), kBlockBytes);
-  gf16_xor_prepare_aarch64(packed.data() + kBlockBytes, src1.data(), kBlockBytes);
+  std::vector<uint8_t> packed(2 * src0.size());
+  for (size_t block = 0; block < src0.size(); block += kBlockBytes) {
+    size_t packedOffset = (block / kBlockBytes) * 2 * kBlockBytes;
+    gf16_xor_prepare_aarch64(packed.data() + packedOffset, src0.data() + block, kBlockBytes);
+    gf16_xor_prepare_aarch64(packed.data() + packedOffset + kBlockBytes, src1.data() + block, kBlockBytes);
+  }
   auto packedInterp = dst;
   auto packedJit = dst;
   gf16_xor_prepare_aarch64(packedInterp.data(), dst.data(), packedInterp.size());
