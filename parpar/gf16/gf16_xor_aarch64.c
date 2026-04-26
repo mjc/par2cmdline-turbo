@@ -43,9 +43,17 @@ struct gf16_xor_aarch64_mutscratch {
 #if defined(__APPLE__)
 	void* jitPage;
 	size_t jitLen;
+	void* multiJitCache;
+	size_t multiJitCacheLen;
+	uint8_t multiJitCacheValid;
+	uint8_t multiJitCacheSrcCount;
+	uint8_t multiJitCacheSrcScale;
 	void (*jitFn)(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len);
 #endif
 	uint16_t multiCoefficients[18];
+#if defined(__APPLE__)
+	uint16_t multiJitCacheCoefficients[18];
+#endif
 	struct {
 		uint16_t coefficient;
 		uint8_t valid;
@@ -313,17 +321,26 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_restore_preserved(uint32_
 
 typedef void (*gf16_xor_aarch64_jit_multi_fn)(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT srcPtrs, size_t len);
 
+static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_multi_key_eq(
+	unsigned storedSrcCount, unsigned storedSrcScale, const uint16_t* storedCoefficients,
+	unsigned srcCount, const uint16_t* coefficients, unsigned srcScale
+) {
+	if(storedSrcCount != srcCount || storedSrcScale != srcScale)
+		return 0;
+	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
+		if(storedCoefficients[srcIndex] != coefficients[srcIndex])
+			return 0;
+	}
+	return 1;
+}
+
 static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_multi_key_matches(
 	const struct gf16_xor_aarch64_mutscratch* cache, unsigned srcCount,
 	const uint16_t* coefficients, unsigned srcScale
 ) {
-	if(!cache->multiValid || cache->multiSrcCount != srcCount || cache->multiSrcScale != srcScale)
+	if(!cache->multiValid)
 		return 0;
-	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
-		if(cache->multiCoefficients[srcIndex] != coefficients[srcIndex])
-			return 0;
-	}
-	return 1;
+	return gf16_xor_aarch64_multi_key_eq(cache->multiSrcCount, cache->multiSrcScale, cache->multiCoefficients, srcCount, coefficients, srcScale);
 }
 
 static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
@@ -332,6 +349,22 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 ) {
 	if(gf16_xor_aarch64_multi_key_matches(cache, srcCount, coefficients, srcScale))
 		return 1;
+	if(
+		cache->multiJitCache &&
+		cache->multiJitCacheValid &&
+		gf16_xor_aarch64_multi_key_eq(
+			cache->multiJitCacheSrcCount, cache->multiJitCacheSrcScale, cache->multiJitCacheCoefficients,
+			srcCount, coefficients, srcScale
+		)
+	) {
+		if(gf16_xor_aarch64_jit_copy(cache->jitPage, cache->multiJitCache, cache->multiJitCacheLen)) {
+			cache->multiValid = 1;
+			cache->multiSrcCount = (uint8_t)srcCount;
+			cache->multiSrcScale = (uint8_t)srcScale;
+			memcpy(cache->multiCoefficients, coefficients, srcCount * sizeof(uint16_t));
+			return 1;
+		}
+	}
 	size_t words = GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + 1 + 16 + 16 + 4 + 1; /* save/restore q8-q15 + movz x3,#0 + load/store dst lanes + loop maintenance + ret */
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		words += 2 + GF16_XOR_AARCH64_LANES; /* ldr source base + add current offset + source lane loads */
@@ -414,7 +447,8 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	}
 	gf16_xor_aarch64_emit_restore_preserved(&code);
 	write32(code++, GF16_XOR_AARCH64_RET);
-	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, (size_t)((uint8_t*)code - (uint8_t*)codeBuf))) {
+	size_t codeBytes = (size_t)((uint8_t*)code - (uint8_t*)codeBuf);
+	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, codeBytes)) {
 		cache->multiValid = 0;
 		return 0;
 	}
@@ -422,6 +456,14 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	cache->multiSrcCount = (uint8_t)srcCount;
 	cache->multiSrcScale = (uint8_t)srcScale;
 	memcpy(cache->multiCoefficients, coefficients, srcCount * sizeof(uint16_t));
+	if(cache->multiJitCache && codeBytes <= cache->jitLen) {
+		memcpy(cache->multiJitCache, codeBuf, codeBytes);
+		cache->multiJitCacheLen = codeBytes;
+		cache->multiJitCacheValid = 1;
+		cache->multiJitCacheSrcCount = (uint8_t)srcCount;
+		cache->multiJitCacheSrcScale = (uint8_t)srcScale;
+		memcpy(cache->multiJitCacheCoefficients, coefficients, srcCount * sizeof(uint16_t));
+	}
 	return 1;
 }
 #endif
@@ -1407,6 +1449,7 @@ void* gf16_xor_jit_init_mut_aarch64() {
 			gf16_xor_available_aarch64 = 0;
 			return NULL;
 		}
+		ret->multiJitCache = malloc(ret->jitLen);
 	}
 #endif
 	return ret;
@@ -1418,6 +1461,7 @@ void gf16_xor_jit_uninit_aarch64(void* scratch) {
 		return;
 #if defined(__APPLE__)
 	gf16_xor_aarch64_jit_free_page(cache->jitPage, cache->jitLen);
+	free(cache->multiJitCache);
 #endif
 	ALIGN_FREE(cache);
 }
