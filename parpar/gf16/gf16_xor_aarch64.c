@@ -351,16 +351,9 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_store_regs(
 	}
 }
 
-static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_ops(
-	uint16_t opCount, const uint32_t* ops, uint8_t* dst, const uint8_t* src, int apply
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_apply_ops_to_regs(
+	uint16_t opCount, const uint32_t* ops, gf16_xor_aarch64_vec regs[GF16_XOR_AARCH64_LANES], const uint8_t* src
 ) {
-	gf16_xor_aarch64_vec regs[GF16_XOR_AARCH64_LANES];
-	for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
-		if(apply)
-			regs[lane] = gf16_xor_aarch64_load_lane(dst, lane);
-		else
-			regs[lane].lo = regs[lane].hi = 0;
-	}
 	for(uint16_t i=0; i<opCount; i++) {
 		gf16_xor_aarch64_op unpacked = gf16_xor_aarch64_unpack_op(ops[i]);
 		const gf16_xor_aarch64_op* op = &unpacked;
@@ -384,6 +377,31 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_ops(
 				abort();
 		}
 	}
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_ops(
+	uint16_t opCount, const uint32_t* ops, uint8_t* dst, const uint8_t* src, int apply
+) {
+	gf16_xor_aarch64_vec regs[GF16_XOR_AARCH64_LANES];
+	for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++) {
+		if(apply)
+			regs[lane] = gf16_xor_aarch64_load_lane(dst, lane);
+		else
+			regs[lane].lo = regs[lane].hi = 0;
+	}
+	gf16_xor_aarch64_apply_ops_to_regs(opCount, ops, regs, src);
+	gf16_xor_aarch64_store_regs(dst, regs);
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_certificates_apply(
+	unsigned srcCount, const gf16_xor_aarch64_certificate* const* certificates,
+	uint8_t* dst, const uint8_t* const* srcList
+) {
+	gf16_xor_aarch64_vec regs[GF16_XOR_AARCH64_LANES];
+	for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+		regs[lane] = gf16_xor_aarch64_load_lane(dst, lane);
+	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++)
+		gf16_xor_aarch64_apply_ops_to_regs(certificates[srcIndex]->opCount, certificates[srcIndex]->ops, regs, srcList[srcIndex]);
 	gf16_xor_aarch64_store_regs(dst, regs);
 }
 
@@ -698,19 +716,27 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 		return;
 	}
 
+	gf16_xor_aarch64_certificate certificates[18];
+	const gf16_xor_aarch64_certificate* certificatePtrs[18];
+	unsigned activeCount = 0;
+	for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
+		if(!coefficients[srcIndex])
+			continue;
+		gf16_xor_aarch64_build_certificate_apply(coefficients[srcIndex], &certificates[activeCount]);
+		certificatePtrs[activeCount] = &certificates[activeCount];
+		srcList[activeCount] = srcList[srcIndex];
+		activeCount++;
+	}
+
 	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
 		uint8_t* dst = _dst + ptr;
-		for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
-			if(!coefficients[srcIndex])
-				continue;
-			gf16_xor_jit_muladd_aarch64(
-				scratch,
-				dst,
-				srcList[srcIndex] + ptr*srcScale,
-				GF16_XOR_AARCH64_STRIDE,
-				coefficients[srcIndex],
-				gf16_xor_aarch64_tls_mutScratch
-			);
+		const uint8_t* blockSrcList[18];
+		for(unsigned srcIndex=0; srcIndex<activeCount; srcIndex++)
+			blockSrcList[srcIndex] = srcList[srcIndex] + ptr*srcScale;
+		if(activeCount)
+			gf16_xor_aarch64_execute_certificates_apply(activeCount, certificatePtrs, dst, blockSrcList);
+		else {
+			(void)scratch;
 		}
 	}
 }
