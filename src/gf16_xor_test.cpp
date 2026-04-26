@@ -1066,6 +1066,9 @@ bool test_galois16mul_aarch64_method() {
   if (!require(gf.info().alignment == 16, "AArch64 XOR-JIT alignment should be 16")) return false;
   if (!require(gf.info().stride == kBlockBytes, "AArch64 XOR-JIT stride should be 256")) return false;
   if (!require(gf.info().cksumSize == 16, "AArch64 XOR-JIT checksum size should be 16")) return false;
+  if (!require(gf.info().prefetchDownscale == 1, "AArch64 XOR-JIT prefetch downscale should be 1")) return false;
+  if (!require(gf.info().idealInputMultiple == 1, "AArch64 XOR-JIT ideal input multiple should be 1")) return false;
+  if (!require(gf.info().idealChunkSize == 64 * 1024, "AArch64 XOR-JIT ideal chunk size should be 64KiB")) return false;
 
   auto srcBytes = make_block();
   auto dstBytes = make_block();
