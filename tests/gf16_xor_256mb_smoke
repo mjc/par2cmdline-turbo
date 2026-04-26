@@ -7,6 +7,7 @@ bytes="${GF16_XOR_256MB_BYTES:-268435456}"
 mode="${GF16_XOR_256MB_MODE:-smoke}"
 runs="${GF16_XOR_256MB_RUNS:-3}"
 workdir="${GF16_XOR_256MB_WORKDIR:-}"
+reportdir="${GF16_XOR_256MB_REPORT_DIR:-}"
 blocksize="${GF16_XOR_256MB_BLOCK_SIZE:-$((bytes / 2))}"
 recoveryblocks="${GF16_XOR_256MB_RECOVERY_BLOCKS:-2}"
 expected_method="${GF16_XOR_256MB_EXPECT_METHOD:-Xor-Jit (AArch64)}"
@@ -25,6 +26,12 @@ fi
 
 if [ -z "$workdir" ]; then
   workdir="$(mktemp -d "${TMPDIR:-/tmp}/gf16-xor-256mb.XXXXXX")"
+fi
+if [ "$mode" = "perf" ] && [ -z "$reportdir" ]; then
+  reportdir="$execdir/perf-results/gf16-xor-aarch64/$(date -u +%Y%m%dT%H%M%SZ)"
+fi
+if [ -n "$reportdir" ]; then
+  mkdir -p "$reportdir"
 fi
 
 cleanup() {
@@ -73,11 +80,28 @@ if [ ! -x "$execdir/tests/gf16_xor_perf_smoke" ]; then
   run_cmd make -j2 tests/gf16_xor_perf_smoke
 fi
 
+if [ -n "$reportdir" ]; then
+  {
+    echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "git_commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo "git_dirty=$(git diff --quiet --ignore-submodules HEAD -- 2>/dev/null && echo no || echo yes)"
+    echo "uname=$(uname -a)"
+    echo "bytes=$bytes"
+    echo "blocksize=$blocksize"
+    echo "recoveryblocks=$recoveryblocks"
+    echo "expected_method=$expected_method"
+  } >"$reportdir/metadata.txt"
+fi
+
 if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
   hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/gf16-direct.hyperfine.json" \
     "$execdir/tests/gf16_xor_perf_smoke --bytes $bytes --smoke --require-aarch64-xor-jit"
 else
-  run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --require-aarch64-xor-jit
+  run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --require-aarch64-xor-jit >"$workdir/gf16-direct.jsonl"
+  cat "$workdir/gf16-direct.jsonl"
+fi
+if [ "$mode" = "perf" ]; then
+  "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --require-aarch64-xor-jit >"$workdir/gf16-direct.jsonl"
 fi
 run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --require-aarch64-xor-jit
 
@@ -122,4 +146,12 @@ test -f recovery.par2 || { echo "ERROR: expected recovery.par2 was not created";
 ls recovery*.par2 >/dev/null 2>&1 || { echo "ERROR: expected recovery files were not created"; exit 1; }
 run_counters par2-verify sh -c "$verify_cmd"
 
+if [ -n "$reportdir" ]; then
+  cp "$workdir"/metadata.txt "$reportdir"/ 2>/dev/null || true
+  cp "$workdir"/*.json "$reportdir"/ 2>/dev/null || true
+  cp "$workdir"/*.jsonl "$reportdir"/ 2>/dev/null || true
+  cp "$workdir"/*.txt "$reportdir"/ 2>/dev/null || true
+  cp "$workdir"/par2-create*.log "$reportdir"/ 2>/dev/null || true
+  echo "performance report: $reportdir"
+fi
 echo "SUCCESS: 256MB create-and-verify smoke complete."

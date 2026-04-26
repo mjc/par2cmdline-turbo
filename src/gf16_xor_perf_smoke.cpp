@@ -21,6 +21,15 @@ struct Scenario {
   uint16_t coefficients[9];
 };
 
+struct RunResult {
+  const char* scenario;
+  Galois16Methods requestedMethod;
+  Galois16Methods resolvedMethod;
+  double seconds;
+  bool correct;
+  bool skipped;
+};
+
 uint64_t fnv1a64(const void* data, size_t len) {
   const uint8_t* bytes = static_cast<const uint8_t*>(data);
   uint64_t hash = 1469598103934665603ull;
@@ -47,6 +56,13 @@ bool method_available(Galois16Methods method) {
 
 const char* json_bool(bool value) {
   return value ? "true" : "false";
+}
+
+bool is_xor_jit_method(Galois16Methods method) {
+  return method == GF16_XOR_JIT_AARCH64 ||
+         method == GF16_XOR_JIT_SSE2 ||
+         method == GF16_XOR_JIT_AVX2 ||
+         method == GF16_XOR_JIT_AVX512;
 }
 
 size_t align_to(size_t value, size_t stride) {
@@ -147,10 +163,12 @@ int main(int argc, char** argv) {
 
   bool ok = true;
   bool ranAarch64XorJit = false;
+  std::vector<RunResult> results;
   for (const Scenario& scenario : scenarios) {
     uint64_t expected = run_scenario_hash(GF16_LOOKUP, scenario, src, dst, nullptr);
     for (Galois16Methods requestedMethod : methods) {
       if (!method_available(requestedMethod)) {
+        results.push_back({scenario.name, requestedMethod, requestedMethod, 0.0, true, true});
         std::cout << "{\"scenario\":\"" << scenario.name
                   << "\",\"method\":\"" << Galois16Mul::methodToText(requestedMethod)
                   << "\",\"bytes\":" << bytes
@@ -164,6 +182,7 @@ int main(int argc, char** argv) {
         ranAarch64XorJit = true;
       bool match = actual == expected;
       ok = ok && match;
+      results.push_back({scenario.name, requestedMethod, resolved.info().id, seconds, match, false});
       std::cout << "{\"scenario\":\"" << scenario.name
                 << "\",\"method\":\"" << Galois16Mul::methodToText(resolved.info().id)
                 << "\",\"requested_method\":\"" << Galois16Mul::methodToText(requestedMethod)
@@ -175,6 +194,32 @@ int main(int argc, char** argv) {
                 << ",\"correct\":" << json_bool(match)
                 << ",\"result\":\"" << (match ? "ok" : "mismatch") << "\"}" << std::endl;
     }
+  }
+
+  for (const Scenario& scenario : scenarios) {
+    const RunResult* xorResult = nullptr;
+    const RunResult* bestNonXor = nullptr;
+    for (const RunResult& result : results) {
+      if (std::strcmp(result.scenario, scenario.name) != 0 || result.skipped || !result.correct)
+        continue;
+      if (result.resolvedMethod == GF16_XOR_JIT_AARCH64)
+        xorResult = &result;
+      else if (!is_xor_jit_method(result.resolvedMethod)) {
+        if (!bestNonXor || result.seconds < bestNonXor->seconds)
+          bestNonXor = &result;
+      }
+    }
+    if (!xorResult || !bestNonXor)
+      continue;
+    double ratio = xorResult->seconds > 0.0 ? bestNonXor->seconds / xorResult->seconds : 0.0;
+    std::cout << "{\"scenario\":\"" << scenario.name
+              << "\",\"comparison\":\"aarch64_xor_jit_vs_best_non_xor_jit\""
+              << ",\"bytes\":" << bytes
+              << ",\"aarch64_xor_jit_seconds\":" << xorResult->seconds
+              << ",\"best_non_xor_jit_method\":\"" << Galois16Mul::methodToText(bestNonXor->resolvedMethod) << "\""
+              << ",\"best_non_xor_jit_seconds\":" << bestNonXor->seconds
+              << ",\"speedup_vs_best_non_xor_jit\":" << ratio
+              << ",\"result\":\"comparison\"}" << std::endl;
   }
 
   if (requireAarch64XorJit && !ranAarch64XorJit) {

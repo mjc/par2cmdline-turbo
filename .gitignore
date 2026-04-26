@@ -49,6 +49,7 @@ Debug/
 test.*
 # Linux perf record output
 perf.*
+perf-results/
 # gcc -fprofile-use
 *.gcda
 
