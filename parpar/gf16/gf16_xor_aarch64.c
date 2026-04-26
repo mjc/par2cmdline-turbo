@@ -763,23 +763,6 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 	if(doPrefetch && _pf)
 		__builtin_prefetch(_pf, 1, 2);
 
-	if(gf16_xor_aarch64_tls_mutScratch && srcScale == 1) {
-		uint8_t* dstBase = _dst - len;
-		for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
-			if(!coefficients[srcIndex])
-				continue;
-			gf16_xor_jit_muladd_aarch64(
-				scratch,
-				dstBase,
-				srcList[srcIndex] - len,
-				len,
-				coefficients[srcIndex],
-				gf16_xor_aarch64_tls_mutScratch
-			);
-		}
-		return;
-	}
-
 	gf16_xor_aarch64_certificate certificates[18];
 	const gf16_xor_aarch64_certificate* certificatePtrs[18];
 	unsigned activeCount = 0;
@@ -806,6 +789,20 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 			return;
 		}
 #endif
+		if(srcScale == 1) {
+			uint8_t* dstBase = _dst - len;
+			for(unsigned srcIndex=0; srcIndex<activeCount; srcIndex++) {
+				gf16_xor_jit_muladd_aarch64(
+					scratch,
+					dstBase,
+					srcList[srcIndex] - len,
+					len,
+					coefficients[srcIndex],
+					gf16_xor_aarch64_tls_mutScratch
+				);
+			}
+			return;
+		}
 	}
 
 	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
