@@ -44,6 +44,12 @@ typedef struct {
 	uint64_t hi;
 } gf16_xor_aarch64_vec;
 
+#if defined(__GNUC__)
+static __thread void* gf16_xor_aarch64_tls_mutScratch = NULL;
+#else
+static void* gf16_xor_aarch64_tls_mutScratch = NULL;
+#endif
+
 #if defined(__APPLE__)
 static HEDLEY_ALWAYS_INLINE size_t gf16_xor_aarch64_jit_pagesize(void) {
 	long pageSize = sysconf(_SC_PAGESIZE);
@@ -675,18 +681,19 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 	if(doPrefetch && _pf)
 		__builtin_prefetch(_pf, 1, 2);
 
-	gf16_xor_aarch64_certificate certificates[18];
-	for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
-		if(coefficients[srcIndex])
-			gf16_xor_aarch64_build_certificate_apply(coefficients[srcIndex], &certificates[srcIndex]);
-	}
-	
 	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
 		uint8_t* dst = _dst + ptr;
 		for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
 			if(!coefficients[srcIndex])
 				continue;
-			gf16_xor_aarch64_execute_certificate_apply(&certificates[srcIndex], dst, srcList[srcIndex] + ptr*srcScale);
+			gf16_xor_jit_muladd_aarch64(
+				scratch,
+				dst,
+				srcList[srcIndex] + ptr*srcScale,
+				GF16_XOR_AARCH64_STRIDE,
+				coefficients[srcIndex],
+				gf16_xor_aarch64_tls_mutScratch
+			);
 		}
 	}
 }
@@ -758,10 +765,34 @@ void gf16_xor_jit_muladd_prefetch_aarch64(const void *HEDLEY_RESTRICT scratch, v
 }
 
 #if defined(PARPAR_INVERT_SUPPORT)
-GF16_MULADD_MULTI_FUNCS(gf16_xor_jit, _aarch64, gf16_xor_muladd_x_aarch64, 18, GF16_XOR_AARCH64_STRIDE, 0, (void)0)
-#else
-GF16_MULADD_MULTI_FUNCS_STUB(gf16_xor_jit, _aarch64)
+void gf16_xor_jit_muladd_multi_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned regions, size_t offset, void *HEDLEY_RESTRICT dst, const void* const*HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) {
+	void* savedMutScratch = gf16_xor_aarch64_tls_mutScratch;
+	gf16_xor_aarch64_tls_mutScratch = mutScratch;
+	gf16_muladd_multi(scratch, &gf16_xor_muladd_x_aarch64, 18, regions, offset, dst, src, len, coefficients);
+	gf16_xor_aarch64_tls_mutScratch = savedMutScratch;
+}
+
+void gf16_xor_jit_muladd_multi_stridepf_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned regions, size_t srcStride, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetch) {
+	void* savedMutScratch = gf16_xor_aarch64_tls_mutScratch;
+	gf16_xor_aarch64_tls_mutScratch = mutScratch;
+	gf16_muladd_multi_stridepf(scratch, &gf16_xor_muladd_x_aarch64, 18, regions, srcStride, dst, src, len, coefficients, 0, prefetch);
+	gf16_xor_aarch64_tls_mutScratch = savedMutScratch;
+}
 #endif
+
+void gf16_xor_jit_muladd_multi_packed_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) {
+	void* savedMutScratch = gf16_xor_aarch64_tls_mutScratch;
+	gf16_xor_aarch64_tls_mutScratch = mutScratch;
+	gf16_muladd_multi_packed(scratch, &gf16_xor_muladd_x_aarch64, 18, 18, packedRegions, regions, dst, src, len, GF16_XOR_AARCH64_STRIDE, coefficients);
+	gf16_xor_aarch64_tls_mutScratch = savedMutScratch;
+}
+
+void gf16_xor_jit_muladd_multi_packpf_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetchIn, const void* HEDLEY_RESTRICT prefetchOut) {
+	void* savedMutScratch = gf16_xor_aarch64_tls_mutScratch;
+	gf16_xor_aarch64_tls_mutScratch = mutScratch;
+	gf16_muladd_multi_packpf(scratch, &gf16_xor_muladd_x_aarch64, 18, 18, packedRegions, regions, dst, src, len, GF16_XOR_AARCH64_STRIDE, coefficients, 0, prefetchIn, prefetchOut);
+	gf16_xor_aarch64_tls_mutScratch = savedMutScratch;
+}
 
 void gf16_xor_prepare_packed_cksum_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen) {
 	ALIGN_TO(16, uint8_t checksum[sizeof(uint8x16_t)]) = {0};

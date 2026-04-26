@@ -539,6 +539,80 @@ bool test_muladd_multi_packpf_matches_reference() {
 #endif
 }
 
+bool test_multi_region_mutscratch_matches_interpreter() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  auto src0 = make_block();
+  auto src1 = make_block();
+  std::rotate(src1.begin(), src1.begin() + 31, src1.end());
+  auto dst = make_block();
+
+  auto preparedSrc0 = src0;
+  auto preparedSrc1 = src1;
+  gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
+  gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
+
+  const uint16_t coeffs[2] = {0x100bu, 0x4455u};
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "multi-region mutScratch should allocate")) return false;
+
+  auto multiInterp = dst;
+  auto multiJit = dst;
+  gf16_xor_prepare_aarch64(multiInterp.data(), dst.data(), multiInterp.size());
+  gf16_xor_prepare_aarch64(multiJit.data(), dst.data(), multiJit.size());
+  const void* srcPtrs[2] = {preparedSrc0.data(), preparedSrc1.data()};
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiInterp.data(), srcPtrs, multiInterp.size(), coeffs, nullptr);
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiJit.data(), srcPtrs, multiJit.size(), coeffs, mutScratch);
+  if (!require(multiJit == multiInterp, "mutScratch multi path should match interpreter fallback exactly")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  std::vector<uint8_t> preparedStride(2 * kBlockBytes);
+  gf16_xor_prepare_aarch64(preparedStride.data(), src0.data(), kBlockBytes);
+  gf16_xor_prepare_aarch64(preparedStride.data() + kBlockBytes, src1.data(), kBlockBytes);
+  auto strideInterp = dst;
+  auto strideJit = dst;
+  gf16_xor_prepare_aarch64(strideInterp.data(), dst.data(), strideInterp.size());
+  gf16_xor_prepare_aarch64(strideJit.data(), dst.data(), strideJit.size());
+  gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, kBlockBytes, strideInterp.data(), preparedStride.data(), strideInterp.size(), coeffs, nullptr, preparedStride.data());
+  gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, kBlockBytes, strideJit.data(), preparedStride.data(), strideJit.size(), coeffs, mutScratch, preparedStride.data());
+  if (!require(strideJit == strideInterp, "mutScratch stridepf path should match interpreter fallback exactly")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  std::vector<uint8_t> packed(2 * kBlockBytes);
+  gf16_xor_prepare_aarch64(packed.data(), src0.data(), kBlockBytes);
+  gf16_xor_prepare_aarch64(packed.data() + kBlockBytes, src1.data(), kBlockBytes);
+  auto packedInterp = dst;
+  auto packedJit = dst;
+  gf16_xor_prepare_aarch64(packedInterp.data(), dst.data(), packedInterp.size());
+  gf16_xor_prepare_aarch64(packedJit.data(), dst.data(), packedJit.size());
+  gf16_xor_jit_muladd_multi_packed_aarch64(nullptr, 2, 2, packedInterp.data(), packed.data(), packedInterp.size(), coeffs, nullptr);
+  gf16_xor_jit_muladd_multi_packed_aarch64(nullptr, 2, 2, packedJit.data(), packed.data(), packedJit.size(), coeffs, mutScratch);
+  if (!require(packedJit == packedInterp, "mutScratch packed path should match interpreter fallback exactly")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  auto packpfInterp = dst;
+  auto packpfJit = dst;
+  gf16_xor_prepare_aarch64(packpfInterp.data(), dst.data(), packpfInterp.size());
+  gf16_xor_prepare_aarch64(packpfJit.data(), dst.data(), packpfJit.size());
+  gf16_xor_jit_muladd_multi_packpf_aarch64(nullptr, 2, 2, packpfInterp.data(), packed.data(), packpfInterp.size(), coeffs, nullptr, packed.data(), packpfInterp.data());
+  gf16_xor_jit_muladd_multi_packpf_aarch64(nullptr, 2, 2, packpfJit.data(), packed.data(), packpfJit.size(), coeffs, mutScratch, packed.data(), packpfJit.data());
+  if (!require(packpfJit == packpfInterp, "mutScratch packpf path should match interpreter fallback exactly")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_galois16mul_aarch64_method() {
 #if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   auto methods = Galois16Mul::availableMethods(false);
@@ -753,6 +827,7 @@ int main() {
   if (!test_muladd_multi_stridepf_matches_reference()) return 1;
   if (!test_muladd_multi_packed_matches_reference()) return 1;
   if (!test_muladd_multi_packpf_matches_reference()) return 1;
+  if (!test_multi_region_mutscratch_matches_interpreter()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
   if (!test_aarch64_exact_xor_layout()) return 1;
   if (!test_direct_packed_aarch64_xorjit_roundtrip()) return 1;
