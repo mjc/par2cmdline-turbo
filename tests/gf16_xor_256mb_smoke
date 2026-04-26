@@ -75,11 +75,11 @@ fi
 
 if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
   hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/gf16-direct.hyperfine.json" \
-    "$execdir/tests/gf16_xor_perf_smoke --bytes $bytes --smoke"
+    "$execdir/tests/gf16_xor_perf_smoke --bytes $bytes --smoke --require-aarch64-xor-jit"
 else
-  run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke
+  run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --require-aarch64-xor-jit
 fi
-run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke
+run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --require-aarch64-xor-jit
 
 mkdir -p "$workdir/cli"
 cd "$workdir/cli"

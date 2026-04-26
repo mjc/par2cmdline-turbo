@@ -104,20 +104,27 @@ bool parse_size(const char* text, size_t* out) {
 int main(int argc, char** argv) {
   size_t bytes = kDefaultBytes;
   bool smoke = false;
+  bool requireAarch64XorJit = false;
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--smoke") == 0) {
       smoke = true;
+    } else if (std::strcmp(argv[i], "--require-aarch64-xor-jit") == 0) {
+      requireAarch64XorJit = true;
     } else if (std::strcmp(argv[i], "--bytes") == 0 && i + 1 < argc) {
       if (!parse_size(argv[++i], &bytes)) {
         std::cerr << "invalid --bytes value" << std::endl;
         return 2;
       }
     } else {
-      std::cerr << "usage: " << argv[0] << " [--bytes N] [--smoke]" << std::endl;
+      std::cerr << "usage: " << argv[0] << " [--bytes N] [--smoke] [--require-aarch64-xor-jit]" << std::endl;
       return 2;
     }
   }
   (void)smoke;
+  if (requireAarch64XorJit && !method_available(GF16_XOR_JIT_AARCH64)) {
+    std::cerr << "required method unavailable: " << Galois16Mul::methodToText(GF16_XOR_JIT_AARCH64) << std::endl;
+    return 1;
+  }
 
   const Scenario scenarios[] = {
       {"mul", 1, {0x1234u}},
@@ -139,6 +146,7 @@ int main(int argc, char** argv) {
   fill_deterministic(dst, 0x9e3779b9u);
 
   bool ok = true;
+  bool ranAarch64XorJit = false;
   for (const Scenario& scenario : scenarios) {
     uint64_t expected = run_scenario_hash(GF16_LOOKUP, scenario, src, dst, nullptr);
     for (Galois16Methods requestedMethod : methods) {
@@ -152,6 +160,8 @@ int main(int argc, char** argv) {
       double seconds = 0.0;
       uint64_t actual = run_scenario_hash(requestedMethod, scenario, src, dst, &seconds);
       Galois16Mul resolved(requestedMethod);
+      if (resolved.info().id == GF16_XOR_JIT_AARCH64)
+        ranAarch64XorJit = true;
       bool match = actual == expected;
       ok = ok && match;
       std::cout << "{\"scenario\":\"" << scenario.name
@@ -167,5 +177,9 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (requireAarch64XorJit && !ranAarch64XorJit) {
+    std::cerr << "required method was not executed: " << Galois16Mul::methodToText(GF16_XOR_JIT_AARCH64) << std::endl;
+    ok = false;
+  }
   return ok ? 0 : 1;
 }
