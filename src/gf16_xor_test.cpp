@@ -370,7 +370,7 @@ bool test_single_region_mutscratch_matches_interpreter() {
 
   gf16_xor_jit_mul_aarch64(nullptr, preparedMulInsituInterp.data(), preparedMulInsituInterp.data(), preparedMulInsituInterp.size(), 0x1234u, nullptr);
   gf16_xor_jit_mul_aarch64(nullptr, preparedMulInsituJit.data(), preparedMulInsituJit.data(), preparedMulInsituJit.size(), 0x1234u, mutScratch);
-  if (!require(preparedMulInsituJit == preparedMulInsituInterp, "in-situ mutScratch _mul should fall back to interpreter semantics")) {
+  if (!require(preparedMulInsituJit == preparedMulInsituInterp, "in-situ mutScratch _mul should match interpreter semantics")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }

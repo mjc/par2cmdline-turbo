@@ -546,15 +546,35 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 		cache->jitFn = NULL;
 		return;
 	}
-	size_t words = 5; /* add/add/subs/b.ne/ret */
+	size_t words = 16 + 16 + 4 + 1; /* source loads + output stores + loop maintenance + ret */
+	if(mode == GF16_XOR_AARCH64_MODE_APPLY)
+		words += 16;
+	else
+		words += 16; /* zero v0-v15 so untouched SET lanes stay zero */
 	for(uint16_t i=0; i<cache->certificate.opCount; i++) {
 		gf16_xor_aarch64_op op = gf16_xor_aarch64_unpack_op(cache->certificate.ops[i]);
 		switch(op.kind) {
 			case GF16_XOR_AARCH64_OP_MOV:
-				words += 2;
+				if(op.dst >= GF16_XOR_AARCH64_LANES || op.src1 >= 32) {
+					cache->jitFn = NULL;
+					return;
+				}
+				if(op.dst != op.src1)
+					words += 1;
 			break;
 			case GF16_XOR_AARCH64_OP_XOR2:
-				words += 4;
+				if(op.dst >= GF16_XOR_AARCH64_LANES || op.src1 >= 32 || op.src2 >= 32) {
+					cache->jitFn = NULL;
+					return;
+				}
+				words += 1;
+			break;
+			case GF16_XOR_AARCH64_OP_XOR3:
+				if(op.dst >= GF16_XOR_AARCH64_LANES || op.src1 >= 32 || op.src2 >= 32 || op.src3 >= 32) {
+					cache->jitFn = NULL;
+					return;
+				}
+				words += 2;
 			break;
 			default:
 				cache->jitFn = NULL;
@@ -568,18 +588,28 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	uint32_t* code = (uint32_t*)cache->jitPage;
 	uint32_t* loop = code;
 	gf16_xor_aarch64_jit_write_begin();
+	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+		write32(code++, gf16_xor_aarch64_emit_ldrq(16 + lane, 1, lane*GF16_XOR_AARCH64_WIDTH));
+	if(mode == GF16_XOR_AARCH64_MODE_APPLY) {
+		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+			write32(code++, gf16_xor_aarch64_emit_ldrq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
+	} else {
+		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+			write32(code++, gf16_xor_aarch64_emit_eor16b(lane, lane, lane));
+	}
 	for(uint16_t i=0; i<cache->certificate.opCount; i++) {
 		gf16_xor_aarch64_op op = gf16_xor_aarch64_unpack_op(cache->certificate.ops[i]);
 		switch(op.kind) {
 			case GF16_XOR_AARCH64_OP_MOV:
-				gf16_xor_aarch64_emit_load_logical(&code, op.src1, 0);
-				gf16_xor_aarch64_emit_store_lane(&code, op.dst, 0);
+				if(op.dst != op.src1)
+					write32(code++, gf16_xor_aarch64_emit_mov16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1)));
 			break;
 			case GF16_XOR_AARCH64_OP_XOR2:
-				gf16_xor_aarch64_emit_load_logical(&code, op.src1, 0);
-				gf16_xor_aarch64_emit_load_logical(&code, op.src2, 1);
-				write32(code++, gf16_xor_aarch64_emit_eor16b(0, 0, 1));
-				gf16_xor_aarch64_emit_store_lane(&code, op.dst, 0);
+				write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
+			break;
+			case GF16_XOR_AARCH64_OP_XOR3:
+				write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
+				write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, op.dst, gf16_xor_aarch64_phys_reg(op.src3)));
 			break;
 			default:
 				gf16_xor_aarch64_jit_write_end(cache->jitPage, 0);
@@ -587,6 +617,8 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 				return;
 		}
 	}
+	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+		write32(code++, gf16_xor_aarch64_emit_strq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
 	write32(code++, gf16_xor_aarch64_emit_add_imm(0, 0, GF16_XOR_AARCH64_STRIDE));
 	write32(code++, gf16_xor_aarch64_emit_add_imm(1, 1, GF16_XOR_AARCH64_STRIDE));
 	write32(code++, gf16_xor_aarch64_emit_subs_imm(2, 2, GF16_XOR_AARCH64_STRIDE));
@@ -887,7 +919,7 @@ void gf16_xor_jit_mul_aarch64(const void *HEDLEY_RESTRICT scratch, void* dst, co
 	}
 	gf16_xor_aarch64_certificate localCertificate;
 	const gf16_xor_aarch64_certificate* certificate = gf16_xor_aarch64_get_certificate(mutScratch, coefficient, GF16_XOR_AARCH64_MODE_SET, &localCertificate);
-	if(mutScratch && dst != src) {
+	if(mutScratch) {
 #if defined(__APPLE__)
 		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)mutScratch;
 		if(cache->jitFn) {
