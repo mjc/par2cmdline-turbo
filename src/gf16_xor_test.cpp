@@ -738,6 +738,68 @@ bool test_multi_region_cached_jit_reuse() {
 #endif
 }
 
+bool test_multi_region_partial_coefficient_reuse() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "partial coefficient reuse mutScratch should allocate")) return false;
+
+  {
+    auto src0 = make_bytes(3 * kBlockBytes);
+    auto src1 = make_bytes(3 * kBlockBytes);
+    auto src2 = make_bytes(3 * kBlockBytes);
+    auto dst = make_bytes(3 * kBlockBytes);
+    std::rotate(src1.begin(), src1.begin() + 7, src1.end());
+    std::rotate(src2.begin(), src2.begin() + 13, src2.end());
+
+    auto preparedSrc0 = src0;
+    auto preparedSrc1 = src1;
+    auto preparedSrc2 = src2;
+    auto preparedDst = dst;
+    gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
+    gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
+    gf16_xor_prepare_aarch64(preparedSrc2.data(), src2.data(), preparedSrc2.size());
+    gf16_xor_prepare_aarch64(preparedDst.data(), dst.data(), preparedDst.size());
+
+    const void* srcPtrs[3] = {preparedSrc0.data(), preparedSrc1.data(), preparedSrc2.data()};
+    const uint16_t coeffs[3] = {0x1201u, 0x3345u, 0x5567u};
+    gf16_xor_jit_muladd_multi_aarch64(nullptr, 3, 0, preparedDst.data(), srcPtrs, preparedDst.size(), coeffs, mutScratch);
+  }
+
+  auto src0 = make_bytes(3 * kBlockBytes);
+  auto src1 = make_bytes(3 * kBlockBytes);
+  auto src2 = make_bytes(3 * kBlockBytes);
+  auto src3 = make_bytes(3 * kBlockBytes);
+  auto dst = make_bytes(3 * kBlockBytes);
+  std::rotate(src0.begin(), src0.begin() + 29, src0.end());
+  std::rotate(src1.begin(), src1.begin() + 37, src1.end());
+  std::rotate(src2.begin(), src2.begin() + 43, src2.end());
+  std::rotate(src3.begin(), src3.begin() + 53, src3.end());
+
+  auto preparedSrc0 = src0;
+  auto preparedSrc1 = src1;
+  auto preparedSrc2 = src2;
+  auto preparedSrc3 = src3;
+  auto direct = dst;
+  auto jit = dst;
+  gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
+  gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
+  gf16_xor_prepare_aarch64(preparedSrc2.data(), src2.data(), preparedSrc2.size());
+  gf16_xor_prepare_aarch64(preparedSrc3.data(), src3.data(), preparedSrc3.size());
+  gf16_xor_prepare_aarch64(direct.data(), dst.data(), direct.size());
+  gf16_xor_prepare_aarch64(jit.data(), dst.data(), jit.size());
+
+  const void* srcPtrs[4] = {preparedSrc0.data(), preparedSrc1.data(), preparedSrc2.data(), preparedSrc3.data()};
+  const uint16_t coeffs[4] = {0x0000u, 0x3345u, 0x5567u, 0x7789u};
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 4, 0, direct.data(), srcPtrs, direct.size(), coeffs, nullptr);
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 4, 0, jit.data(), srcPtrs, jit.size(), coeffs, mutScratch);
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+
+  return require(jit == direct, "partial coefficient reuse should match direct execution");
+#else
+  return true;
+#endif
+}
+
 bool test_manual_multi_jit_certificate() {
 #if defined(__APPLE__) && defined(__aarch64__)
   auto srcBytes = make_bytes(2 * kBlockBytes);
@@ -990,6 +1052,7 @@ int main() {
   if (!test_multi_region_mutscratch_matches_interpreter()) return 1;
   if (!test_multi_region_repeated_coefficients()) return 1;
   if (!test_multi_region_cached_jit_reuse()) return 1;
+  if (!test_multi_region_partial_coefficient_reuse()) return 1;
   if (!test_manual_multi_jit_certificate()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
   if (!test_aarch64_exact_xor_layout()) return 1;

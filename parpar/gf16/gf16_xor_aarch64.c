@@ -24,6 +24,7 @@ static int gf16_xor_aarch64_has_sha3 = 0;
 #define GF16_XOR_AARCH64_WORDS 128
 #define GF16_XOR_AARCH64_RET 0xD65F03C0u
 #define GF16_XOR_AARCH64_SAVE_RESTORE_WORDS 18
+#define GF16_XOR_AARCH64_MULTI_CERT_CACHE 8
 
 struct gf16_xor_aarch64_scratch {
 	uint16_t polynomial;
@@ -43,6 +44,11 @@ struct gf16_xor_aarch64_mutscratch {
 	void (*jitFn)(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len);
 #endif
 	uint16_t multiCoefficients[18];
+	struct {
+		uint16_t coefficient;
+		uint8_t valid;
+		gf16_xor_aarch64_certificate certificate;
+	} applyCache[GF16_XOR_AARCH64_MULTI_CERT_CACHE];
 	gf16_xor_aarch64_certificate certificate;
 };
 
@@ -751,6 +757,18 @@ static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64
 	return localCertificate;
 }
 
+static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64_get_cached_apply_certificate(
+	const struct gf16_xor_aarch64_scratch* scratch, struct gf16_xor_aarch64_mutscratch* cache, uint16_t coefficient
+) {
+	unsigned slot = coefficient & (GF16_XOR_AARCH64_MULTI_CERT_CACHE - 1);
+	if(!cache->applyCache[slot].valid || cache->applyCache[slot].coefficient != coefficient) {
+		cache->applyCache[slot].coefficient = coefficient;
+		cache->applyCache[slot].valid = 1;
+		gf16_xor_aarch64_build_certificate(scratch, coefficient, &cache->applyCache[slot].certificate, 1);
+	}
+	return &cache->applyCache[slot].certificate;
+}
+
 void gf16_xor_aarch64_execute_program_set(const gf16_xor_aarch64_program* program, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
 	gf16_xor_aarch64_certificate certificate;
 	gf16_xor_aarch64_encode_program(program, &certificate);
@@ -942,7 +960,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 	GF16_MULADD_MULTI_SRCLIST, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients,
 	const int doPrefetch, const char* _pf
 ) {
-	UNUSED(scratch);
+	const struct gf16_xor_aarch64_scratch* depScratch = (const struct gf16_xor_aarch64_scratch*)scratch;
 	GF16_MULADD_MULTI_SRC_UNUSED(18);
 	const uint8_t* srcList[18] = {
 		_src1, _src2, _src3, _src4, _src5, _src6, _src7, _src8, _src9,
@@ -981,6 +999,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 
 	gf16_xor_aarch64_certificate certificates[18];
 	const gf16_xor_aarch64_certificate* certificatePtrs[18];
+	const gf16_xor_aarch64_certificate* builtCertificatePtrs[18];
 	uint16_t builtCoefficients[18];
 	unsigned builtCount = 0;
 	for(unsigned activeIndex=0; activeIndex<activeCount; activeIndex++) {
@@ -993,11 +1012,20 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 			}
 		}
 		if(existing == builtCount) {
-			gf16_xor_aarch64_build_certificate((const struct gf16_xor_aarch64_scratch*)scratch, coefficients[srcIndex], &certificates[builtCount], 1);
+			if(gf16_xor_aarch64_tls_mutScratch) {
+				builtCertificatePtrs[builtCount] = gf16_xor_aarch64_get_cached_apply_certificate(
+					depScratch,
+					(struct gf16_xor_aarch64_mutscratch*)gf16_xor_aarch64_tls_mutScratch,
+					coefficients[srcIndex]
+				);
+			} else {
+				gf16_xor_aarch64_build_certificate(depScratch, coefficients[srcIndex], &certificates[builtCount], 1);
+				builtCertificatePtrs[builtCount] = &certificates[builtCount];
+			}
 			builtCoefficients[builtCount] = coefficients[srcIndex];
 			existing = builtCount++;
 		}
-		certificatePtrs[activeIndex] = &certificates[existing];
+		certificatePtrs[activeIndex] = builtCertificatePtrs[existing];
 		srcList[activeIndex] = srcList[srcIndex];
 	}
 
