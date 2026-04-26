@@ -717,6 +717,62 @@ bool test_muladd_multi_chunked_matches_reference() {
 #endif
 }
 
+bool test_muladd_multi_chunked_surface_variants_match_reference() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  constexpr unsigned kRegions = 10;
+  auto dst = make_bytes(2 * kBlockBytes);
+  std::vector<std::vector<uint8_t>> srcBytes(kRegions);
+  std::vector<std::vector<uint8_t>> preparedSrc(kRegions);
+  uint16_t coeffs[kRegions];
+
+  for (unsigned region = 0; region < kRegions; region++) {
+    srcBytes[region] = make_bytes(2 * kBlockBytes);
+    std::rotate(srcBytes[region].begin(), srcBytes[region].begin() + (region * 7 + 3) % srcBytes[region].size(), srcBytes[region].end());
+    preparedSrc[region] = srcBytes[region];
+    gf16_xor_prepare_aarch64(preparedSrc[region].data(), srcBytes[region].data(), preparedSrc[region].size());
+    coeffs[region] = static_cast<uint16_t>(0x123u + region * 0x211u);
+  }
+
+  std::vector<uint8_t> preparedStride(kRegions * dst.size());
+  std::vector<uint8_t> preparedPacked(kRegions * dst.size());
+  std::vector<const void*> srcPtrs(kRegions);
+  for (unsigned region = 0; region < kRegions; region++) {
+    std::memcpy(preparedStride.data() + region * dst.size(), preparedSrc[region].data(), dst.size());
+    srcPtrs[region] = preparedSrc[region].data();
+  }
+  for (size_t block = 0; block < dst.size(); block += kBlockBytes) {
+    size_t packedOffset = (block / kBlockBytes) * kRegions * kBlockBytes;
+    for (unsigned region = 0; region < kRegions; region++)
+      std::memcpy(preparedPacked.data() + packedOffset + region * kBlockBytes, preparedSrc[region].data() + block, kBlockBytes);
+  }
+
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "chunked multi surface mutScratch should allocate")) return false;
+
+  auto plainDirect = dst;
+  auto strideJit = dst;
+  auto packedJit = dst;
+  auto packpfJit = dst;
+  gf16_xor_prepare_aarch64(plainDirect.data(), dst.data(), plainDirect.size());
+  gf16_xor_prepare_aarch64(strideJit.data(), dst.data(), strideJit.size());
+  gf16_xor_prepare_aarch64(packedJit.data(), dst.data(), packedJit.size());
+  gf16_xor_prepare_aarch64(packpfJit.data(), dst.data(), packpfJit.size());
+
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, kRegions, 0, plainDirect.data(), srcPtrs.data(), plainDirect.size(), coeffs, nullptr);
+  gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, kRegions, dst.size(), strideJit.data(), preparedStride.data(), strideJit.size(), coeffs, mutScratch, preparedStride.data());
+  gf16_xor_jit_muladd_multi_packed_aarch64(nullptr, kRegions, kRegions, packedJit.data(), preparedPacked.data(), packedJit.size(), coeffs, mutScratch);
+  gf16_xor_jit_muladd_multi_packpf_aarch64(nullptr, kRegions, kRegions, packpfJit.data(), preparedPacked.data(), packpfJit.size(), coeffs, mutScratch, preparedPacked.data(), packpfJit.data());
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+
+  if (!require(strideJit == plainDirect, "chunked stridepf JIT path should match plain multi direct execution")) return false;
+  if (!require(packedJit == plainDirect, "chunked packed JIT path should match plain multi direct execution")) return false;
+  if (!require(packpfJit == plainDirect, "chunked packpf JIT path should match plain multi direct execution")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_multi_region_mutscratch_matches_direct_path() {
 #if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   auto src0 = make_bytes(3 * kBlockBytes);
@@ -1146,6 +1202,7 @@ int main() {
   if (!test_muladd_multi_matches_reference()) return 1;
   if (!test_muladd_multi_coefficient_one_matches_reference()) return 1;
   if (!test_muladd_multi_chunked_matches_reference()) return 1;
+  if (!test_muladd_multi_chunked_surface_variants_match_reference()) return 1;
   if (!test_muladd_multi_stridepf_matches_reference()) return 1;
   if (!test_muladd_multi_packed_matches_reference()) return 1;
   if (!test_muladd_multi_packpf_matches_reference()) return 1;
