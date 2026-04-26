@@ -440,6 +440,60 @@ bool test_single_region_mutscratch_matches_interpreter() {
 #endif
 }
 
+bool test_single_region_cached_coefficient_reuse() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "single-region cached coefficient mutScratch should allocate")) return false;
+
+  auto srcA = make_bytes(3 * kBlockBytes);
+  auto srcB = make_bytes(3 * kBlockBytes);
+  auto dst = make_bytes(3 * kBlockBytes);
+  std::rotate(srcA.begin(), srcA.begin() + 5, srcA.end());
+  std::rotate(srcB.begin(), srcB.begin() + 27, srcB.end());
+  std::reverse(dst.begin(), dst.end());
+
+  auto preparedSrcA = srcA;
+  auto preparedSrcB = srcB;
+  gf16_xor_prepare_aarch64(preparedSrcA.data(), srcA.data(), preparedSrcA.size());
+  gf16_xor_prepare_aarch64(preparedSrcB.data(), srcB.data(), preparedSrcB.size());
+
+  {
+    auto warm = dst;
+    gf16_xor_prepare_aarch64(warm.data(), dst.data(), warm.size());
+    gf16_xor_jit_muladd_aarch64(nullptr, warm.data(), preparedSrcA.data(), warm.size(), 0x1234u, mutScratch);
+    gf16_xor_jit_muladd_aarch64(nullptr, warm.data(), preparedSrcB.data(), warm.size(), 0x4455u, mutScratch);
+    gf16_xor_jit_mul_aarch64(nullptr, warm.data(), preparedSrcA.data(), warm.size(), 0x2223u, mutScratch);
+  }
+
+  auto applyDirect = dst;
+  auto applyJit = dst;
+  gf16_xor_prepare_aarch64(applyDirect.data(), dst.data(), applyDirect.size());
+  gf16_xor_prepare_aarch64(applyJit.data(), dst.data(), applyJit.size());
+  gf16_xor_jit_muladd_aarch64(nullptr, applyDirect.data(), preparedSrcA.data(), applyDirect.size(), 0x1234u, nullptr);
+  gf16_xor_jit_muladd_aarch64(nullptr, applyJit.data(), preparedSrcA.data(), applyJit.size(), 0x1234u, mutScratch);
+  if (!require(applyJit == applyDirect, "cached single-region APPLY should match direct execution")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  auto setDirect = srcB;
+  auto setJit = srcB;
+  gf16_xor_prepare_aarch64(setDirect.data(), srcB.data(), setDirect.size());
+  gf16_xor_prepare_aarch64(setJit.data(), srcB.data(), setJit.size());
+  gf16_xor_jit_mul_aarch64(nullptr, setDirect.data(), preparedSrcB.data(), setDirect.size(), 0x2223u, nullptr);
+  gf16_xor_jit_mul_aarch64(nullptr, setJit.data(), preparedSrcB.data(), setJit.size(), 0x2223u, mutScratch);
+  if (!require(setJit == setDirect, "cached single-region SET should match direct execution")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+  return true;
+#else
+  return true;
+#endif
+}
+
 std::vector<uint16_t> load_words(const std::vector<uint8_t>& bytes) {
   std::vector<uint16_t> words(kWords);
   std::memcpy(words.data(), bytes.data(), bytes.size());
@@ -1045,6 +1099,7 @@ int main() {
   if (!test_muladd_matches_reference()) return 1;
   if (!test_runtime_scratch_matches_direct_path()) return 1;
   if (!test_single_region_mutscratch_matches_interpreter()) return 1;
+  if (!test_single_region_cached_coefficient_reuse()) return 1;
   if (!test_muladd_multi_matches_reference()) return 1;
   if (!test_muladd_multi_stridepf_matches_reference()) return 1;
   if (!test_muladd_multi_packed_matches_reference()) return 1;

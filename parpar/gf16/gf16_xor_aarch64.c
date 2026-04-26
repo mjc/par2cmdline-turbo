@@ -48,6 +48,11 @@ struct gf16_xor_aarch64_mutscratch {
 		uint16_t coefficient;
 		uint8_t valid;
 		gf16_xor_aarch64_certificate certificate;
+	} setCache[GF16_XOR_AARCH64_MULTI_CERT_CACHE];
+	struct {
+		uint16_t coefficient;
+		uint8_t valid;
+		gf16_xor_aarch64_certificate certificate;
 	} applyCache[GF16_XOR_AARCH64_MULTI_CERT_CACHE];
 	gf16_xor_aarch64_certificate certificate;
 };
@@ -729,6 +734,13 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 }
 #endif
 
+static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64_get_cached_set_certificate(
+	const struct gf16_xor_aarch64_scratch* scratch, struct gf16_xor_aarch64_mutscratch* cache, uint16_t coefficient
+);
+static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64_get_cached_apply_certificate(
+	const struct gf16_xor_aarch64_scratch* scratch, struct gf16_xor_aarch64_mutscratch* cache, uint16_t coefficient
+);
+
 static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64_get_certificate(
 	const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT mutScratch, uint16_t coefficient, uint8_t mode,
 	gf16_xor_aarch64_certificate* localCertificate
@@ -741,9 +753,9 @@ static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64
 			cache->mode = mode;
 			cache->valid = 1;
 			if(mode == GF16_XOR_AARCH64_MODE_SET)
-				gf16_xor_aarch64_build_certificate(depScratch, coefficient, &cache->certificate, 0);
+				cache->certificate = *gf16_xor_aarch64_get_cached_set_certificate(depScratch, cache, coefficient);
 			else
-				gf16_xor_aarch64_build_certificate(depScratch, coefficient, &cache->certificate, 1);
+				cache->certificate = *gf16_xor_aarch64_get_cached_apply_certificate(depScratch, cache, coefficient);
 #if defined(__APPLE__)
 			gf16_xor_aarch64_write_jit(cache, mode);
 #endif
@@ -755,6 +767,18 @@ static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64
 	else
 		gf16_xor_aarch64_build_certificate(depScratch, coefficient, localCertificate, 1);
 	return localCertificate;
+}
+
+static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64_get_cached_set_certificate(
+	const struct gf16_xor_aarch64_scratch* scratch, struct gf16_xor_aarch64_mutscratch* cache, uint16_t coefficient
+) {
+	unsigned slot = coefficient & (GF16_XOR_AARCH64_MULTI_CERT_CACHE - 1);
+	if(!cache->setCache[slot].valid || cache->setCache[slot].coefficient != coefficient) {
+		cache->setCache[slot].coefficient = coefficient;
+		cache->setCache[slot].valid = 1;
+		gf16_xor_aarch64_build_certificate(scratch, coefficient, &cache->setCache[slot].certificate, 0);
+	}
+	return &cache->setCache[slot].certificate;
 }
 
 static HEDLEY_ALWAYS_INLINE const gf16_xor_aarch64_certificate* gf16_xor_aarch64_get_cached_apply_certificate(
