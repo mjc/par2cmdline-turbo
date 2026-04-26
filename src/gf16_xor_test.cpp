@@ -247,6 +247,33 @@ bool test_muladd_coefficient_one_matches_xor() {
 #endif
 }
 
+bool test_mul_coefficient_one_matches_copy() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  auto srcBytes = make_bytes(2 * kBlockBytes);
+  auto preparedSrc = srcBytes;
+  auto direct = srcBytes;
+  auto jit = srcBytes;
+  auto insitu = srcBytes;
+  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
+
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "_mul coefficient-one mutScratch should allocate")) return false;
+
+  gf16_xor_jit_mul_aarch64(nullptr, direct.data(), preparedSrc.data(), direct.size(), 1, nullptr);
+  gf16_xor_jit_mul_aarch64(nullptr, jit.data(), preparedSrc.data(), jit.size(), 1, mutScratch);
+  gf16_xor_prepare_aarch64(insitu.data(), srcBytes.data(), insitu.size());
+  gf16_xor_jit_mul_aarch64(nullptr, insitu.data(), insitu.data(), insitu.size(), 1, mutScratch);
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+
+  if (!require(direct == preparedSrc, "_mul coefficient one should copy transformed source in direct path")) return false;
+  if (!require(jit == preparedSrc, "_mul coefficient one should copy transformed source in JIT path")) return false;
+  if (!require(insitu == preparedSrc, "in-situ _mul coefficient one should preserve transformed source")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_coefficient_zero_paths() {
 #if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   auto srcBytes = make_bytes(2 * kBlockBytes);
@@ -1277,6 +1304,7 @@ int main() {
   if (!test_mul_insitu_matches_reference()) return 1;
   if (!test_muladd_matches_reference()) return 1;
   if (!test_muladd_coefficient_one_matches_xor()) return 1;
+  if (!test_mul_coefficient_one_matches_copy()) return 1;
   if (!test_coefficient_zero_paths()) return 1;
   if (!test_runtime_scratch_matches_direct_path()) return 1;
   if (!test_single_region_mutscratch_matches_direct_path()) return 1;
