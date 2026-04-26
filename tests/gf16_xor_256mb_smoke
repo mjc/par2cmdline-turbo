@@ -11,6 +11,7 @@ reportdir="${GF16_XOR_256MB_REPORT_DIR:-}"
 blocksize="${GF16_XOR_256MB_BLOCK_SIZE:-$((bytes / 2))}"
 recoveryblocks="${GF16_XOR_256MB_RECOVERY_BLOCKS:-2}"
 expected_method="${GF16_XOR_256MB_EXPECT_METHOD:-Xor-Jit (AArch64)}"
+extended="${GF16_XOR_256MB_EXTENDED:-}"
 
 if [ "$blocksize" -lt 262144 ]; then
   blocksize=262144
@@ -90,20 +91,26 @@ if [ -n "$reportdir" ]; then
     echo "blocksize=$blocksize"
     echo "recoveryblocks=$recoveryblocks"
     echo "expected_method=$expected_method"
+    echo "extended=$extended"
   } >"$reportdir/metadata.txt"
+fi
+
+direct_args="--bytes $bytes --smoke --require-aarch64-xor-jit"
+if [ -n "$extended" ]; then
+  direct_args="$direct_args --extended"
 fi
 
 if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
   hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/gf16-direct.hyperfine.json" \
-    "$execdir/tests/gf16_xor_perf_smoke --bytes $bytes --smoke --require-aarch64-xor-jit"
+    "$execdir/tests/gf16_xor_perf_smoke $direct_args"
 else
-  run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --require-aarch64-xor-jit >"$workdir/gf16-direct.jsonl"
+  run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
   cat "$workdir/gf16-direct.jsonl"
 fi
 if [ "$mode" = "perf" ]; then
-  "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --require-aarch64-xor-jit >"$workdir/gf16-direct.jsonl"
+  "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
 fi
-run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --require-aarch64-xor-jit
+run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args
 
 mkdir -p "$workdir/cli"
 cd "$workdir/cli"

@@ -4,7 +4,6 @@
 #include "parpar/gf16/gf16_xor.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -178,18 +177,21 @@ int main(int argc, char** argv) {
   size_t bytes = kDefaultBytes;
   bool smoke = false;
   bool requireAarch64XorJit = false;
+  bool extended = false;
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--smoke") == 0) {
       smoke = true;
     } else if (std::strcmp(argv[i], "--require-aarch64-xor-jit") == 0) {
       requireAarch64XorJit = true;
+    } else if (std::strcmp(argv[i], "--extended") == 0) {
+      extended = true;
     } else if (std::strcmp(argv[i], "--bytes") == 0 && i + 1 < argc) {
       if (!parse_size(argv[++i], &bytes)) {
         std::cerr << "invalid --bytes value" << std::endl;
         return 2;
       }
     } else {
-      std::cerr << "usage: " << argv[0] << " [--bytes N] [--smoke] [--require-aarch64-xor-jit]" << std::endl;
+      std::cerr << "usage: " << argv[0] << " [--bytes N] [--smoke] [--extended] [--require-aarch64-xor-jit]" << std::endl;
       return 2;
     }
   }
@@ -199,19 +201,20 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  const Scenario scenarios[] = {
-      {"mul", ScenarioKind::Mul, 1, {0x1234u}},
-      {"mul_add", ScenarioKind::MulAdd, 1, {0xffffu}},
-      {"multi2", ScenarioKind::Multi, 2, {0x0001u, 0x2201u}},
-      {"multi2_no_one", ScenarioKind::Multi, 2, {0x1234u, 0x2201u}},
-      {"multi8", ScenarioKind::Multi, 8, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu}},
-      {"multi9", ScenarioKind::Multi, 9, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu, 0x4003u}},
-      {"multi16", ScenarioKind::Multi, 16, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu, 0x4003u, 0x5111u, 0x6223u, 0x7331u, 0x8443u, 0x9555u, 0xa667u, 0xb779u}},
-      {"multi18", ScenarioKind::Multi, 18, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu, 0x4003u, 0x5111u, 0x6223u, 0x7331u, 0x8443u, 0x9555u, 0xa667u, 0xb779u, 0xc88bu, 0xd99du}},
-      {"stride8", ScenarioKind::MultiStride, 8, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu}},
-      {"packed8", ScenarioKind::MultiPacked, 8, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu}},
-      {"packpf8", ScenarioKind::MultiPackPf, 8, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu}},
-  };
+  std::vector<Scenario> scenarios;
+  scenarios.push_back({"mul", ScenarioKind::Mul, 1, {0x1234u}});
+  scenarios.push_back({"mul_add", ScenarioKind::MulAdd, 1, {0xffffu}});
+  scenarios.push_back({"multi2", ScenarioKind::Multi, 2, {0x0001u, 0x2201u}});
+  scenarios.push_back({"multi8", ScenarioKind::Multi, 8, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu}});
+  scenarios.push_back({"multi9", ScenarioKind::Multi, 9, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu, 0x4003u}});
+  if (extended) {
+    scenarios.push_back({"multi2_no_one", ScenarioKind::Multi, 2, {0x1234u, 0x2201u}});
+    scenarios.push_back({"multi16", ScenarioKind::Multi, 16, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu, 0x4003u, 0x5111u, 0x6223u, 0x7331u, 0x8443u, 0x9555u, 0xa667u, 0xb779u}});
+    scenarios.push_back({"multi18", ScenarioKind::Multi, 18, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu, 0x4003u, 0x5111u, 0x6223u, 0x7331u, 0x8443u, 0x9555u, 0xa667u, 0xb779u, 0xc88bu, 0xd99du}});
+    scenarios.push_back({"stride8", ScenarioKind::MultiStride, 8, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu}});
+    scenarios.push_back({"packed8", ScenarioKind::MultiPacked, 8, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu}});
+    scenarios.push_back({"packpf8", ScenarioKind::MultiPackPf, 8, {0x0001u, 0x100bu, 0x2201u, 0x31u, 0x4455u, 0x7u, 0x88a1u, 0xffffu}});
+  }
   const Galois16Methods methods[] = {
       GF16_AUTO,
       GF16_XOR_JIT_AARCH64,
