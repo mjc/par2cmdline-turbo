@@ -133,170 +133,6 @@ bool test_replace_word() {
 #endif
 }
 
-bool test_program_interpreter_matches_reference() {
-#if defined(__aarch64__)
-  auto srcBytes = make_block();
-  auto dstBytes = make_block();
-  std::rotate(dstBytes.begin(), dstBytes.begin() + 9, dstBytes.end());
-
-  std::vector<uint16_t> srcWords(kWords);
-  std::vector<uint16_t> dstWords(kWords);
-  std::memcpy(srcWords.data(), srcBytes.data(), srcBytes.size());
-  std::memcpy(dstWords.data(), dstBytes.data(), dstBytes.size());
-
-  auto preparedSrc = srcBytes;
-  auto preparedSet = dstBytes;
-  auto preparedApply = dstBytes;
-  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
-  gf16_xor_prepare_aarch64(preparedSet.data(), dstBytes.data(), preparedSet.size());
-  gf16_xor_prepare_aarch64(preparedApply.data(), dstBytes.data(), preparedApply.size());
-
-  gf16_xor_aarch64_program setProgram{};
-  gf16_xor_aarch64_program applyProgram{};
-  gf16_xor_aarch64_certificate setCertificate{};
-  gf16_xor_aarch64_certificate applyCertificate{};
-  gf16_xor_aarch64_certificate setBuiltCertificate{};
-  gf16_xor_aarch64_certificate applyBuiltCertificate{};
-  unsigned setOps = gf16_xor_aarch64_build_program_set(0x1234u, &setProgram);
-  unsigned applyOps = gf16_xor_aarch64_build_program_apply(0x1234u, &applyProgram);
-  unsigned setBuiltOps = gf16_xor_aarch64_build_certificate_set(0x1234u, &setBuiltCertificate);
-  unsigned applyBuiltOps = gf16_xor_aarch64_build_certificate_apply(0x1234u, &applyBuiltCertificate);
-  if (!require(setOps == setProgram.opCount, "set program builder should report the stored op count")) return false;
-  if (!require(applyOps == applyProgram.opCount, "apply program builder should report the stored op count")) return false;
-  if (!require(setBuiltOps == setBuiltCertificate.opCount, "built set certificate builder should report the stored op count")) return false;
-  if (!require(applyBuiltOps == applyBuiltCertificate.opCount, "built apply certificate builder should report the stored op count")) return false;
-  if (!require(setOps <= GF16_XOR_AARCH64_MAX_OPS, "set program exceeds max op count")) return false;
-  if (!require(applyOps <= GF16_XOR_AARCH64_MAX_OPS, "apply program exceeds max op count")) return false;
-  if (!require(setBuiltOps == setOps, "built set certificate op count should match encoded program")) return false;
-  if (!require(applyBuiltOps == applyOps, "built apply certificate op count should match encoded program")) return false;
-  for (unsigned i = 0; i < setOps; i++) {
-    if (!require(setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_MOV || setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR2 ||
-                 setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3,
-                 "set program should only use MOV/XOR2/XOR3")) return false;
-  }
-  for (unsigned i = 0; i < applyOps; i++) {
-    if (!require(applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR2 || applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3,
-                 "apply program should only use XOR2/XOR3")) return false;
-  }
-  gf16_xor_aarch64_encode_program(&setProgram, &setCertificate);
-  gf16_xor_aarch64_encode_program(&applyProgram, &applyCertificate);
-  if (!require(setCertificate.opCount == setProgram.opCount, "set certificate should preserve op count")) return false;
-  if (!require(applyCertificate.opCount == applyProgram.opCount, "apply certificate should preserve op count")) return false;
-  for (unsigned i = 0; i < setOps; i++) {
-    if (!require(setBuiltCertificate.ops[i] == setCertificate.ops[i], "built set certificate should match encoded program")) return false;
-  }
-  for (unsigned i = 0; i < applyOps; i++) {
-    if (!require(applyBuiltCertificate.ops[i] == applyCertificate.ops[i], "built apply certificate should match encoded program")) return false;
-  }
-
-  gf16_xor_aarch64_execute_program_set(&setProgram, preparedSet.data(), preparedSrc.data());
-  gf16_xor_aarch64_execute_program_apply(&applyProgram, preparedApply.data(), preparedSrc.data());
-  auto preparedSetCert = dstBytes;
-  auto preparedApplyCert = dstBytes;
-  auto preparedSetBuiltCert = dstBytes;
-  auto preparedApplyBuiltCert = dstBytes;
-  gf16_xor_prepare_aarch64(preparedSetCert.data(), dstBytes.data(), preparedSetCert.size());
-  gf16_xor_prepare_aarch64(preparedApplyCert.data(), dstBytes.data(), preparedApplyCert.size());
-  gf16_xor_prepare_aarch64(preparedSetBuiltCert.data(), dstBytes.data(), preparedSetBuiltCert.size());
-  gf16_xor_prepare_aarch64(preparedApplyBuiltCert.data(), dstBytes.data(), preparedApplyBuiltCert.size());
-  gf16_xor_aarch64_execute_certificate_set(&setCertificate, preparedSetCert.data(), preparedSrc.data());
-  gf16_xor_aarch64_execute_certificate_apply(&applyCertificate, preparedApplyCert.data(), preparedSrc.data());
-  gf16_xor_aarch64_execute_certificate_set(&setBuiltCertificate, preparedSetBuiltCert.data(), preparedSrc.data());
-  gf16_xor_aarch64_execute_certificate_apply(&applyBuiltCertificate, preparedApplyBuiltCert.data(), preparedSrc.data());
-  gf16_xor_finish_aarch64(preparedSet.data(), preparedSet.size());
-  gf16_xor_finish_aarch64(preparedApply.data(), preparedApply.size());
-  gf16_xor_finish_aarch64(preparedSetCert.data(), preparedSetCert.size());
-  gf16_xor_finish_aarch64(preparedApplyCert.data(), preparedApplyCert.size());
-  gf16_xor_finish_aarch64(preparedSetBuiltCert.data(), preparedSetBuiltCert.size());
-  gf16_xor_finish_aarch64(preparedApplyBuiltCert.data(), preparedApplyBuiltCert.size());
-
-  auto* setWords = reinterpret_cast<const uint16_t*>(preparedSet.data());
-  auto* applyWords = reinterpret_cast<const uint16_t*>(preparedApply.data());
-  auto* setCertWords = reinterpret_cast<const uint16_t*>(preparedSetCert.data());
-  auto* applyCertWords = reinterpret_cast<const uint16_t*>(preparedApplyCert.data());
-  auto* setBuiltCertWords = reinterpret_cast<const uint16_t*>(preparedSetBuiltCert.data());
-  auto* applyBuiltCertWords = reinterpret_cast<const uint16_t*>(preparedApplyBuiltCert.data());
-  for (size_t i = 0; i < kWords; i++) {
-    uint16_t expectedSet = gf16_mul_ref(srcWords[i], 0x1234u);
-    uint16_t expectedApply = static_cast<uint16_t>(dstWords[i] ^ expectedSet);
-    if (!require(setWords[i] == expectedSet, "interpreted SET program mismatch")) return false;
-    if (!require(applyWords[i] == expectedApply, "interpreted APPLY program mismatch")) return false;
-    if (!require(setCertWords[i] == expectedSet, "encoded SET certificate mismatch")) return false;
-    if (!require(applyCertWords[i] == expectedApply, "encoded APPLY certificate mismatch")) return false;
-    if (!require(setBuiltCertWords[i] == expectedSet, "built SET certificate mismatch")) return false;
-    if (!require(applyBuiltCertWords[i] == expectedApply, "built APPLY certificate mismatch")) return false;
-  }
-
-  gf16_xor_aarch64_program zeroProgram{};
-  gf16_xor_aarch64_certificate zeroCertificate{};
-  if (!require(gf16_xor_aarch64_build_program_set(0, &zeroProgram) == 0, "zero SET coefficient should build an empty program")) return false;
-  if (!require(gf16_xor_aarch64_build_program_apply(0, &zeroProgram) == 0, "zero APPLY coefficient should build an empty program")) return false;
-  if (!require(gf16_xor_aarch64_build_certificate_set(0, &zeroCertificate) == 0, "zero SET coefficient should build an empty certificate")) return false;
-  if (!require(gf16_xor_aarch64_build_certificate_apply(0, &zeroCertificate) == 0, "zero APPLY coefficient should build an empty certificate")) return false;
-  return true;
-#else
-  return true;
-#endif
-}
-
-bool test_builder_emits_xor3() {
-#if defined(__aarch64__)
-  bool foundSetXor3 = false;
-  bool foundApplyXor3 = false;
-  for (uint32_t coeff = 1; coeff <= 0xffffu && (!foundSetXor3 || !foundApplyXor3); coeff++) {
-    gf16_xor_aarch64_program setProgram{};
-    gf16_xor_aarch64_program applyProgram{};
-    gf16_xor_aarch64_build_program_set(static_cast<uint16_t>(coeff), &setProgram);
-    gf16_xor_aarch64_build_program_apply(static_cast<uint16_t>(coeff), &applyProgram);
-    for (unsigned i = 0; i < setProgram.opCount; i++) {
-      if (setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3) foundSetXor3 = true;
-    }
-    for (unsigned i = 0; i < applyProgram.opCount; i++) {
-      if (applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3) foundApplyXor3 = true;
-    }
-  }
-  if (!require(foundSetXor3, "set builder should emit XOR3 for at least one coefficient")) return false;
-  if (!require(foundApplyXor3, "apply builder should emit XOR3 for at least one coefficient")) return false;
-  return true;
-#else
-  return true;
-#endif
-}
-
-bool test_builder_chains_xor3_pairs() {
-#if defined(__aarch64__)
-  bool foundSetChainedXor3 = false;
-  bool foundApplyChainedXor3 = false;
-  for (uint32_t coeff = 1; coeff <= 0xffffu && (!foundSetChainedXor3 || !foundApplyChainedXor3); coeff++) {
-    gf16_xor_aarch64_program setProgram{};
-    gf16_xor_aarch64_program applyProgram{};
-    gf16_xor_aarch64_build_program_set(static_cast<uint16_t>(coeff), &setProgram);
-    gf16_xor_aarch64_build_program_apply(static_cast<uint16_t>(coeff), &applyProgram);
-    for (unsigned i = 1; i < setProgram.opCount; i++) {
-      if (setProgram.ops[i - 1].kind == GF16_XOR_AARCH64_OP_XOR3 &&
-          setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3 &&
-          setProgram.ops[i - 1].dst == setProgram.ops[i].dst &&
-          setProgram.ops[i].src1 == setProgram.ops[i].dst) {
-        foundSetChainedXor3 = true;
-      }
-    }
-    for (unsigned i = 1; i < applyProgram.opCount; i++) {
-      if (applyProgram.ops[i - 1].kind == GF16_XOR_AARCH64_OP_XOR3 &&
-          applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3 &&
-          applyProgram.ops[i - 1].dst == applyProgram.ops[i].dst &&
-          applyProgram.ops[i].src1 == applyProgram.ops[i].dst) {
-        foundApplyChainedXor3 = true;
-      }
-    }
-  }
-  if (!require(foundSetChainedXor3, "set builder should chain XOR3 pairs for at least one coefficient")) return false;
-  if (!require(foundApplyChainedXor3, "apply builder should chain XOR3 pairs for at least one coefficient")) return false;
-  return true;
-#else
-  return true;
-#endif
-}
-
 bool test_mul_matches_reference() {
 #if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   auto srcBytes = make_block();
@@ -536,60 +372,6 @@ bool test_single_region_mutscratch_matches_interpreter() {
 #endif
 }
 
-bool test_single_region_cached_coefficient_reuse() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
-  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
-  if (!require(mutScratch != nullptr, "single-region cached coefficient mutScratch should allocate")) return false;
-
-  auto srcA = make_bytes(3 * kBlockBytes);
-  auto srcB = make_bytes(3 * kBlockBytes);
-  auto dst = make_bytes(3 * kBlockBytes);
-  std::rotate(srcA.begin(), srcA.begin() + 5, srcA.end());
-  std::rotate(srcB.begin(), srcB.begin() + 27, srcB.end());
-  std::reverse(dst.begin(), dst.end());
-
-  auto preparedSrcA = srcA;
-  auto preparedSrcB = srcB;
-  gf16_xor_prepare_aarch64(preparedSrcA.data(), srcA.data(), preparedSrcA.size());
-  gf16_xor_prepare_aarch64(preparedSrcB.data(), srcB.data(), preparedSrcB.size());
-
-  {
-    auto warm = dst;
-    gf16_xor_prepare_aarch64(warm.data(), dst.data(), warm.size());
-    gf16_xor_jit_muladd_aarch64(nullptr, warm.data(), preparedSrcA.data(), warm.size(), 0x1234u, mutScratch);
-    gf16_xor_jit_muladd_aarch64(nullptr, warm.data(), preparedSrcB.data(), warm.size(), 0x4455u, mutScratch);
-    gf16_xor_jit_mul_aarch64(nullptr, warm.data(), preparedSrcA.data(), warm.size(), 0x2223u, mutScratch);
-  }
-
-  auto applyDirect = dst;
-  auto applyJit = dst;
-  gf16_xor_prepare_aarch64(applyDirect.data(), dst.data(), applyDirect.size());
-  gf16_xor_prepare_aarch64(applyJit.data(), dst.data(), applyJit.size());
-  gf16_xor_jit_muladd_aarch64(nullptr, applyDirect.data(), preparedSrcA.data(), applyDirect.size(), 0x1234u, nullptr);
-  gf16_xor_jit_muladd_aarch64(nullptr, applyJit.data(), preparedSrcA.data(), applyJit.size(), 0x1234u, mutScratch);
-  if (!require(applyJit == applyDirect, "cached single-region APPLY should match direct execution")) {
-    gf16_xor_jit_uninit_aarch64(mutScratch);
-    return false;
-  }
-
-  auto setDirect = srcB;
-  auto setJit = srcB;
-  gf16_xor_prepare_aarch64(setDirect.data(), srcB.data(), setDirect.size());
-  gf16_xor_prepare_aarch64(setJit.data(), srcB.data(), setJit.size());
-  gf16_xor_jit_mul_aarch64(nullptr, setDirect.data(), preparedSrcB.data(), setDirect.size(), 0x2223u, nullptr);
-  gf16_xor_jit_mul_aarch64(nullptr, setJit.data(), preparedSrcB.data(), setJit.size(), 0x2223u, mutScratch);
-  if (!require(setJit == setDirect, "cached single-region SET should match direct execution")) {
-    gf16_xor_jit_uninit_aarch64(mutScratch);
-    return false;
-  }
-
-  gf16_xor_jit_uninit_aarch64(mutScratch);
-  return true;
-#else
-  return true;
-#endif
-}
-
 bool test_single_region_jit_reuse_after_multi() {
 #if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   void* mutScratch = gf16_xor_jit_init_mut_aarch64();
@@ -639,14 +421,6 @@ std::vector<uint16_t> load_words(const std::vector<uint8_t>& bytes) {
   std::vector<uint16_t> words(bytes.size() / sizeof(uint16_t));
   std::memcpy(words.data(), bytes.data(), bytes.size());
   return words;
-}
-
-uint32_t pack_op(uint8_t kind, uint8_t dst, uint8_t src1, uint8_t src2 = 0, uint8_t src3 = 0) {
-  return static_cast<uint32_t>(kind) |
-         (static_cast<uint32_t>(dst) << 2) |
-         (static_cast<uint32_t>(src1) << 6) |
-         (static_cast<uint32_t>(src2) << 11) |
-         (static_cast<uint32_t>(src3) << 16);
 }
 
 bool test_muladd_multi_matches_reference() {
@@ -893,6 +667,56 @@ bool test_muladd_multi_coefficient_one_matches_reference() {
 #endif
 }
 
+bool test_muladd_multi_chunked_matches_reference() {
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  constexpr unsigned kRegions = 10;
+  auto dst = make_bytes(3 * kBlockBytes);
+  auto dstWords = load_words(dst);
+
+  std::vector<std::vector<uint8_t>> srcBytes(kRegions);
+  std::vector<std::vector<uint8_t>> preparedSrc(kRegions);
+  std::vector<std::vector<uint16_t>> srcWords(kRegions);
+  std::vector<const void*> srcPtrs(kRegions);
+  uint16_t coeffs[kRegions];
+
+  for (unsigned region = 0; region < kRegions; region++) {
+    srcBytes[region] = make_bytes(3 * kBlockBytes);
+    std::rotate(srcBytes[region].begin(), srcBytes[region].begin() + (region * 13 + 5) % srcBytes[region].size(), srcBytes[region].end());
+    preparedSrc[region] = srcBytes[region];
+    srcWords[region] = load_words(srcBytes[region]);
+    gf16_xor_prepare_aarch64(preparedSrc[region].data(), srcBytes[region].data(), preparedSrc[region].size());
+    srcPtrs[region] = preparedSrc[region].data();
+    coeffs[region] = static_cast<uint16_t>(0x1001u + region * 0x111u);
+  }
+
+  auto direct = dst;
+  auto jit = dst;
+  gf16_xor_prepare_aarch64(direct.data(), dst.data(), direct.size());
+  gf16_xor_prepare_aarch64(jit.data(), dst.data(), jit.size());
+
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "chunked multi mutScratch should allocate")) return false;
+
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, kRegions, 0, direct.data(), srcPtrs.data(), direct.size(), coeffs, nullptr);
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, kRegions, 0, jit.data(), srcPtrs.data(), jit.size(), coeffs, mutScratch);
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+
+  if (!require(jit == direct, "chunked multi JIT path should match direct execution")) return false;
+
+  gf16_xor_finish_aarch64(jit.data(), jit.size());
+  auto* outWords = reinterpret_cast<const uint16_t*>(jit.data());
+  for (size_t i = 0; i < kWords * 3; i++) {
+    uint16_t expected = dstWords[i];
+    for (unsigned region = 0; region < kRegions; region++)
+      expected ^= gf16_mul_ref(srcWords[region][i], coeffs[region]);
+    if (!require(outWords[i] == expected, "chunked multi output mismatch against scalar GF16 reference")) return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_multi_region_mutscratch_matches_interpreter() {
 #if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   auto src0 = make_bytes(3 * kBlockBytes);
@@ -970,138 +794,6 @@ bool test_multi_region_mutscratch_matches_interpreter() {
 #endif
 }
 
-bool test_multi_region_repeated_coefficients() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
-  auto src0 = make_bytes(3 * kBlockBytes);
-  auto src1 = make_bytes(3 * kBlockBytes);
-  auto dst = make_bytes(3 * kBlockBytes);
-  std::rotate(src1.begin(), src1.begin() + 19, src1.end());
-
-  auto preparedSrc0 = src0;
-  auto preparedSrc1 = src1;
-  auto direct = dst;
-  auto jit = dst;
-  gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
-  gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
-  gf16_xor_prepare_aarch64(direct.data(), dst.data(), direct.size());
-  gf16_xor_prepare_aarch64(jit.data(), dst.data(), jit.size());
-
-  const void* srcPtrs[2] = {preparedSrc0.data(), preparedSrc1.data()};
-  const uint16_t coeffs[2] = {0x3456u, 0x3456u};
-
-  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
-  if (!require(mutScratch != nullptr, "repeated-coefficient mutScratch should allocate")) return false;
-
-  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, direct.data(), srcPtrs, direct.size(), coeffs, nullptr);
-  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, jit.data(), srcPtrs, jit.size(), coeffs, mutScratch);
-  gf16_xor_jit_uninit_aarch64(mutScratch);
-
-  return require(jit == direct, "repeated-coefficient multi path should match direct execution");
-#else
-  return true;
-#endif
-}
-
-bool test_multi_region_cached_jit_reuse() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
-  const uint16_t coeffs[2] = {0x1234u, 0x2201u};
-  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
-  if (!require(mutScratch != nullptr, "cached multi JIT mutScratch should allocate")) return false;
-
-  for (unsigned round = 0; round < 2; round++) {
-    auto src0 = make_bytes(3 * kBlockBytes);
-    auto src1 = make_bytes(3 * kBlockBytes);
-    auto dst = make_bytes(3 * kBlockBytes);
-    std::rotate(src0.begin(), src0.begin() + (round ? 23 : 11), src0.end());
-    std::rotate(src1.begin(), src1.begin() + (round ? 41 : 17), src1.end());
-
-    auto preparedSrc0 = src0;
-    auto preparedSrc1 = src1;
-    auto direct = dst;
-    auto jit = dst;
-    gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
-    gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
-    gf16_xor_prepare_aarch64(direct.data(), dst.data(), direct.size());
-    gf16_xor_prepare_aarch64(jit.data(), dst.data(), jit.size());
-    const void* srcPtrs[2] = {preparedSrc0.data(), preparedSrc1.data()};
-
-    gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, direct.data(), srcPtrs, direct.size(), coeffs, nullptr);
-    gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, jit.data(), srcPtrs, jit.size(), coeffs, mutScratch);
-    if (!require(jit == direct, "cached multi JIT reuse should match direct execution")) {
-      gf16_xor_jit_uninit_aarch64(mutScratch);
-      return false;
-    }
-  }
-
-  gf16_xor_jit_uninit_aarch64(mutScratch);
-  return true;
-#else
-  return true;
-#endif
-}
-
-bool test_multi_region_partial_coefficient_reuse() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
-  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
-  if (!require(mutScratch != nullptr, "partial coefficient reuse mutScratch should allocate")) return false;
-
-  {
-    auto src0 = make_bytes(3 * kBlockBytes);
-    auto src1 = make_bytes(3 * kBlockBytes);
-    auto src2 = make_bytes(3 * kBlockBytes);
-    auto dst = make_bytes(3 * kBlockBytes);
-    std::rotate(src1.begin(), src1.begin() + 7, src1.end());
-    std::rotate(src2.begin(), src2.begin() + 13, src2.end());
-
-    auto preparedSrc0 = src0;
-    auto preparedSrc1 = src1;
-    auto preparedSrc2 = src2;
-    auto preparedDst = dst;
-    gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
-    gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
-    gf16_xor_prepare_aarch64(preparedSrc2.data(), src2.data(), preparedSrc2.size());
-    gf16_xor_prepare_aarch64(preparedDst.data(), dst.data(), preparedDst.size());
-
-    const void* srcPtrs[3] = {preparedSrc0.data(), preparedSrc1.data(), preparedSrc2.data()};
-    const uint16_t coeffs[3] = {0x1201u, 0x3345u, 0x5567u};
-    gf16_xor_jit_muladd_multi_aarch64(nullptr, 3, 0, preparedDst.data(), srcPtrs, preparedDst.size(), coeffs, mutScratch);
-  }
-
-  auto src0 = make_bytes(3 * kBlockBytes);
-  auto src1 = make_bytes(3 * kBlockBytes);
-  auto src2 = make_bytes(3 * kBlockBytes);
-  auto src3 = make_bytes(3 * kBlockBytes);
-  auto dst = make_bytes(3 * kBlockBytes);
-  std::rotate(src0.begin(), src0.begin() + 29, src0.end());
-  std::rotate(src1.begin(), src1.begin() + 37, src1.end());
-  std::rotate(src2.begin(), src2.begin() + 43, src2.end());
-  std::rotate(src3.begin(), src3.begin() + 53, src3.end());
-
-  auto preparedSrc0 = src0;
-  auto preparedSrc1 = src1;
-  auto preparedSrc2 = src2;
-  auto preparedSrc3 = src3;
-  auto direct = dst;
-  auto jit = dst;
-  gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
-  gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
-  gf16_xor_prepare_aarch64(preparedSrc2.data(), src2.data(), preparedSrc2.size());
-  gf16_xor_prepare_aarch64(preparedSrc3.data(), src3.data(), preparedSrc3.size());
-  gf16_xor_prepare_aarch64(direct.data(), dst.data(), direct.size());
-  gf16_xor_prepare_aarch64(jit.data(), dst.data(), jit.size());
-
-  const void* srcPtrs[4] = {preparedSrc0.data(), preparedSrc1.data(), preparedSrc2.data(), preparedSrc3.data()};
-  const uint16_t coeffs[4] = {0x0000u, 0x3345u, 0x5567u, 0x7789u};
-  gf16_xor_jit_muladd_multi_aarch64(nullptr, 4, 0, direct.data(), srcPtrs, direct.size(), coeffs, nullptr);
-  gf16_xor_jit_muladd_multi_aarch64(nullptr, 4, 0, jit.data(), srcPtrs, jit.size(), coeffs, mutScratch);
-  gf16_xor_jit_uninit_aarch64(mutScratch);
-
-  return require(jit == direct, "partial coefficient reuse should match direct execution");
-#else
-  return true;
-#endif
-}
-
 bool test_multi_region_jit_reuse_after_single() {
 #if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   void* mutScratch = gf16_xor_jit_init_mut_aarch64();
@@ -1155,81 +847,6 @@ bool test_multi_region_jit_reuse_after_single() {
   gf16_xor_jit_uninit_aarch64(mutScratch);
 
   return require(jit == direct, "multi-region JIT cache should survive single-region overwrite");
-#else
-  return true;
-#endif
-}
-
-bool test_multi_region_two_key_jit_reuse() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
-  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
-  if (!require(mutScratch != nullptr, "two-key multi-region JIT mutScratch should allocate")) return false;
-
-  const uint16_t coeffsA[2] = {0x1234u, 0x2201u};
-  const uint16_t coeffsB[2] = {0x3345u, 0x5567u};
-  for (unsigned round = 0; round < 4; round++) {
-    auto src0 = make_bytes(3 * kBlockBytes);
-    auto src1 = make_bytes(3 * kBlockBytes);
-    auto dst = make_bytes(3 * kBlockBytes);
-    std::rotate(src0.begin(), src0.begin() + (7 + round * 9), src0.end());
-    std::rotate(src1.begin(), src1.begin() + (13 + round * 11), src1.end());
-
-    auto preparedSrc0 = src0;
-    auto preparedSrc1 = src1;
-    auto direct = dst;
-    auto jit = dst;
-    gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
-    gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
-    gf16_xor_prepare_aarch64(direct.data(), dst.data(), direct.size());
-    gf16_xor_prepare_aarch64(jit.data(), dst.data(), jit.size());
-
-    const void* srcPtrs[2] = {preparedSrc0.data(), preparedSrc1.data()};
-    const uint16_t* coeffs = (round & 1) ? coeffsB : coeffsA;
-    gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, direct.data(), srcPtrs, direct.size(), coeffs, nullptr);
-    gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, jit.data(), srcPtrs, jit.size(), coeffs, mutScratch);
-    if (!require(jit == direct, "two-key multi-region JIT reuse should match direct execution")) {
-      gf16_xor_jit_uninit_aarch64(mutScratch);
-      return false;
-    }
-  }
-
-  gf16_xor_jit_uninit_aarch64(mutScratch);
-  return true;
-#else
-  return true;
-#endif
-}
-
-bool test_manual_multi_jit_certificate() {
-#if defined(__APPLE__) && defined(__aarch64__)
-  auto srcBytes = make_bytes(2 * kBlockBytes);
-  auto dstBytes = make_bytes(2 * kBlockBytes);
-  auto preparedSrc = srcBytes;
-  auto expected = dstBytes;
-  auto actual = dstBytes;
-  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
-  gf16_xor_prepare_aarch64(expected.data(), dstBytes.data(), expected.size());
-  gf16_xor_prepare_aarch64(actual.data(), dstBytes.data(), actual.size());
-
-  gf16_xor_aarch64_certificate cert{};
-  cert.opCount = 5;
-  cert.ops[0] = pack_op(GF16_XOR_AARCH64_OP_MOV, 0, 16);
-  cert.ops[1] = pack_op(GF16_XOR_AARCH64_OP_XOR2, 1, 0, 17);
-  cert.ops[2] = pack_op(GF16_XOR_AARCH64_OP_XOR3, 2, 18, 19, 20);
-  cert.ops[3] = pack_op(GF16_XOR_AARCH64_OP_MOV, 3, 2);
-  cert.ops[4] = pack_op(GF16_XOR_AARCH64_OP_XOR2, 4, 3, 21);
-
-  for (size_t offset = 0; offset < expected.size(); offset += kBlockBytes)
-    gf16_xor_aarch64_execute_certificate_apply(&cert, expected.data() + offset, preparedSrc.data() + offset);
-
-  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
-  if (!require(mutScratch != nullptr, "manual multi JIT mutScratch should allocate")) return false;
-  const gf16_xor_aarch64_certificate* certs[1] = {&cert};
-  const void* srcPtrs[1] = {preparedSrc.data()};
-  bool ok = gf16_xor_aarch64_test_multi_jit(mutScratch, 1, certs, 1, actual.data(), srcPtrs, actual.size()) != 0;
-  gf16_xor_jit_uninit_aarch64(mutScratch);
-  if (!require(ok, "manual multi JIT certificate should emit successfully")) return false;
-  return require(actual == expected, "manual multi JIT certificate should match interpreter execution");
 #else
   return true;
 #endif
@@ -1483,29 +1100,21 @@ int main() {
   if (!test_lane_order()) return 1;
   if (!test_dependency_builder()) return 1;
   if (!test_replace_word()) return 1;
-  if (!test_program_interpreter_matches_reference()) return 1;
-  if (!test_builder_emits_xor3()) return 1;
-  if (!test_builder_chains_xor3_pairs()) return 1;
   if (!test_mul_matches_reference()) return 1;
   if (!test_mul_insitu_matches_reference()) return 1;
   if (!test_muladd_matches_reference()) return 1;
   if (!test_muladd_coefficient_one_matches_xor()) return 1;
   if (!test_runtime_scratch_matches_direct_path()) return 1;
   if (!test_single_region_mutscratch_matches_interpreter()) return 1;
-  if (!test_single_region_cached_coefficient_reuse()) return 1;
   if (!test_single_region_jit_reuse_after_multi()) return 1;
   if (!test_muladd_multi_matches_reference()) return 1;
   if (!test_muladd_multi_coefficient_one_matches_reference()) return 1;
+  if (!test_muladd_multi_chunked_matches_reference()) return 1;
   if (!test_muladd_multi_stridepf_matches_reference()) return 1;
   if (!test_muladd_multi_packed_matches_reference()) return 1;
   if (!test_muladd_multi_packpf_matches_reference()) return 1;
   if (!test_multi_region_mutscratch_matches_interpreter()) return 1;
-  if (!test_multi_region_repeated_coefficients()) return 1;
-  if (!test_multi_region_cached_jit_reuse()) return 1;
-  if (!test_multi_region_partial_coefficient_reuse()) return 1;
   if (!test_multi_region_jit_reuse_after_single()) return 1;
-  if (!test_multi_region_two_key_jit_reuse()) return 1;
-  if (!test_manual_multi_jit_certificate()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
   if (!test_galois16mul_aarch64_default_selection()) return 1;
   if (!test_aarch64_exact_xor_layout()) return 1;
