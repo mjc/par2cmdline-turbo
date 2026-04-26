@@ -1104,9 +1104,7 @@ void* gf16_xor_jit_init_mut_aarch64() {
 	if(gf16_xor_available_aarch64) {
 		ret->jitPage = gf16_xor_aarch64_jit_alloc_page(&ret->jitLen);
 		if(!ret->jitPage) {
-			ALIGN_FREE(ret);
 			gf16_xor_available_aarch64 = 0;
-			return NULL;
 		}
 	}
 #endif
