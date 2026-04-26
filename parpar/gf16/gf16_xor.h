@@ -53,11 +53,15 @@ typedef struct {
 } gf16_xor_aarch64_certificate;
 
 extern const uint16_t gf16_xor_aarch64_generated_masks[65536][GF16_XOR_AARCH64_LANES];
+extern const uint32_t gf16_xor_aarch64_generated_dep_offsets[65537];
+extern const uint8_t gf16_xor_aarch64_generated_dep_data[];
 
 void gf16_xor_aarch64_calc_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]);
 void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]);
 unsigned gf16_xor_aarch64_build_program_set(uint16_t coefficient, gf16_xor_aarch64_program* program);
 unsigned gf16_xor_aarch64_build_program_apply(uint16_t coefficient, gf16_xor_aarch64_program* program);
+unsigned gf16_xor_aarch64_build_certificate_direct_set(uint16_t coefficient, gf16_xor_aarch64_certificate* certificate);
+unsigned gf16_xor_aarch64_build_certificate_direct_apply(uint16_t coefficient, gf16_xor_aarch64_certificate* certificate);
 unsigned gf16_xor_aarch64_build_certificate_set(uint16_t coefficient, gf16_xor_aarch64_certificate* certificate);
 unsigned gf16_xor_aarch64_build_certificate_apply(uint16_t coefficient, gf16_xor_aarch64_certificate* certificate);
 void gf16_xor_aarch64_encode_program(const gf16_xor_aarch64_program* program, gf16_xor_aarch64_certificate* certificate);

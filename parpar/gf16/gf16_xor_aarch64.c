@@ -451,12 +451,44 @@ static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_build_certificate(
 	return certificate->opCount;
 }
 
-unsigned gf16_xor_aarch64_build_certificate_set(uint16_t coefficient, gf16_xor_aarch64_certificate* certificate) {
+static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_build_certificate_generated(
+	uint16_t coefficient, gf16_xor_aarch64_certificate* certificate, int apply
+) {
+	const uint8_t* ptr = gf16_xor_aarch64_generated_dep_data + gf16_xor_aarch64_generated_dep_offsets[coefficient];
+	const uint8_t* end = gf16_xor_aarch64_generated_dep_data + gf16_xor_aarch64_generated_dep_offsets[coefficient + 1];
+	certificate->opCount = 0;
+	while(ptr < end) {
+		uint8_t laneCount = *ptr++;
+		uint8_t lane = laneCount >> 4;
+		uint8_t count = (laneCount & 0xfu) + 1;
+		ASSUME(ptr + count <= end);
+		if(!apply) {
+			uint8_t srcLane = *ptr++;
+			gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_MOV, lane, (uint8_t)(16 + srcLane), 0, 0);
+			count--;
+		}
+		while(count--) {
+			uint8_t srcLane = *ptr++;
+			gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR2, lane, lane, (uint8_t)(16 + srcLane), 0);
+		}
+	}
+	return certificate->opCount;
+}
+
+unsigned gf16_xor_aarch64_build_certificate_direct_set(uint16_t coefficient, gf16_xor_aarch64_certificate* certificate) {
 	return gf16_xor_aarch64_build_certificate(coefficient, certificate, 0);
 }
 
-unsigned gf16_xor_aarch64_build_certificate_apply(uint16_t coefficient, gf16_xor_aarch64_certificate* certificate) {
+unsigned gf16_xor_aarch64_build_certificate_direct_apply(uint16_t coefficient, gf16_xor_aarch64_certificate* certificate) {
 	return gf16_xor_aarch64_build_certificate(coefficient, certificate, 1);
+}
+
+unsigned gf16_xor_aarch64_build_certificate_set(uint16_t coefficient, gf16_xor_aarch64_certificate* certificate) {
+	return gf16_xor_aarch64_build_certificate_generated(coefficient, certificate, 0);
+}
+
+unsigned gf16_xor_aarch64_build_certificate_apply(uint16_t coefficient, gf16_xor_aarch64_certificate* certificate) {
+	return gf16_xor_aarch64_build_certificate_generated(coefficient, certificate, 1);
 }
 
 void gf16_xor_aarch64_encode_program(const gf16_xor_aarch64_program* program, gf16_xor_aarch64_certificate* certificate) {
