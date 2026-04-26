@@ -263,6 +263,40 @@ bool test_builder_emits_xor3() {
 #endif
 }
 
+bool test_builder_chains_xor3_pairs() {
+#if defined(__aarch64__)
+  bool foundSetChainedXor3 = false;
+  bool foundApplyChainedXor3 = false;
+  for (uint32_t coeff = 1; coeff <= 0xffffu && (!foundSetChainedXor3 || !foundApplyChainedXor3); coeff++) {
+    gf16_xor_aarch64_program setProgram{};
+    gf16_xor_aarch64_program applyProgram{};
+    gf16_xor_aarch64_build_program_set(static_cast<uint16_t>(coeff), &setProgram);
+    gf16_xor_aarch64_build_program_apply(static_cast<uint16_t>(coeff), &applyProgram);
+    for (unsigned i = 1; i < setProgram.opCount; i++) {
+      if (setProgram.ops[i - 1].kind == GF16_XOR_AARCH64_OP_XOR3 &&
+          setProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3 &&
+          setProgram.ops[i - 1].dst == setProgram.ops[i].dst &&
+          setProgram.ops[i].src1 == setProgram.ops[i].dst) {
+        foundSetChainedXor3 = true;
+      }
+    }
+    for (unsigned i = 1; i < applyProgram.opCount; i++) {
+      if (applyProgram.ops[i - 1].kind == GF16_XOR_AARCH64_OP_XOR3 &&
+          applyProgram.ops[i].kind == GF16_XOR_AARCH64_OP_XOR3 &&
+          applyProgram.ops[i - 1].dst == applyProgram.ops[i].dst &&
+          applyProgram.ops[i].src1 == applyProgram.ops[i].dst) {
+        foundApplyChainedXor3 = true;
+      }
+    }
+  }
+  if (!require(foundSetChainedXor3, "set builder should chain XOR3 pairs for at least one coefficient")) return false;
+  if (!require(foundApplyChainedXor3, "apply builder should chain XOR3 pairs for at least one coefficient")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_mul_matches_reference() {
 #if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   auto srcBytes = make_block();
@@ -1223,6 +1257,7 @@ int main() {
   if (!test_replace_word()) return 1;
   if (!test_program_interpreter_matches_reference()) return 1;
   if (!test_builder_emits_xor3()) return 1;
+  if (!test_builder_chains_xor3_pairs()) return 1;
   if (!test_mul_matches_reference()) return 1;
   if (!test_mul_insitu_matches_reference()) return 1;
   if (!test_muladd_matches_reference()) return 1;

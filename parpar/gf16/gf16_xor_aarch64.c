@@ -520,8 +520,10 @@ static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_build_program(
 			if(srcCount == 1) {
 				gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[0], 0);
 			} else {
-				gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR3, lane, lane, srcLanes[0], srcLanes[1]);
-				for(unsigned srcIndex=2; srcIndex<srcCount; srcIndex++)
+				unsigned srcIndex = 0;
+				for(; srcIndex+1<srcCount; srcIndex += 2)
+					gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR3, lane, lane, srcLanes[srcIndex], srcLanes[srcIndex+1]);
+				if(srcIndex < srcCount)
 					gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[srcIndex], 0);
 			}
 		} else {
@@ -531,7 +533,10 @@ static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_build_program(
 				gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR2, lane, srcLanes[0], srcLanes[1], 0);
 			} else {
 				gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR3, lane, srcLanes[0], srcLanes[1], srcLanes[2]);
-				for(unsigned srcIndex=3; srcIndex<srcCount; srcIndex++)
+				unsigned srcIndex = 3;
+				for(; srcIndex+1<srcCount; srcIndex += 2)
+					gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR3, lane, lane, srcLanes[srcIndex], srcLanes[srcIndex+1]);
+				if(srcIndex < srcCount)
 					gf16_xor_aarch64_emit(program, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[srcIndex], 0);
 			}
 		}
@@ -567,8 +572,10 @@ static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_build_certificate(
 			if(srcCount == 1) {
 				gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[0], 0);
 			} else {
-				gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR3, lane, lane, srcLanes[0], srcLanes[1]);
-				for(unsigned srcIndex=2; srcIndex<srcCount; srcIndex++)
+				unsigned srcIndex = 0;
+				for(; srcIndex+1<srcCount; srcIndex += 2)
+					gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR3, lane, lane, srcLanes[srcIndex], srcLanes[srcIndex+1]);
+				if(srcIndex < srcCount)
 					gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[srcIndex], 0);
 			}
 		} else {
@@ -578,7 +585,10 @@ static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_build_certificate(
 				gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR2, lane, srcLanes[0], srcLanes[1], 0);
 			} else {
 				gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR3, lane, srcLanes[0], srcLanes[1], srcLanes[2]);
-				for(unsigned srcIndex=3; srcIndex<srcCount; srcIndex++)
+				unsigned srcIndex = 3;
+				for(; srcIndex+1<srcCount; srcIndex += 2)
+					gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR3, lane, lane, srcLanes[srcIndex], srcLanes[srcIndex+1]);
+				if(srcIndex < srcCount)
 					gf16_xor_aarch64_emit_packed(certificate, GF16_XOR_AARCH64_OP_XOR2, lane, lane, srcLanes[srcIndex], 0);
 			}
 		}
