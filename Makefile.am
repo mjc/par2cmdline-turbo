@@ -173,7 +173,6 @@ libparpar_gf16_vpclgfni_a_CFLAGS = $(CFLAGS_VPCLMUL) $(CFLAGS_GFNI) $(libparpar_
 
 libparpar_gf16_neon_a_SOURCES = \
 	parpar/gf16/gf16_xor_aarch64.c \
-	parpar/gf16/gf16_xor_aarch64_generated.c \
 	parpar/gf16/gf16_shuffle_neon.c \
 	parpar/gf16/gf16_clmul_neon.c \
 	parpar/gf16/gf_add_neon.c \
@@ -333,10 +332,9 @@ AM_CPPFLAGS = -Wall -DNDEBUG -DPARPAR_ENABLE_HASHER_MD5CRC -DPARPAR_INVERT_SUPPO
 AM_CXXFLAGS = -std=c++14 $(PTHREAD_CFLAGS)
 
 EXTRA_DIST = ROADMAP \
-			 man/par2.1 \
-			 automake.sh \
-			 src/gf16_xor_aarch64_gen.cpp \
-			 tests/flatdata.tar.gz \
+				 man/par2.1 \
+				 automake.sh \
+				 tests/flatdata.tar.gz \
 			 tests/flatdata-par1files.tar.gz \
 			 tests/flatdata-par2files.tar.gz \
 			 tests/subdirdata.tar.gz \
