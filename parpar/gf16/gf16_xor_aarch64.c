@@ -21,6 +21,8 @@ int gf16_xor_available_aarch64 = 0;
 #if defined(__aarch64__)
 
 static int gf16_xor_aarch64_has_sha3 = 0;
+static uint64_t gf16_xor_aarch64_jit_single_calls = 0;
+static uint64_t gf16_xor_aarch64_jit_multi_calls = 0;
 
 #define GF16_XOR_AARCH64_WORDS 128
 #define GF16_XOR_AARCH64_RET 0xD65F03C0u
@@ -172,7 +174,7 @@ static int gf16_xor_aarch64_jit_probe(void) {
 __attribute__((constructor))
 static void gf16_xor_aarch64_probe_ctor(void) {
 	gf16_xor_available_aarch64 = gf16_xor_aarch64_jit_probe();
-	gf16_xor_aarch64_has_sha3 = CPU_HAS_NEON_SHA3;
+	gf16_xor_aarch64_has_sha3 = CPU_HAS_NEON_SHA3 && !getenv("GF16_XOR_AARCH64_NO_EOR3");
 }
 #endif
 
@@ -193,6 +195,18 @@ void gf16_xor_aarch64_calc_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_A
 
 void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]) {
 	gf16_xor_aarch64_calc_masks(coefficient, masks);
+}
+
+void gf16_xor_aarch64_reset_jit_stats(void) {
+	gf16_xor_aarch64_jit_single_calls = 0;
+	gf16_xor_aarch64_jit_multi_calls = 0;
+}
+
+void gf16_xor_aarch64_get_jit_stats(uint64_t *singleCalls, uint64_t *multiCalls) {
+	if(singleCalls)
+		*singleCalls = gf16_xor_aarch64_jit_single_calls;
+	if(multiCalls)
+		*multiCalls = gf16_xor_aarch64_jit_multi_calls;
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_build_masks_with_scratch(
@@ -779,6 +793,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 					unsigned srcIndex = activeIndices[activeIndex + chunkIndex];
 					baseSrcList[chunkIndex] = srcList[srcIndex] - len*srcScale;
 				}
+				gf16_xor_aarch64_jit_multi_calls++;
 				((gf16_xor_aarch64_jit_multi_fn)cache->jitPage)(dstBase, baseSrcList, len);
 			}
 			if(activeIndex == activeCount) {
@@ -836,6 +851,7 @@ void gf16_xor_jit_mul_aarch64(const void *HEDLEY_RESTRICT scratch, void* dst, co
 		if(cache->jitPage) {
 			gf16_xor_aarch64_write_jit(depScratch, cache, coefficient, GF16_XOR_AARCH64_MODE_SET);
 			if(cache->singleValid && cache->singleCoefficient == coefficient && cache->singleMode == GF16_XOR_AARCH64_MODE_SET) {
+				gf16_xor_aarch64_jit_single_calls++;
 				((gf16_xor_aarch64_jit_single_fn)cache->jitPage)(dst, src, len);
 				return;
 			}
@@ -860,6 +876,7 @@ void gf16_xor_jit_muladd_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDL
 		if(cache->jitPage) {
 			gf16_xor_aarch64_write_jit(depScratch, cache, coefficient, GF16_XOR_AARCH64_MODE_APPLY);
 			if(cache->singleValid && cache->singleCoefficient == coefficient && cache->singleMode == GF16_XOR_AARCH64_MODE_APPLY) {
+				gf16_xor_aarch64_jit_single_calls++;
 				((gf16_xor_aarch64_jit_single_fn)cache->jitPage)(dst, src, len);
 				return;
 			}
@@ -885,6 +902,7 @@ void gf16_xor_jit_muladd_prefetch_aarch64(const void *HEDLEY_RESTRICT scratch, v
 		if(cache->jitPage) {
 			gf16_xor_aarch64_write_jit(depScratch, cache, coefficient, GF16_XOR_AARCH64_MODE_APPLY);
 			if(cache->singleValid && cache->singleCoefficient == coefficient && cache->singleMode == GF16_XOR_AARCH64_MODE_APPLY) {
+				gf16_xor_aarch64_jit_single_calls++;
 				((gf16_xor_aarch64_jit_single_fn)cache->jitPage)(dst, src, len);
 				return;
 			}
@@ -1142,6 +1160,14 @@ void* gf16_xor_jit_init_mut_aarch64() {
 }
 void gf16_xor_jit_uninit_aarch64(void* scratch) {
 	UNUSED(scratch);
+}
+void gf16_xor_aarch64_reset_jit_stats(void) {
+}
+void gf16_xor_aarch64_get_jit_stats(uint64_t *singleCalls, uint64_t *multiCalls) {
+	if(singleCalls)
+		*singleCalls = 0;
+	if(multiCalls)
+		*multiCalls = 0;
 }
 void gf16_xor_jit_muladd_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) {
 	UNUSED(scratch); UNUSED(dst); UNUSED(src); UNUSED(len); UNUSED(coefficient); UNUSED(mutScratch);

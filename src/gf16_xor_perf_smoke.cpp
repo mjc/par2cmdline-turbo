@@ -1,6 +1,7 @@
 #include "libpar2internal.h"
 
 #include "parpar/gf16/gf16mul.h"
+#include "parpar/gf16/gf16_xor.h"
 
 #include <algorithm>
 #include <chrono>
@@ -28,6 +29,8 @@ struct RunResult {
   double seconds;
   bool correct;
   bool skipped;
+  uint64_t jitSingleCalls;
+  uint64_t jitMultiCalls;
 };
 
 uint64_t fnv1a64(const void* data, size_t len) {
@@ -74,7 +77,9 @@ uint64_t run_scenario_hash(
     const Scenario& scenario,
     const std::vector<uint8_t>& src,
     const std::vector<uint8_t>& dst,
-    double* seconds) {
+    double* seconds,
+    uint64_t* jitSingleCalls,
+    uint64_t* jitMultiCalls) {
   Galois16Mul gf(method);
   const size_t len = align_to(src.size(), gf.info().stride);
 
@@ -83,6 +88,7 @@ uint64_t run_scenario_hash(
   gf.prepare(preparedSrc.data(), src.data(), src.size());
 
   void* mutScratch = gf.mutScratch_alloc();
+  gf16_xor_aarch64_reset_jit_stats();
   auto start = std::chrono::steady_clock::now();
   if (std::strcmp(scenario.name, "mul") == 0) {
     gf.mul(work.data(), preparedSrc.data(), len, scenario.coefficients[0], mutScratch);
@@ -99,6 +105,7 @@ uint64_t run_scenario_hash(
   }
   auto end = std::chrono::steady_clock::now();
   gf.mutScratch_free(mutScratch);
+  gf16_xor_aarch64_get_jit_stats(jitSingleCalls, jitMultiCalls);
 
   if (seconds)
     *seconds = std::chrono::duration<double>(end - start).count();
@@ -165,10 +172,10 @@ int main(int argc, char** argv) {
   bool ranAarch64XorJit = false;
   std::vector<RunResult> results;
   for (const Scenario& scenario : scenarios) {
-    uint64_t expected = run_scenario_hash(GF16_LOOKUP, scenario, src, dst, nullptr);
+    uint64_t expected = run_scenario_hash(GF16_LOOKUP, scenario, src, dst, nullptr, nullptr, nullptr);
     for (Galois16Methods requestedMethod : methods) {
       if (!method_available(requestedMethod)) {
-        results.push_back({scenario.name, requestedMethod, requestedMethod, 0.0, true, true});
+        results.push_back({scenario.name, requestedMethod, requestedMethod, 0.0, true, true, 0, 0});
         std::cout << "{\"scenario\":\"" << scenario.name
                   << "\",\"method\":\"" << Galois16Mul::methodToText(requestedMethod)
                   << "\",\"bytes\":" << bytes
@@ -176,19 +183,23 @@ int main(int argc, char** argv) {
         continue;
       }
       double seconds = 0.0;
-      uint64_t actual = run_scenario_hash(requestedMethod, scenario, src, dst, &seconds);
+      uint64_t jitSingleCalls = 0;
+      uint64_t jitMultiCalls = 0;
+      uint64_t actual = run_scenario_hash(requestedMethod, scenario, src, dst, &seconds, &jitSingleCalls, &jitMultiCalls);
       Galois16Mul resolved(requestedMethod);
       if (resolved.info().id == GF16_XOR_JIT_AARCH64)
         ranAarch64XorJit = true;
       bool match = actual == expected;
       ok = ok && match;
-      results.push_back({scenario.name, requestedMethod, resolved.info().id, seconds, match, false});
+      results.push_back({scenario.name, requestedMethod, resolved.info().id, seconds, match, false, jitSingleCalls, jitMultiCalls});
       std::cout << "{\"scenario\":\"" << scenario.name
                 << "\",\"method\":\"" << Galois16Mul::methodToText(resolved.info().id)
                 << "\",\"requested_method\":\"" << Galois16Mul::methodToText(requestedMethod)
                 << "\",\"bytes\":" << bytes
                 << ",\"seconds\":" << seconds
                 << ",\"bytes_per_second\":" << (seconds > 0.0 ? static_cast<double>(bytes) / seconds : 0.0)
+                << ",\"jit_single_calls\":" << jitSingleCalls
+                << ",\"jit_multi_calls\":" << jitMultiCalls
                 << ",\"instructions\":\"unsupported\""
                 << ",\"cache_misses\":\"unsupported\""
                 << ",\"correct\":" << json_bool(match)
