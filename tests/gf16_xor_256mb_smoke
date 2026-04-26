@@ -7,6 +7,8 @@ bytes="${GF16_XOR_256MB_BYTES:-268435456}"
 mode="${GF16_XOR_256MB_MODE:-smoke}"
 runs="${GF16_XOR_256MB_RUNS:-3}"
 counter_repeat="${GF16_XOR_256MB_COUNTER_REPEAT:-3}"
+xctrace_time_limit="${GF16_XOR_256MB_XCTRACE_TIME_LIMIT:-30s}"
+xctrace_timeout_seconds="${GF16_XOR_256MB_XCTRACE_TIMEOUT_SECONDS:-90}"
 workdir="${GF16_XOR_256MB_WORKDIR:-}"
 reportdir="${GF16_XOR_256MB_REPORT_DIR:-}"
 blocksize="${GF16_XOR_256MB_BLOCK_SIZE:-$((bytes / 2))}"
@@ -78,6 +80,20 @@ run_counters() {
   if [ "$mode" != "perf" ] && [ "$mode" != "cache" ]; then
     return 0
   fi
+  if [ "$#" -gt 0 ]; then
+    counter_cmd="$1"
+    shift
+    case "$counter_cmd" in
+      */*) ;;
+      *)
+        counter_cmd_path="$(command -v "$counter_cmd" 2>/dev/null || true)"
+        if [ -n "$counter_cmd_path" ]; then
+          counter_cmd="$counter_cmd_path"
+        fi
+        ;;
+    esac
+    set -- "$counter_cmd" "$@"
+  fi
   counters_dir="${reportdir:-$workdir}/counters"
   mkdir -p "$counters_dir"
   counter_jsonl="${reportdir:-$workdir}/counter_results.jsonl"
@@ -122,24 +138,34 @@ run_counters() {
       echo "{\"label\":\"$label\",\"tool\":\"perf\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\"}" >>"$counter_jsonl"
       echo "perf counters unsupported for $label"
     fi
-  elif command -v xctrace >/dev/null 2>&1; then
+  else
+    xctrace_path="$(command -v xctrace 2>/dev/null || true)"
+    if [ -z "$xctrace_path" ]; then
+      echo "{\"label\":\"$label\",\"tool\":\"none\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\"}" >>"$counter_jsonl"
+      echo "instruction/cache counters unsupported for $label"
+      return 0
+    fi
     outfile="$counters_dir/$label.xctrace.txt"
-    if ! xctrace version >/dev/null 2>&1; then
-      echo "unsupported: xctrace shim unavailable under current DEVELOPER_DIR for $label" | tee "$outfile"
-      echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\",\"reason\":\"xctrace shim unavailable under current DEVELOPER_DIR\"}" >>"$counter_jsonl"
+    if ! env -u DEVELOPER_DIR "$xctrace_path" version >/dev/null 2>&1; then
+      echo "unsupported: xctrace unavailable after unsetting DEVELOPER_DIR for $label" | tee "$outfile"
+      echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\",\"reason\":\"xctrace unavailable after unsetting DEVELOPER_DIR\"}" >>"$counter_jsonl"
     else
-      tracepath="$counters_dir/$label.xctrace"
+      tracepath="$counters_dir/$label.trace"
+      tocpath="$counters_dir/$label.xctrace-toc.xml"
       rm -rf "$tracepath"
-      if xctrace record --template "CPU Counters" --output "$tracepath" --launch -- "$@" >"$outfile" 2>&1; then
-        echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"trace\":\"$tracepath\",\"result\":\"recorded_unparsed\"}" >>"$counter_jsonl"
+      if perl -e 'alarm shift; exec @ARGV' "$xctrace_timeout_seconds" env -u DEVELOPER_DIR "$xctrace_path" record --no-prompt --time-limit "$xctrace_time_limit" --template "CPU Counters" --output "$tracepath" --launch -- "$@" >"$outfile" 2>&1; then
+        if [ -d "$tracepath" ]; then
+          env -u DEVELOPER_DIR "$xctrace_path" export --input "$tracepath" --toc --output "$tocpath" >>"$outfile" 2>&1 || true
+          echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"trace\":\"$tracepath\",\"toc\":\"$tocpath\",\"result\":\"recorded_unparsed\"}" >>"$counter_jsonl"
+        else
+          echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\",\"reason\":\"trace bundle was not finalized\"}" >>"$counter_jsonl"
+          echo "xctrace counters unsupported for $label"
+        fi
       else
         echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\"}" >>"$counter_jsonl"
         echo "xctrace counters unsupported for $label"
       fi
     fi
-  else
-    echo "{\"label\":\"$label\",\"tool\":\"none\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\"}" >>"$counter_jsonl"
-    echo "instruction/cache counters unsupported for $label"
   fi
 }
 
@@ -160,11 +186,15 @@ if [ -n "$reportdir" ]; then
     echo "expected_method=$expected_method"
     echo "extended=$extended"
     echo "counter_repeat=$counter_repeat"
+    echo "xctrace_time_limit=$xctrace_time_limit"
+    echo "xctrace_timeout_seconds=$xctrace_timeout_seconds"
     echo "counter_events=cycles,instructions,L1-dcache-loads,L1-dcache-load-misses,LLC-loads,LLC-load-misses,cache-references,cache-misses"
     echo "system_par2=$system_par2"
     echo "xcode_select=$(xcode-select -p 2>/dev/null || echo unsupported)"
+    echo "apple_xcode_select=$(env -u DEVELOPER_DIR xcode-select -p 2>/dev/null || echo unsupported)"
     echo "developer_dir=${DEVELOPER_DIR:-}"
     echo "xctrace=$(command -v xctrace 2>/dev/null || echo unavailable)"
+    echo "xctrace_version=$(env -u DEVELOPER_DIR xctrace version 2>/dev/null || echo unavailable)"
     echo "perf=$(command -v perf 2>/dev/null || echo unavailable)"
   } >"$reportdir/metadata.txt"
 fi
@@ -187,9 +217,9 @@ fi
 run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args
 
 if [ "$mode" = "cache" ]; then
-  direct_methods="GF16_XOR_JIT_AARCH64 GF16_SHUFFLE_NEON GF16_CLMUL_SHA3 GF16_AUTO"
-  direct_scenarios="mul mul_add multi2 multi8 multi9 multi16 multi18 stride8 packed8 packpf8"
-  direct_phases="prepare kernel finish total"
+  direct_methods="${GF16_XOR_256MB_COUNTER_METHODS:-GF16_XOR_JIT_AARCH64 GF16_SHUFFLE_NEON GF16_CLMUL_SHA3 GF16_AUTO}"
+  direct_scenarios="${GF16_XOR_256MB_COUNTER_SCENARIOS:-mul mul_add multi2 multi8 multi9 multi16 multi18 stride8 packed8 packpf8}"
+  direct_phases="${GF16_XOR_256MB_COUNTER_PHASES:-prepare kernel finish total}"
   for direct_method in $direct_methods; do
     for direct_scenario in $direct_scenarios; do
       for direct_phase in $direct_phases; do
@@ -247,7 +277,6 @@ if [ "$mode" = "cache" ] || [ "$mode" = "perf" ]; then
     run_counters par2-verify sh -c "$verify_cmd"
   fi
 fi
-run_counters par2-verify sh -c "$verify_cmd"
 
 if { [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; } && [ -n "$system_par2" ]; then
  mkdir -p "$workdir/system-cli"
