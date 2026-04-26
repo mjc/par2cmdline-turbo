@@ -374,6 +374,43 @@ bool test_muladd_matches_reference() {
 #endif
 }
 
+bool test_muladd_coefficient_one_matches_xor() {
+#if defined(__aarch64__)
+  auto srcBytes = make_block();
+  auto dstBytes = make_block();
+  std::reverse(dstBytes.begin(), dstBytes.end());
+
+  std::vector<uint16_t> srcWords(kWords);
+  std::vector<uint16_t> dstWords(kWords);
+  std::memcpy(srcWords.data(), srcBytes.data(), srcBytes.size());
+  std::memcpy(dstWords.data(), dstBytes.data(), dstBytes.size());
+
+  auto preparedSrc = srcBytes;
+  auto preparedDst = dstBytes;
+  auto preparedPfDst = dstBytes;
+  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
+  gf16_xor_prepare_aarch64(preparedDst.data(), dstBytes.data(), preparedDst.size());
+  gf16_xor_prepare_aarch64(preparedPfDst.data(), dstBytes.data(), preparedPfDst.size());
+
+  Galois16Mul gf(GF16_XOR_JIT_AARCH64);
+  gf.mul_add(preparedDst.data(), preparedSrc.data(), preparedDst.size(), 1, nullptr);
+  gf.mul_add_pf(preparedPfDst.data(), preparedSrc.data(), preparedPfDst.size(), 1, nullptr, preparedSrc.data());
+  gf.finish(preparedDst.data(), preparedDst.size());
+  gf.finish(preparedPfDst.data(), preparedPfDst.size());
+
+  auto* outWords = reinterpret_cast<const uint16_t*>(preparedDst.data());
+  auto* outPfWords = reinterpret_cast<const uint16_t*>(preparedPfDst.data());
+  for (size_t i = 0; i < kWords; i++) {
+    uint16_t expected = static_cast<uint16_t>(dstWords[i] ^ srcWords[i]);
+    if (!require(outWords[i] == expected, "_mul_add coefficient 1 should reduce to XOR/add")) return false;
+    if (!require(outPfWords[i] == expected, "_mul_add_pf coefficient 1 should reduce to XOR/add")) return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_runtime_scratch_matches_direct_path() {
 #if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   void* runtimeScratch = gf16_xor_jit_init_aarch64(GF16_POLYNOMIAL, GF16_XOR_JIT_STRAT_NONE);
@@ -1345,6 +1382,7 @@ int main() {
   if (!test_mul_matches_reference()) return 1;
   if (!test_mul_insitu_matches_reference()) return 1;
   if (!test_muladd_matches_reference()) return 1;
+  if (!test_muladd_coefficient_one_matches_xor()) return 1;
   if (!test_runtime_scratch_matches_direct_path()) return 1;
   if (!test_single_region_mutscratch_matches_interpreter()) return 1;
   if (!test_single_region_cached_coefficient_reuse()) return 1;

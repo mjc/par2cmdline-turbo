@@ -147,6 +147,12 @@ private:
 			memcpy(dst, src, srcLen);
 	}
 	static void _finish_none(void *HEDLEY_RESTRICT, size_t) {}
+	static void _add1(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len) {
+		uint8_t* d = (uint8_t*)dst;
+		const uint8_t* s = (const uint8_t*)src;
+		for(size_t i=0; i<len; i++)
+			d[i] ^= s[i];
+	}
 #ifdef PARPAR_INVERT_SUPPORT
 	static void _prepare_packed_none(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen);
 	static uint16_t _replace_word(void* data, size_t index, uint16_t newValue) {
@@ -263,7 +269,11 @@ public:
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
 		
-		if(HEDLEY_UNLIKELY(coefficient == 0)) return;
+		if(HEDLEY_UNLIKELY(!(coefficient & 0xfffe))) {
+			if(coefficient == 0) return;
+			_add1(dst, src, len);
+			return;
+		}
 		_mul_add(scratch, dst, src, len, coefficient, mutScratch);
 	}
 	
@@ -271,7 +281,11 @@ public:
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
 		
-		if(HEDLEY_UNLIKELY(coefficient == 0)) return;
+		if(HEDLEY_UNLIKELY(!(coefficient & 0xfffe))) {
+			if(coefficient == 0) return;
+			_add1(dst, src, len);
+			return;
+		}
 		if(_mul_add_pf)
 			_mul_add_pf(scratch, dst, src, len, coefficient, mutScratch, prefetch);
 		else
@@ -330,6 +344,12 @@ public:
 			_mul_add_multi(scratch, regions, offset, dst, src, len, coefficients, mutScratch);
 		else {
 			for(unsigned region = 0; region<regions; region++) {
+				if(HEDLEY_UNLIKELY(coefficients[region] == 0))
+					continue;
+				if(HEDLEY_UNLIKELY(coefficients[region] == 1)) {
+					_add1((uint8_t*)dst + offset, ((const uint8_t*)src[region]) + offset, len);
+					continue;
+				}
 				_mul_add(scratch, (uint8_t*)dst+offset, ((const uint8_t*)src[region])+offset, len, coefficients[region], mutScratch);
 			}
 		}
@@ -352,10 +372,24 @@ public:
 		size_t pfLen = len>>_info.prefetchDownscale;
 		const char* _pf = (const char*)prefetch;
 		for(unsigned outputPfRounds = 1<<_info.prefetchDownscale; region<regions && outputPfRounds; region++, outputPfRounds--) {
-			_mul_add_pf(scratch, dst, (const uint8_t*)src+region*srcStride, len, coefficients[region], mutScratch, _pf);
+			if(HEDLEY_UNLIKELY(coefficients[region] == 0)) {
+				_pf += pfLen;
+				continue;
+			}
+			if(HEDLEY_UNLIKELY(coefficients[region] == 1)) {
+				_add1(dst, (const uint8_t*)src + region*srcStride, len);
+			} else {
+				_mul_add_pf(scratch, dst, (const uint8_t*)src+region*srcStride, len, coefficients[region], mutScratch, _pf);
+			}
 			_pf += pfLen;
 		}
 		for(; region<regions; region++) {
+			if(HEDLEY_UNLIKELY(coefficients[region] == 0))
+				continue;
+			if(HEDLEY_UNLIKELY(coefficients[region] == 1)) {
+				_add1(dst, (const uint8_t*)src + region*srcStride, len);
+				continue;
+			}
 			_mul_add(scratch, dst, (const uint8_t*)src+region*srcStride, len, coefficients[region], mutScratch);
 		}
 	}
@@ -370,6 +404,12 @@ public:
 			_mul_add_multi_packed(scratch, packedRegions, regions, dst, src, len, coefficients, mutScratch);
 		else {
 			for(unsigned region = 0; region<regions; region++) {
+				if(HEDLEY_UNLIKELY(coefficients[region] == 0))
+					continue;
+				if(HEDLEY_UNLIKELY(coefficients[region] == 1)) {
+					_add1(dst, (uint8_t*)src + region*len, len);
+					continue;
+				}
 				_mul_add(scratch, dst, (uint8_t*)src + region*len, len, coefficients[region], mutScratch);
 			}
 		}
@@ -398,18 +438,40 @@ public:
 		// firstly, prefetch output
 		const char* _pf = (const char*)prefetchOut;
 		for(unsigned outputPfRounds = 1<<_info.prefetchDownscale; region<regions && outputPfRounds; region++, outputPfRounds--) {
-			_mul_add_pf(scratch, dst, (uint8_t*)src + region*len, len, coefficients[region], mutScratch, _pf);
+			if(HEDLEY_UNLIKELY(coefficients[region] == 0)) {
+				_pf += pfLen;
+				continue;
+			}
+			if(HEDLEY_UNLIKELY(coefficients[region] == 1)) {
+				_add1(dst, (uint8_t*)src + region*len, len);
+			} else {
+				_mul_add_pf(scratch, dst, (uint8_t*)src + region*len, len, coefficients[region], mutScratch, _pf);
+			}
 			_pf += pfLen;
 		}
 		// next, prefetch inputs
 		if(prefetchIn) {
 			_pf = (const char*)prefetchIn;
 			for(; region<regions; region++) {
-				_mul_add_pf(scratch, dst, (uint8_t*)src + region*len, len, coefficients[region], mutScratch, _pf);
+				if(HEDLEY_UNLIKELY(coefficients[region] == 0)) {
+					_pf += pfLen;
+					continue;
+				}
+				if(HEDLEY_UNLIKELY(coefficients[region] == 1)) {
+					_add1(dst, (uint8_t*)src + region*len, len);
+				} else {
+					_mul_add_pf(scratch, dst, (uint8_t*)src + region*len, len, coefficients[region], mutScratch, _pf);
+				}
 				_pf += pfLen;
 			}
 		} else {
 			for(; region<regions; region++) {
+				if(HEDLEY_UNLIKELY(coefficients[region] == 0))
+					continue;
+				if(HEDLEY_UNLIKELY(coefficients[region] == 1)) {
+					_add1(dst, (uint8_t*)src + region*len, len);
+					continue;
+				}
 				_mul_add(scratch, dst, (uint8_t*)src + region*len, len, coefficients[region], mutScratch);
 			}
 		}
