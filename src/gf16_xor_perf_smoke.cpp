@@ -86,6 +86,8 @@ uint64_t run_scenario_hash(
   std::vector<uint8_t> preparedSrc(len, 0);
   std::vector<uint8_t> work(len, 0);
   gf.prepare(preparedSrc.data(), src.data(), src.size());
+  if (std::strcmp(scenario.name, "mul") != 0)
+    gf.prepare(work.data(), dst.data(), dst.size());
 
   void* mutScratch = gf.mutScratch_alloc();
   gf16_xor_aarch64_reset_jit_stats();
@@ -93,7 +95,6 @@ uint64_t run_scenario_hash(
   if (std::strcmp(scenario.name, "mul") == 0) {
     gf.mul(work.data(), preparedSrc.data(), len, scenario.coefficients[0], mutScratch);
   } else {
-    gf.prepare(work.data(), dst.data(), dst.size());
     if (std::strcmp(scenario.name, "mul_add") == 0) {
       gf.mul_add(work.data(), preparedSrc.data(), len, scenario.coefficients[0], mutScratch);
     } else {
