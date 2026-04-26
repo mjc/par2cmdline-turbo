@@ -309,58 +309,58 @@ bool test_runtime_scratch_matches_direct_path() {
 #endif
 }
 
-bool test_single_region_mutscratch_matches_interpreter() {
+bool test_single_region_mutscratch_matches_direct_path() {
 #if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   auto srcBytes = make_bytes(kBlockBytes * 3);
   auto dstBytes = make_bytes(kBlockBytes * 3);
   std::rotate(dstBytes.begin(), dstBytes.begin() + 23, dstBytes.end());
 
   auto preparedSrc = srcBytes;
-  auto preparedMulInterp = srcBytes;
+  auto preparedMulDirect = srcBytes;
   auto preparedMulJit = srcBytes;
-  auto preparedMulInsituInterp = srcBytes;
+  auto preparedMulInsituDirect = srcBytes;
   auto preparedMulInsituJit = srcBytes;
-  auto preparedApplyInterp = dstBytes;
+  auto preparedApplyDirect = dstBytes;
   auto preparedApplyJit = dstBytes;
-  auto preparedApplyPfInterp = dstBytes;
+  auto preparedApplyPfDirect = dstBytes;
   auto preparedApplyPfJit = dstBytes;
   gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
-  gf16_xor_prepare_aarch64(preparedMulInterp.data(), srcBytes.data(), preparedMulInterp.size());
+  gf16_xor_prepare_aarch64(preparedMulDirect.data(), srcBytes.data(), preparedMulDirect.size());
   gf16_xor_prepare_aarch64(preparedMulJit.data(), srcBytes.data(), preparedMulJit.size());
-  gf16_xor_prepare_aarch64(preparedMulInsituInterp.data(), srcBytes.data(), preparedMulInsituInterp.size());
+  gf16_xor_prepare_aarch64(preparedMulInsituDirect.data(), srcBytes.data(), preparedMulInsituDirect.size());
   gf16_xor_prepare_aarch64(preparedMulInsituJit.data(), srcBytes.data(), preparedMulInsituJit.size());
-  gf16_xor_prepare_aarch64(preparedApplyInterp.data(), dstBytes.data(), preparedApplyInterp.size());
+  gf16_xor_prepare_aarch64(preparedApplyDirect.data(), dstBytes.data(), preparedApplyDirect.size());
   gf16_xor_prepare_aarch64(preparedApplyJit.data(), dstBytes.data(), preparedApplyJit.size());
-  gf16_xor_prepare_aarch64(preparedApplyPfInterp.data(), dstBytes.data(), preparedApplyPfInterp.size());
+  gf16_xor_prepare_aarch64(preparedApplyPfDirect.data(), dstBytes.data(), preparedApplyPfDirect.size());
   gf16_xor_prepare_aarch64(preparedApplyPfJit.data(), dstBytes.data(), preparedApplyPfJit.size());
 
   void* mutScratch = gf16_xor_jit_init_mut_aarch64();
   if (!require(mutScratch != nullptr, "single-region mutScratch should allocate")) return false;
 
-  gf16_xor_jit_mul_aarch64(nullptr, preparedMulInterp.data(), preparedSrc.data(), preparedMulInterp.size(), 0x1234u, nullptr);
+  gf16_xor_jit_mul_aarch64(nullptr, preparedMulDirect.data(), preparedSrc.data(), preparedMulDirect.size(), 0x1234u, nullptr);
   gf16_xor_jit_mul_aarch64(nullptr, preparedMulJit.data(), preparedSrc.data(), preparedMulJit.size(), 0x1234u, mutScratch);
-  if (!require(preparedMulJit == preparedMulInterp, "mutScratch _mul path should match interpreter fallback exactly")) {
+  if (!require(preparedMulJit == preparedMulDirect, "mutScratch _mul path should match direct fallback exactly")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
 
-  gf16_xor_jit_mul_aarch64(nullptr, preparedMulInsituInterp.data(), preparedMulInsituInterp.data(), preparedMulInsituInterp.size(), 0x1234u, nullptr);
+  gf16_xor_jit_mul_aarch64(nullptr, preparedMulInsituDirect.data(), preparedMulInsituDirect.data(), preparedMulInsituDirect.size(), 0x1234u, nullptr);
   gf16_xor_jit_mul_aarch64(nullptr, preparedMulInsituJit.data(), preparedMulInsituJit.data(), preparedMulInsituJit.size(), 0x1234u, mutScratch);
-  if (!require(preparedMulInsituJit == preparedMulInsituInterp, "in-situ mutScratch _mul should match interpreter semantics")) {
+  if (!require(preparedMulInsituJit == preparedMulInsituDirect, "in-situ mutScratch _mul should match direct fallback semantics")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
 
-  gf16_xor_jit_muladd_aarch64(nullptr, preparedApplyInterp.data(), preparedSrc.data(), preparedApplyInterp.size(), 0x4455u, nullptr);
+  gf16_xor_jit_muladd_aarch64(nullptr, preparedApplyDirect.data(), preparedSrc.data(), preparedApplyDirect.size(), 0x4455u, nullptr);
   gf16_xor_jit_muladd_aarch64(nullptr, preparedApplyJit.data(), preparedSrc.data(), preparedApplyJit.size(), 0x4455u, mutScratch);
-  if (!require(preparedApplyJit == preparedApplyInterp, "mutScratch _mul_add path should match interpreter fallback exactly")) {
+  if (!require(preparedApplyJit == preparedApplyDirect, "mutScratch _mul_add path should match direct fallback exactly")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
 
-  gf16_xor_jit_muladd_prefetch_aarch64(nullptr, preparedApplyPfInterp.data(), preparedSrc.data(), preparedApplyPfInterp.size(), 0x4455u, nullptr, preparedSrc.data());
+  gf16_xor_jit_muladd_prefetch_aarch64(nullptr, preparedApplyPfDirect.data(), preparedSrc.data(), preparedApplyPfDirect.size(), 0x4455u, nullptr, preparedSrc.data());
   gf16_xor_jit_muladd_prefetch_aarch64(nullptr, preparedApplyPfJit.data(), preparedSrc.data(), preparedApplyPfJit.size(), 0x4455u, mutScratch, preparedSrc.data());
-  if (!require(preparedApplyPfJit == preparedApplyPfInterp, "mutScratch _mul_add_prefetch path should match interpreter fallback exactly")) {
+  if (!require(preparedApplyPfJit == preparedApplyPfDirect, "mutScratch _mul_add_prefetch path should match direct fallback exactly")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
@@ -411,7 +411,7 @@ bool test_single_region_jit_reuse_after_multi() {
   gf16_xor_jit_muladd_aarch64(nullptr, jit.data(), preparedSrcA.data(), jit.size(), 0x1234u, mutScratch);
   gf16_xor_jit_uninit_aarch64(mutScratch);
 
-  return require(jit == direct, "single-region JIT cache should survive multi-path invalidation");
+  return require(jit == direct, "single-region live JIT page should survive multi-path overwrite");
 #else
   return true;
 #endif
@@ -717,7 +717,7 @@ bool test_muladd_multi_chunked_matches_reference() {
 #endif
 }
 
-bool test_multi_region_mutscratch_matches_interpreter() {
+bool test_multi_region_mutscratch_matches_direct_path() {
 #if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   auto src0 = make_bytes(3 * kBlockBytes);
   auto src1 = make_bytes(3 * kBlockBytes);
@@ -733,14 +733,14 @@ bool test_multi_region_mutscratch_matches_interpreter() {
   void* mutScratch = gf16_xor_jit_init_mut_aarch64();
   if (!require(mutScratch != nullptr, "multi-region mutScratch should allocate")) return false;
 
-  auto multiInterp = dst;
+  auto multiDirect = dst;
   auto multiJit = dst;
-  gf16_xor_prepare_aarch64(multiInterp.data(), dst.data(), multiInterp.size());
+  gf16_xor_prepare_aarch64(multiDirect.data(), dst.data(), multiDirect.size());
   gf16_xor_prepare_aarch64(multiJit.data(), dst.data(), multiJit.size());
   const void* srcPtrs[2] = {preparedSrc0.data(), preparedSrc1.data()};
-  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiInterp.data(), srcPtrs, multiInterp.size(), coeffs, nullptr);
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiDirect.data(), srcPtrs, multiDirect.size(), coeffs, nullptr);
   gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiJit.data(), srcPtrs, multiJit.size(), coeffs, mutScratch);
-  if (!require(multiJit == multiInterp, "mutScratch multi path should match interpreter fallback exactly")) {
+  if (!require(multiJit == multiDirect, "mutScratch multi path should match direct fallback exactly")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
@@ -748,13 +748,13 @@ bool test_multi_region_mutscratch_matches_interpreter() {
   std::vector<uint8_t> preparedStride(2 * src0.size());
   gf16_xor_prepare_aarch64(preparedStride.data(), src0.data(), src0.size());
   gf16_xor_prepare_aarch64(preparedStride.data() + src0.size(), src1.data(), src1.size());
-  auto strideInterp = dst;
+  auto strideDirect = dst;
   auto strideJit = dst;
-  gf16_xor_prepare_aarch64(strideInterp.data(), dst.data(), strideInterp.size());
+  gf16_xor_prepare_aarch64(strideDirect.data(), dst.data(), strideDirect.size());
   gf16_xor_prepare_aarch64(strideJit.data(), dst.data(), strideJit.size());
-  gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, src0.size(), strideInterp.data(), preparedStride.data(), strideInterp.size(), coeffs, nullptr, preparedStride.data());
+  gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, src0.size(), strideDirect.data(), preparedStride.data(), strideDirect.size(), coeffs, nullptr, preparedStride.data());
   gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, src0.size(), strideJit.data(), preparedStride.data(), strideJit.size(), coeffs, mutScratch, preparedStride.data());
-  if (!require(strideJit == strideInterp, "mutScratch stridepf path should match interpreter fallback exactly")) {
+  if (!require(strideJit == strideDirect, "mutScratch stridepf path should match direct fallback exactly")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
@@ -765,24 +765,24 @@ bool test_multi_region_mutscratch_matches_interpreter() {
     gf16_xor_prepare_aarch64(packed.data() + packedOffset, src0.data() + block, kBlockBytes);
     gf16_xor_prepare_aarch64(packed.data() + packedOffset + kBlockBytes, src1.data() + block, kBlockBytes);
   }
-  auto packedInterp = dst;
+  auto packedDirect = dst;
   auto packedJit = dst;
-  gf16_xor_prepare_aarch64(packedInterp.data(), dst.data(), packedInterp.size());
+  gf16_xor_prepare_aarch64(packedDirect.data(), dst.data(), packedDirect.size());
   gf16_xor_prepare_aarch64(packedJit.data(), dst.data(), packedJit.size());
-  gf16_xor_jit_muladd_multi_packed_aarch64(nullptr, 2, 2, packedInterp.data(), packed.data(), packedInterp.size(), coeffs, nullptr);
+  gf16_xor_jit_muladd_multi_packed_aarch64(nullptr, 2, 2, packedDirect.data(), packed.data(), packedDirect.size(), coeffs, nullptr);
   gf16_xor_jit_muladd_multi_packed_aarch64(nullptr, 2, 2, packedJit.data(), packed.data(), packedJit.size(), coeffs, mutScratch);
-  if (!require(packedJit == packedInterp, "mutScratch packed path should match interpreter fallback exactly")) {
+  if (!require(packedJit == packedDirect, "mutScratch packed path should match direct fallback exactly")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
 
-  auto packpfInterp = dst;
+  auto packpfDirect = dst;
   auto packpfJit = dst;
-  gf16_xor_prepare_aarch64(packpfInterp.data(), dst.data(), packpfInterp.size());
+  gf16_xor_prepare_aarch64(packpfDirect.data(), dst.data(), packpfDirect.size());
   gf16_xor_prepare_aarch64(packpfJit.data(), dst.data(), packpfJit.size());
-  gf16_xor_jit_muladd_multi_packpf_aarch64(nullptr, 2, 2, packpfInterp.data(), packed.data(), packpfInterp.size(), coeffs, nullptr, packed.data(), packpfInterp.data());
+  gf16_xor_jit_muladd_multi_packpf_aarch64(nullptr, 2, 2, packpfDirect.data(), packed.data(), packpfDirect.size(), coeffs, nullptr, packed.data(), packpfDirect.data());
   gf16_xor_jit_muladd_multi_packpf_aarch64(nullptr, 2, 2, packpfJit.data(), packed.data(), packpfJit.size(), coeffs, mutScratch, packed.data(), packpfJit.data());
-  if (!require(packpfJit == packpfInterp, "mutScratch packpf path should match interpreter fallback exactly")) {
+  if (!require(packpfJit == packpfDirect, "mutScratch packpf path should match direct fallback exactly")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
@@ -846,7 +846,7 @@ bool test_multi_region_jit_reuse_after_single() {
   gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, jit.data(), srcPtrs, jit.size(), coeffs, mutScratch);
   gf16_xor_jit_uninit_aarch64(mutScratch);
 
-  return require(jit == direct, "multi-region JIT cache should survive single-region overwrite");
+  return require(jit == direct, "multi-region live JIT page should survive single-region overwrite");
 #else
   return true;
 #endif
@@ -918,7 +918,7 @@ bool test_galois16mul_aarch64_default_selection() {
 #endif
 }
 
-bool test_aarch64_exact_xor_layout() {
+bool test_aarch64_transform_xor_layout() {
 #if defined(__APPLE__) && defined(__aarch64__)
   std::vector<uint16_t> words(kWords, 0);
   std::vector<uint8_t> prepared(kBlockBytes, 0);
@@ -1105,7 +1105,7 @@ int main() {
   if (!test_muladd_matches_reference()) return 1;
   if (!test_muladd_coefficient_one_matches_xor()) return 1;
   if (!test_runtime_scratch_matches_direct_path()) return 1;
-  if (!test_single_region_mutscratch_matches_interpreter()) return 1;
+  if (!test_single_region_mutscratch_matches_direct_path()) return 1;
   if (!test_single_region_jit_reuse_after_multi()) return 1;
   if (!test_muladd_multi_matches_reference()) return 1;
   if (!test_muladd_multi_coefficient_one_matches_reference()) return 1;
@@ -1113,11 +1113,11 @@ int main() {
   if (!test_muladd_multi_stridepf_matches_reference()) return 1;
   if (!test_muladd_multi_packed_matches_reference()) return 1;
   if (!test_muladd_multi_packpf_matches_reference()) return 1;
-  if (!test_multi_region_mutscratch_matches_interpreter()) return 1;
+  if (!test_multi_region_mutscratch_matches_direct_path()) return 1;
   if (!test_multi_region_jit_reuse_after_single()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
   if (!test_galois16mul_aarch64_default_selection()) return 1;
-  if (!test_aarch64_exact_xor_layout()) return 1;
+  if (!test_aarch64_transform_xor_layout()) return 1;
   if (!test_direct_packed_aarch64_xorjit_roundtrip()) return 1;
   if (!test_controller_cpu_aarch64_xorjit_roundtrip()) return 1;
   if (!test_controller_cpu_auto_aarch64_selection()) return 1;
