@@ -293,21 +293,25 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_restore_preserved(uint32_
 
 typedef void (*gf16_xor_aarch64_jit_multi_fn)(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT srcPtrs, size_t len);
 
+static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_multi_key_matches(
+	const struct gf16_xor_aarch64_mutscratch* cache, unsigned srcCount,
+	const uint16_t* coefficients, unsigned srcScale
+) {
+	if(!cache->multiValid || cache->multiSrcCount != srcCount || cache->multiSrcScale != srcScale)
+		return 0;
+	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
+		if(cache->multiCoefficients[srcIndex] != coefficients[srcIndex])
+			return 0;
+	}
+	return 1;
+}
+
 static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	struct gf16_xor_aarch64_mutscratch* cache, unsigned srcCount,
 	const gf16_xor_aarch64_certificate* const* certificates, const uint16_t* coefficients, unsigned srcScale
 ) {
-	if(cache->multiValid && cache->multiSrcCount == srcCount && cache->multiSrcScale == srcScale) {
-		int same = 1;
-		for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
-			if(cache->multiCoefficients[srcIndex] != coefficients[srcIndex]) {
-				same = 0;
-				break;
-			}
-		}
-		if(same)
-			return 1;
-	}
+	if(gf16_xor_aarch64_multi_key_matches(cache, srcCount, coefficients, srcScale))
+		return 1;
 	size_t words = GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + 1 + 16 + 16 + 4 + 1; /* save/restore q8-q15 + movz x3,#0 + load/store dst lanes + loop maintenance + ret */
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		words += 2 + GF16_XOR_AARCH64_LANES; /* ldr source base + add current offset + source lane loads */
@@ -948,15 +952,39 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 	if(doPrefetch && _pf)
 		__builtin_prefetch(_pf, 1, 2);
 
-	gf16_xor_aarch64_certificate certificates[18];
-	const gf16_xor_aarch64_certificate* certificatePtrs[18];
-	uint16_t builtCoefficients[18];
 	uint16_t activeCoefficients[18];
+	unsigned activeIndices[18];
 	unsigned activeCount = 0;
-	unsigned builtCount = 0;
 	for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		if(!coefficients[srcIndex])
 			continue;
+		activeCoefficients[activeCount] = coefficients[srcIndex];
+		activeIndices[activeCount] = (unsigned)srcIndex;
+		activeCount++;
+	}
+
+	if(gf16_xor_aarch64_tls_mutScratch && activeCount) {
+#if defined(__APPLE__)
+		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)gf16_xor_aarch64_tls_mutScratch;
+		if(cache->jitPage && gf16_xor_aarch64_multi_key_matches(cache, activeCount, activeCoefficients, srcScale)) {
+			const uint8_t* baseSrcList[18];
+			uint8_t* dstBase = _dst - len;
+			for(unsigned srcIndex=0; srcIndex<activeCount; srcIndex++)
+				baseSrcList[srcIndex] = srcList[activeIndices[srcIndex]] - len*srcScale;
+			((gf16_xor_aarch64_jit_multi_fn)cache->jitPage)(dstBase, baseSrcList, len);
+			cache->valid = 0;
+			cache->jitFn = NULL;
+			return;
+		}
+#endif
+	}
+
+	gf16_xor_aarch64_certificate certificates[18];
+	const gf16_xor_aarch64_certificate* certificatePtrs[18];
+	uint16_t builtCoefficients[18];
+	unsigned builtCount = 0;
+	for(unsigned activeIndex=0; activeIndex<activeCount; activeIndex++) {
+		unsigned srcIndex = activeIndices[activeIndex];
 		unsigned existing = builtCount;
 		for(unsigned i=0; i<builtCount; i++) {
 			if(coefficients[srcIndex] == builtCoefficients[i]) {
@@ -969,10 +997,8 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 			builtCoefficients[builtCount] = coefficients[srcIndex];
 			existing = builtCount++;
 		}
-		certificatePtrs[activeCount] = &certificates[existing];
-		activeCoefficients[activeCount] = coefficients[srcIndex];
-		srcList[activeCount] = srcList[srcIndex];
-		activeCount++;
+		certificatePtrs[activeIndex] = &certificates[existing];
+		srcList[activeIndex] = srcList[srcIndex];
 	}
 
 	if(gf16_xor_aarch64_tls_mutScratch && activeCount) {
