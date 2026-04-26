@@ -192,6 +192,10 @@ static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_add_reg(unsigned rd, 
 	return 0x8B000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
 }
 
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_sub_imm(unsigned rd, unsigned rn, unsigned imm12) {
+	return 0xD1000000u | ((imm12 & 0xfffu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_subs_imm(unsigned rd, unsigned rn, unsigned imm12) {
 	return 0xF1000000u | ((imm12 & 0xfffu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
 }
@@ -229,6 +233,18 @@ static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_phys_reg(uint8_t logicalRe
 	return logicalReg;
 }
 
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_save_preserved(uint32_t** code) {
+	write32((*code)++, gf16_xor_aarch64_emit_sub_imm(31, 31, 128));
+	for(unsigned lane=8; lane<16; lane++)
+		write32((*code)++, gf16_xor_aarch64_emit_strq(lane, 31, (lane - 8) * GF16_XOR_AARCH64_WIDTH));
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_restore_preserved(uint32_t** code) {
+	for(unsigned lane=8; lane<16; lane++)
+		write32((*code)++, gf16_xor_aarch64_emit_ldrq(lane, 31, (lane - 8) * GF16_XOR_AARCH64_WIDTH));
+	write32((*code)++, gf16_xor_aarch64_emit_add_imm(31, 31, 128));
+}
+
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_load_logical(
 	uint32_t** code, uint8_t logicalReg, unsigned vecReg
 ) {
@@ -257,7 +273,7 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	struct gf16_xor_aarch64_mutscratch* cache, unsigned srcCount,
 	const gf16_xor_aarch64_certificate* const* certificates, unsigned srcScale
 ) {
-	size_t words = 1 + 16 + 16 + 4 + 1; /* movz x3,#0 + load/store dst lanes + loop maintenance + ret */
+	size_t words = 10 + 1 + 16 + 16 + 4 + 1; /* save/restore q8-q15 + movz x3,#0 + load/store dst lanes + loop maintenance + ret */
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		words += 2 + GF16_XOR_AARCH64_LANES; /* ldr source base + add current offset + source lane loads */
 		for(uint16_t i=0; i<certificates[srcIndex]->opCount; i++) {
@@ -290,6 +306,7 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	uint32_t* code = (uint32_t*)cache->jitPage;
 	uint32_t* loop;
 	gf16_xor_aarch64_jit_write_begin();
+	gf16_xor_aarch64_emit_save_preserved(&code);
 	write32(code++, gf16_xor_aarch64_emit_movz(3, 0, 0));
 	loop = code;
 	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
@@ -337,6 +354,7 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 		int32_t branchOffset = (int32_t)(loop - code);
 		write32(code++, gf16_xor_aarch64_emit_b_cond(branchOffset, 1));
 	}
+	gf16_xor_aarch64_emit_restore_preserved(&code);
 	write32(code++, GF16_XOR_AARCH64_RET);
 	gf16_xor_aarch64_jit_write_end(cache->jitPage, (size_t)((uint8_t*)code - (uint8_t*)cache->jitPage));
 	return 1;
@@ -559,7 +577,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 		cache->jitFn = NULL;
 		return;
 	}
-	size_t words = 16 + 16 + 4 + 1; /* source loads + output stores + loop maintenance + ret */
+	size_t words = 10 + 16 + 16 + 4 + 1; /* save/restore q8-q15 + source loads + output stores + loop maintenance + ret */
 	if(mode == GF16_XOR_AARCH64_MODE_APPLY)
 		words += 16;
 	else
@@ -601,6 +619,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	uint32_t* code = (uint32_t*)cache->jitPage;
 	uint32_t* loop = code;
 	gf16_xor_aarch64_jit_write_begin();
+	gf16_xor_aarch64_emit_save_preserved(&code);
 	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 		write32(code++, gf16_xor_aarch64_emit_ldrq(16 + lane, 1, lane*GF16_XOR_AARCH64_WIDTH));
 	if(mode == GF16_XOR_AARCH64_MODE_APPLY) {
@@ -641,6 +660,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	write32(code++, gf16_xor_aarch64_emit_subs_imm(2, 2, GF16_XOR_AARCH64_STRIDE));
 	write32(code, gf16_xor_aarch64_emit_b_cond((int32_t)(loop - code), 1));
 	code++;
+	gf16_xor_aarch64_emit_restore_preserved(&code);
 	write32(code++, GF16_XOR_AARCH64_RET);
 	gf16_xor_aarch64_jit_write_end(cache->jitPage, (size_t)((uint8_t*)code - (uint8_t*)cache->jitPage));
 	cache->jitFn = (void(*)(void *HEDLEY_RESTRICT, const void *HEDLEY_RESTRICT, size_t))cache->jitPage;
