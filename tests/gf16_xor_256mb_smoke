@@ -12,7 +12,6 @@ blocksize="${GF16_XOR_256MB_BLOCK_SIZE:-$((bytes / 2))}"
 recoveryblocks="${GF16_XOR_256MB_RECOVERY_BLOCKS:-2}"
 expected_method="${GF16_XOR_256MB_EXPECT_METHOD:-Xor-Jit (AArch64)}"
 extended="${GF16_XOR_256MB_EXTENDED:-}"
-skip_direct="${GF16_XOR_256MB_SKIP_DIRECT:-}"
 system_par2="${GF16_XOR_256MB_SYSTEM_PAR2:-}"
 if [ "$mode" = "perf" ] && [ -n "${GF16_XOR_256MB_COMPARE_SYSTEM:-}" ] && [ -z "$system_par2" ]; then
   system_par2="nix run nixpkgs#par2cmdline-turbo --"
@@ -97,7 +96,6 @@ if [ -n "$reportdir" ]; then
     echo "recoveryblocks=$recoveryblocks"
     echo "expected_method=$expected_method"
     echo "extended=$extended"
-    echo "skip_direct=$skip_direct"
     echo "system_par2=$system_par2"
   } >"$reportdir/metadata.txt"
 fi
@@ -107,21 +105,17 @@ if [ -n "$extended" ]; then
   direct_args="$direct_args --extended"
 fi
 
-if [ -z "$skip_direct" ]; then
-  if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
-    hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/gf16-direct.hyperfine.json" \
-      "$execdir/tests/gf16_xor_perf_smoke $direct_args"
-  else
-    run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
-    cat "$workdir/gf16-direct.jsonl"
-  fi
-  if [ "$mode" = "perf" ]; then
-    "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
-  fi
-  run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args
+if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
+  hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/gf16-direct.hyperfine.json" \
+    "$execdir/tests/gf16_xor_perf_smoke $direct_args"
 else
-  echo "skipping direct GF16 smoke/perf matrix"
+  run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
+  cat "$workdir/gf16-direct.jsonl"
 fi
+if [ "$mode" = "perf" ]; then
+  "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
+fi
+run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args
 
 mkdir -p "$workdir/cli"
 cd "$workdir/cli"
