@@ -473,6 +473,9 @@ gf16-xor-smoke-256mb: par2 tests/gf16_xor_perf_smoke
 gf16-xor-perf-256mb: par2 tests/gf16_xor_perf_smoke
 	GF16_XOR_256MB_MODE=perf GF16_XOR_256MB_COMPARE_SYSTEM=1 $(SHELL) $(srcdir)/tests/gf16_xor_256mb_smoke
 
+gf16-xor-cache-256mb: par2 tests/gf16_xor_perf_smoke
+	GF16_XOR_256MB_MODE=cache GF16_XOR_256MB_COMPARE_SYSTEM=1 $(SHELL) $(srcdir)/tests/gf16_xor_256mb_smoke
+
 
 # List of all tests.
 # tests/test* are integration tests that use the binary.

@@ -6,6 +6,7 @@ execdir="$PWD"
 bytes="${GF16_XOR_256MB_BYTES:-268435456}"
 mode="${GF16_XOR_256MB_MODE:-smoke}"
 runs="${GF16_XOR_256MB_RUNS:-3}"
+counter_repeat="${GF16_XOR_256MB_COUNTER_REPEAT:-3}"
 workdir="${GF16_XOR_256MB_WORKDIR:-}"
 reportdir="${GF16_XOR_256MB_REPORT_DIR:-}"
 blocksize="${GF16_XOR_256MB_BLOCK_SIZE:-$((bytes / 2))}"
@@ -13,8 +14,13 @@ recoveryblocks="${GF16_XOR_256MB_RECOVERY_BLOCKS:-2}"
 expected_method="${GF16_XOR_256MB_EXPECT_METHOD:-Xor-Jit (AArch64)}"
 extended="${GF16_XOR_256MB_EXTENDED:-}"
 system_par2="${GF16_XOR_256MB_SYSTEM_PAR2:-}"
-if [ "$mode" = "perf" ] && [ -n "${GF16_XOR_256MB_COMPARE_SYSTEM:-}" ] && [ -z "$system_par2" ]; then
-  system_par2="nix run nixpkgs#par2cmdline-turbo --"
+if { [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; } && [ -n "${GF16_XOR_256MB_COMPARE_SYSTEM:-}" ] && [ -z "$system_par2" ]; then
+  system_store="$(nix build --no-link --print-out-paths nixpkgs#par2cmdline-turbo 2>/dev/null || true)"
+  if [ -n "$system_store" ] && [ -x "$system_store/bin/par2" ]; then
+    system_par2="$system_store/bin/par2"
+  else
+    system_par2="nix run nixpkgs#par2cmdline-turbo --"
+  fi
 fi
 
 if [ "$blocksize" -lt 262144 ]; then
@@ -32,11 +38,12 @@ fi
 if [ -z "$workdir" ]; then
   workdir="$(mktemp -d "${TMPDIR:-/tmp}/gf16-xor-256mb.XXXXXX")"
 fi
-if [ "$mode" = "perf" ] && [ -z "$reportdir" ]; then
+if { [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; } && [ -z "$reportdir" ]; then
   reportdir="$execdir/perf-results/gf16-xor-aarch64/$(date -u +%Y%m%dT%H%M%SZ)"
 fi
 if [ -n "$reportdir" ]; then
   mkdir -p "$reportdir"
+  mkdir -p "$reportdir/counters"
 fi
 
 cleanup() {
@@ -68,14 +75,70 @@ run_timed() {
 run_counters() {
   label="$1"
   shift
-  if [ "$mode" != "perf" ]; then
+  if [ "$mode" != "perf" ] && [ "$mode" != "cache" ]; then
     return 0
   fi
+  counters_dir="${reportdir:-$workdir}/counters"
+  mkdir -p "$counters_dir"
+  counter_jsonl="${reportdir:-$workdir}/counter_results.jsonl"
+  counter_method=""
+  counter_scenario=""
+  counter_phase=""
+  case "$label" in
+    direct-*)
+      counter_rest="${label#direct-}"
+      counter_method="${counter_rest%%-*}"
+      counter_rest="${counter_rest#*-}"
+      counter_scenario="${counter_rest%%-*}"
+      counter_phase="${counter_rest##*-}"
+      ;;
+  esac
+  counter_fields="\"method\":\"$counter_method\",\"scenario\":\"$counter_scenario\",\"phase\":\"$counter_phase\""
   if command -v perf >/dev/null 2>&1; then
-    perf stat -e instructions,cache-misses -o "$workdir/$label.perf.txt" -- "$@" || echo "perf counters unsupported for $label"
+    outfile="$counters_dir/$label.perf.txt"
+    events="cycles,instructions,L1-dcache-loads,L1-dcache-load-misses,LLC-loads,LLC-load-misses,cache-references,cache-misses"
+    if perf stat -x, -e "$events" -o "$outfile" -- "$@"; then
+      awk -F, -v label="$label" -v bytes="$bytes" -v fields="$counter_fields" '
+        $1 ~ /^[0-9]+$/ {
+          gsub(/^[ \t]+|[ \t]+$/, "", $1);
+          values[$3]=$1;
+        }
+        END {
+          cycles=values["cycles"]+0;
+          instructions=values["instructions"]+0;
+          l1Loads=values["L1-dcache-loads"]+0;
+          l1Misses=values["L1-dcache-load-misses"]+0;
+          llcLoads=values["LLC-loads"]+0;
+          llcMisses=values["LLC-load-misses"]+0;
+          cacheRefs=values["cache-references"]+0;
+          cacheMisses=values["cache-misses"]+0;
+          ipc=(cycles > 0 ? instructions / cycles : 0);
+          l1Rate=(l1Loads > 0 ? l1Misses / l1Loads : 0);
+          llcRate=(llcLoads > 0 ? llcMisses / llcLoads : 0);
+          missesPerGib=(bytes > 0 ? cacheMisses / (bytes / 1073741824.0) : 0);
+          printf("{\"label\":\"%s\",\"tool\":\"perf\",%s,\"bytes\":%s,\"cycles\":%.0f,\"instructions\":%.0f,\"l1_dcache_loads\":%.0f,\"l1_dcache_load_misses\":%.0f,\"llc_loads\":%.0f,\"llc_load_misses\":%.0f,\"cache_references\":%.0f,\"cache_misses\":%.0f,\"ipc\":%.6f,\"l1d_miss_rate\":%.9f,\"llc_miss_rate\":%.9f,\"cache_misses_per_gib\":%.6f,\"result\":\"ok\"}\n", label, fields, bytes, cycles, instructions, l1Loads, l1Misses, llcLoads, llcMisses, cacheRefs, cacheMisses, ipc, l1Rate, llcRate, missesPerGib);
+        }' "$outfile" >>"$counter_jsonl"
+    else
+      echo "{\"label\":\"$label\",\"tool\":\"perf\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\"}" >>"$counter_jsonl"
+      echo "perf counters unsupported for $label"
+    fi
   elif command -v xctrace >/dev/null 2>&1; then
-    echo "xctrace available for $label; automated PMU collection is unsupported by this smoke runner"
+    outfile="$counters_dir/$label.xctrace.txt"
+    if ! xctrace version >/dev/null 2>&1; then
+      echo "unsupported: xctrace shim unavailable under current DEVELOPER_DIR for $label" | tee "$outfile"
+      echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\",\"reason\":\"xctrace shim unavailable under current DEVELOPER_DIR\"}" >>"$counter_jsonl"
+    else
+      tracepath="$counters_dir/$label.xctrace"
+      rm -rf "$tracepath"
+      if xctrace record --template "CPU Counters" --output "$tracepath" --launch -- "$@" >"$outfile" 2>&1; then
+        echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"trace\":\"$tracepath\",\"result\":\"recorded_unparsed\"}" >>"$counter_jsonl"
+      else
+        echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\"}" >>"$counter_jsonl"
+        echo "xctrace counters unsupported for $label"
+      fi
+    fi
   else
+    echo "{\"label\":\"$label\",\"tool\":\"none\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\"}" >>"$counter_jsonl"
     echo "instruction/cache counters unsupported for $label"
   fi
 }
@@ -96,7 +159,13 @@ if [ -n "$reportdir" ]; then
     echo "recoveryblocks=$recoveryblocks"
     echo "expected_method=$expected_method"
     echo "extended=$extended"
+    echo "counter_repeat=$counter_repeat"
+    echo "counter_events=cycles,instructions,L1-dcache-loads,L1-dcache-load-misses,LLC-loads,LLC-load-misses,cache-references,cache-misses"
     echo "system_par2=$system_par2"
+    echo "xcode_select=$(xcode-select -p 2>/dev/null || echo unsupported)"
+    echo "developer_dir=${DEVELOPER_DIR:-}"
+    echo "xctrace=$(command -v xctrace 2>/dev/null || echo unavailable)"
+    echo "perf=$(command -v perf 2>/dev/null || echo unavailable)"
   } >"$reportdir/metadata.txt"
 fi
 
@@ -116,6 +185,21 @@ if [ "$mode" = "perf" ]; then
   "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
 fi
 run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args
+
+if [ "$mode" = "cache" ]; then
+  direct_methods="GF16_XOR_JIT_AARCH64 GF16_SHUFFLE_NEON GF16_CLMUL_SHA3 GF16_AUTO"
+  direct_scenarios="mul mul_add multi2 multi8 multi9 multi16 multi18 stride8 packed8 packpf8"
+  direct_phases="prepare kernel finish total"
+  for direct_method in $direct_methods; do
+    for direct_scenario in $direct_scenarios; do
+      for direct_phase in $direct_phases; do
+        run_counters "direct-$direct_method-$direct_scenario-$direct_phase" \
+          "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --extended \
+          --scenario "$direct_scenario" --method "$direct_method" --phase "$direct_phase" --repeat "$counter_repeat"
+      done
+    done
+  done
+fi
 
 mkdir -p "$workdir/cli"
 cd "$workdir/cli"
@@ -156,16 +240,23 @@ fi
 
 test -f recovery.par2 || { echo "ERROR: expected recovery.par2 was not created"; exit 1; }
 ls recovery*.par2 >/dev/null 2>&1 || { echo "ERROR: expected recovery files were not created"; exit 1; }
+if [ "$mode" = "cache" ] || [ "$mode" = "perf" ]; then
+  rm -f recovery*.par2
+  run_counters par2-create sh -c "$create_cmd"
+  if [ -f recovery.par2 ]; then
+    run_counters par2-verify sh -c "$verify_cmd"
+  fi
+fi
 run_counters par2-verify sh -c "$verify_cmd"
 
-if [ "$mode" = "perf" ] && [ -n "$system_par2" ]; then
+if { [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; } && [ -n "$system_par2" ]; then
  mkdir -p "$workdir/system-cli"
  ln "$workdir/cli/input-256mb.bin" "$workdir/system-cli/input-256mb.bin" 2>/dev/null || cp "$workdir/cli/input-256mb.bin" "$workdir/system-cli/input-256mb.bin"
  cd "$workdir/system-cli"
  system_create_cmd="$system_par2 c -v -t1 -s$blocksize -c$recoveryblocks recovery input-256mb.bin"
  system_verify_cmd="$system_par2 v recovery.par2"
  rm -f recovery*.par2
- if command -v hyperfine >/dev/null 2>&1; then
+ if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
    sh -c "$system_create_cmd" >"$workdir/system-par2-create-preflight.log" 2>&1 && sh -c "$system_verify_cmd" >>"$workdir/system-par2-create-preflight.log" 2>&1 &&
      hyperfine --warmup 0 --runs "$runs" --export-json "$workdir/system-par2-create-verify.hyperfine.json" \
        --prepare "rm -f recovery*.par2" \
@@ -176,6 +267,11 @@ if [ "$mode" = "perf" ] && [ -n "$system_par2" ]; then
    if [ -f recovery.par2 ]; then
      run_timed system-par2-verify sh -c "$system_verify_cmd" 2>&1 | tee "$workdir/system-par2-verify.log" || echo "system par2 verify unsupported"
    fi
+ fi
+ rm -f recovery*.par2
+ run_counters system-par2-create sh -c "$system_create_cmd"
+ if [ -f recovery.par2 ]; then
+   run_counters system-par2-verify sh -c "$system_verify_cmd"
  fi
  cd "$workdir/cli"
 fi
