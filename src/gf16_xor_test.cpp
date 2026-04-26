@@ -1138,6 +1138,25 @@ bool test_galois16mul_aarch64_method() {
 #endif
 }
 
+bool test_galois16mul_aarch64_default_selection() {
+#if defined(__APPLE__) && defined(__aarch64__)
+  Galois16Methods selected = Galois16Mul::default_method(512 * 1024, 2, 1, false);
+  if (!require(selected == GF16_XOR_JIT_AARCH64, "AArch64 XOR-JIT should be the default for large low-input Apple arm64 create paths")) return false;
+
+  Galois16Methods invertSelected = Galois16Mul::default_method(512 * 1024, 2, 1, true);
+  if (!require(invertSelected != GF16_XOR_JIT_AARCH64, "AArch64 XOR-JIT should not be the default for invert paths")) return false;
+
+  Galois16Methods manyInputsSelected = Galois16Mul::default_method(512 * 1024, 4, 1, false);
+  if (!require(manyInputsSelected != GF16_XOR_JIT_AARCH64, "AArch64 XOR-JIT should not be the default for higher input counts")) return false;
+
+  Galois16Methods smallRegionSelected = Galois16Mul::default_method(64 * 1024, 2, 1, false);
+  if (!require(smallRegionSelected != GF16_XOR_JIT_AARCH64, "AArch64 XOR-JIT should not be the default for small regions")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_aarch64_exact_xor_layout() {
 #if defined(__APPLE__) && defined(__aarch64__)
   std::vector<uint16_t> words(kWords, 0);
@@ -1317,6 +1336,7 @@ int main() {
   if (!test_multi_region_two_key_jit_reuse()) return 1;
   if (!test_manual_multi_jit_certificate()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
+  if (!test_galois16mul_aarch64_default_selection()) return 1;
   if (!test_aarch64_exact_xor_layout()) return 1;
   if (!test_direct_packed_aarch64_xorjit_roundtrip()) return 1;
   if (!test_controller_cpu_aarch64_xorjit_roundtrip()) return 1;
