@@ -7,6 +7,13 @@ bytes="${GF16_XOR_256MB_BYTES:-268435456}"
 mode="${GF16_XOR_256MB_MODE:-smoke}"
 runs="${GF16_XOR_256MB_RUNS:-3}"
 workdir="${GF16_XOR_256MB_WORKDIR:-}"
+blocksize="${GF16_XOR_256MB_BLOCK_SIZE:-$((bytes / 2))}"
+recoveryblocks="${GF16_XOR_256MB_RECOVERY_BLOCKS:-2}"
+expected_method="${GF16_XOR_256MB_EXPECT_METHOD:-Xor-Jit (AArch64)}"
+
+if [ "$blocksize" -lt 262144 ]; then
+  blocksize=262144
+fi
 
 if [ -n "${PARVALGRINDOPTS+set}" ]; then
   PARBINARY="valgrind $PARVALGRINDOPTS $execdir/par2"
@@ -83,15 +90,29 @@ if [ "$remaining" -ne 0 ]; then
   dd if=/dev/zero of=input-256mb.bin bs=1 count="$remaining" seek=$((bytes - remaining)) >/dev/null 2>&1
 fi
 
-create_cmd="$PARBINARY c -t1 -s1048576 -c16 recovery input-256mb.bin"
+create_cmd="$PARBINARY c -v -t1 -s$blocksize -c$recoveryblocks recovery input-256mb.bin"
 verify_cmd="$PARBINARY v recovery.par2"
+assert_create_method() {
+  logfile="$1"
+  if ! grep -F "Multiply method: $expected_method" "$logfile" >/dev/null 2>&1; then
+    echo "ERROR: create did not use expected multiply method: $expected_method"
+    echo "Create log:"
+    cat "$logfile"
+    exit 1
+  fi
+}
 
 if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
+  rm -f recovery*.par2
+  sh -c "$create_cmd" >"$workdir/par2-create-preflight.log" 2>&1
+  assert_create_method "$workdir/par2-create-preflight.log"
+  sh -c "$verify_cmd"
   hyperfine --warmup 0 --runs "$runs" --export-json "$workdir/par2-create-verify.hyperfine.json" \
     --prepare "rm -f recovery*.par2" \
     "$create_cmd && $verify_cmd"
 else
-  run_timed par2-create sh -c "$create_cmd"
+  run_timed par2-create sh -c "$create_cmd" 2>&1 | tee "$workdir/par2-create.log"
+  assert_create_method "$workdir/par2-create.log"
   test -f recovery.par2 || { echo "ERROR: expected recovery.par2 was not created"; exit 1; }
   ls recovery*.par2 >/dev/null 2>&1 || { echo "ERROR: expected recovery files were not created"; exit 1; }
   run_timed par2-verify sh -c "$verify_cmd"
