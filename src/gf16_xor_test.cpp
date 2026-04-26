@@ -494,6 +494,51 @@ bool test_single_region_cached_coefficient_reuse() {
 #endif
 }
 
+bool test_single_region_jit_reuse_after_multi() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "single-region JIT reuse mutScratch should allocate")) return false;
+
+  auto srcA = make_bytes(3 * kBlockBytes);
+  auto srcB = make_bytes(3 * kBlockBytes);
+  auto dst = make_bytes(3 * kBlockBytes);
+  std::rotate(srcA.begin(), srcA.begin() + 9, srcA.end());
+  std::rotate(srcB.begin(), srcB.begin() + 21, srcB.end());
+  std::reverse(dst.begin(), dst.end());
+
+  auto preparedSrcA = srcA;
+  auto preparedSrcB = srcB;
+  gf16_xor_prepare_aarch64(preparedSrcA.data(), srcA.data(), preparedSrcA.size());
+  gf16_xor_prepare_aarch64(preparedSrcB.data(), srcB.data(), preparedSrcB.size());
+
+  {
+    auto warmDst = dst;
+    gf16_xor_prepare_aarch64(warmDst.data(), dst.data(), warmDst.size());
+    gf16_xor_jit_muladd_aarch64(nullptr, warmDst.data(), preparedSrcA.data(), warmDst.size(), 0x1234u, mutScratch);
+  }
+
+  {
+    auto multiDst = dst;
+    gf16_xor_prepare_aarch64(multiDst.data(), dst.data(), multiDst.size());
+    const void* srcPtrs[2] = {preparedSrcA.data(), preparedSrcB.data()};
+    const uint16_t coeffs[2] = {0x2201u, 0x3345u};
+    gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiDst.data(), srcPtrs, multiDst.size(), coeffs, mutScratch);
+  }
+
+  auto direct = dst;
+  auto jit = dst;
+  gf16_xor_prepare_aarch64(direct.data(), dst.data(), direct.size());
+  gf16_xor_prepare_aarch64(jit.data(), dst.data(), jit.size());
+  gf16_xor_jit_muladd_aarch64(nullptr, direct.data(), preparedSrcA.data(), direct.size(), 0x1234u, nullptr);
+  gf16_xor_jit_muladd_aarch64(nullptr, jit.data(), preparedSrcA.data(), jit.size(), 0x1234u, mutScratch);
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+
+  return require(jit == direct, "single-region JIT cache should survive multi-path invalidation");
+#else
+  return true;
+#endif
+}
+
 std::vector<uint16_t> load_words(const std::vector<uint8_t>& bytes) {
   std::vector<uint16_t> words(kWords);
   std::memcpy(words.data(), bytes.data(), bytes.size());
@@ -1100,6 +1145,7 @@ int main() {
   if (!test_runtime_scratch_matches_direct_path()) return 1;
   if (!test_single_region_mutscratch_matches_interpreter()) return 1;
   if (!test_single_region_cached_coefficient_reuse()) return 1;
+  if (!test_single_region_jit_reuse_after_multi()) return 1;
   if (!test_muladd_multi_matches_reference()) return 1;
   if (!test_muladd_multi_stridepf_matches_reference()) return 1;
   if (!test_muladd_multi_packed_matches_reference()) return 1;

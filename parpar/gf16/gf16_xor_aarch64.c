@@ -25,6 +25,8 @@ static int gf16_xor_aarch64_has_sha3 = 0;
 #define GF16_XOR_AARCH64_RET 0xD65F03C0u
 #define GF16_XOR_AARCH64_SAVE_RESTORE_WORDS 18
 #define GF16_XOR_AARCH64_MULTI_CERT_CACHE 8
+#define GF16_XOR_AARCH64_SINGLE_JIT_CACHE 4
+#define GF16_XOR_AARCH64_SINGLE_JIT_MAX_WORDS (GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + 16 + 16 + 4 + 1 + (GF16_XOR_AARCH64_MAX_OPS * 2))
 
 struct gf16_xor_aarch64_scratch {
 	uint16_t polynomial;
@@ -54,6 +56,13 @@ struct gf16_xor_aarch64_mutscratch {
 		uint8_t valid;
 		gf16_xor_aarch64_certificate certificate;
 	} applyCache[GF16_XOR_AARCH64_MULTI_CERT_CACHE];
+	struct {
+		uint16_t coefficient;
+		uint8_t mode;
+		uint8_t valid;
+		uint16_t wordCount;
+		uint32_t code[GF16_XOR_AARCH64_SINGLE_JIT_MAX_WORDS];
+	} singleJitCache[GF16_XOR_AARCH64_SINGLE_JIT_CACHE];
 	gf16_xor_aarch64_certificate certificate;
 };
 
@@ -626,6 +635,14 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_run_apply_blocks(
 }
 
 #if defined(__APPLE__)
+static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_single_jit_key_matches(
+	const struct gf16_xor_aarch64_mutscratch* cache, unsigned slot, uint16_t coefficient, uint8_t mode
+) {
+	return cache->singleJitCache[slot].valid &&
+		cache->singleJitCache[slot].coefficient == coefficient &&
+		cache->singleJitCache[slot].mode == mode;
+}
+
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	struct gf16_xor_aarch64_mutscratch* cache, uint8_t mode
 ) {
@@ -633,6 +650,14 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 		cache->jitFn = NULL;
 		cache->multiValid = 0;
 		return;
+	}
+	unsigned cacheSlot = ((unsigned)cache->coefficient ^ (unsigned)mode) & (GF16_XOR_AARCH64_SINGLE_JIT_CACHE - 1);
+	if(gf16_xor_aarch64_single_jit_key_matches(cache, cacheSlot, cache->coefficient, mode)) {
+		if(gf16_xor_aarch64_jit_copy(cache->jitPage, cache->singleJitCache[cacheSlot].code, cache->singleJitCache[cacheSlot].wordCount * sizeof(uint32_t))) {
+			cache->jitFn = (void(*)(void *HEDLEY_RESTRICT, const void *HEDLEY_RESTRICT, size_t))cache->jitPage;
+			cache->multiValid = 0;
+			return;
+		}
 	}
 	size_t words = GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + 16 + 16 + 4 + 1; /* save/restore q8-q15 + source loads + output stores + loop maintenance + ret */
 	if(mode == GF16_XOR_AARCH64_MODE_APPLY)
@@ -678,6 +703,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 		cache->multiValid = 0;
 		return;
 	}
+	ASSUME(words <= GF16_XOR_AARCH64_SINGLE_JIT_MAX_WORDS);
 	uint32_t codeBuf[words];
 	uint32_t* code = codeBuf;
 	gf16_xor_aarch64_emit_save_preserved(&code);
@@ -724,11 +750,17 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	code++;
 	gf16_xor_aarch64_emit_restore_preserved(&code);
 	write32(code++, GF16_XOR_AARCH64_RET);
-	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, (size_t)((uint8_t*)code - (uint8_t*)codeBuf))) {
+	size_t codeBytes = (size_t)((uint8_t*)code - (uint8_t*)codeBuf);
+	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, codeBytes)) {
 		cache->jitFn = NULL;
 		cache->multiValid = 0;
 		return;
 	}
+	cache->singleJitCache[cacheSlot].coefficient = cache->coefficient;
+	cache->singleJitCache[cacheSlot].mode = mode;
+	cache->singleJitCache[cacheSlot].valid = 1;
+	cache->singleJitCache[cacheSlot].wordCount = (uint16_t)(codeBytes / sizeof(uint32_t));
+	memcpy(cache->singleJitCache[cacheSlot].code, codeBuf, codeBytes);
 	cache->jitFn = (void(*)(void *HEDLEY_RESTRICT, const void *HEDLEY_RESTRICT, size_t))cache->jitPage;
 	cache->multiValid = 0;
 }
