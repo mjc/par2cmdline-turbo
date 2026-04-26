@@ -120,11 +120,24 @@ bool test_replace_word() {
   std::vector<uint8_t> prepared(kBlockBytes, 0);
   uint16_t oldValue = gf16_xor16_replace_word_aarch64(prepared.data(), 9, 0xa55au);
   if (!require(oldValue == 0, "replace_word should return previous value")) return false;
+  oldValue = gf16_xor16_replace_word_aarch64(prepared.data(), 9, 0x1234u);
+  if (!require(oldValue == 0xa55au, "replace_word should return overwritten value")) return false;
+  oldValue = gf16_xor16_replace_word_aarch64(prepared.data(), 31, 0xbeefu);
+  if (!require(oldValue == 0, "replace_word should return zero for a previously unset word")) return false;
+
+  std::vector<uint16_t> expectedWords(kWords, 0);
+  expectedWords[9] = 0x1234u;
+  expectedWords[31] = 0xbeefu;
+  std::vector<uint8_t> expectedPrepared(kBlockBytes, 0);
+  gf16_xor_prepare_aarch64(expectedPrepared.data(), expectedWords.data(), expectedPrepared.size());
+  if (!require(prepared == expectedPrepared, "replace_word transform layout should match prepare output")) return false;
+
   gf16_xor_finish_aarch64(prepared.data(), prepared.size());
   auto* words = reinterpret_cast<const uint16_t*>(prepared.data());
-  if (!require(words[9] == 0xa55au, "replace_word should update the requested logical word")) return false;
+  if (!require(words[9] == 0x1234u, "replace_word should update the requested logical word")) return false;
+  if (!require(words[31] == 0xbeefu, "replace_word should update a second logical word")) return false;
   for (size_t i = 0; i < kWords; i++) {
-    if (i == 9) continue;
+    if (i == 9 || i == 31) continue;
     if (!require(words[i] == 0, "replace_word should not disturb other words")) return false;
   }
   return true;
