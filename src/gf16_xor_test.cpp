@@ -1255,6 +1255,31 @@ bool test_controller_cpu_aarch64_xorjit_roundtrip() {
 #endif
 }
 
+bool test_controller_cpu_auto_aarch64_selection() {
+#if defined(__APPLE__) && defined(__aarch64__)
+  PAR2ProcCPU largeProc(2);
+  largeProc.setSliceSize(512 * 1024);
+  if (!require(largeProc.init(GF16_AUTO, 2), "PAR2ProcCPU auto init should succeed")) return false;
+  if (!require(std::string(largeProc.getMethodName()) == Galois16Mul::methodToText(GF16_XOR_JIT_AARCH64),
+               "PAR2ProcCPU auto init should pick AArch64 XOR-JIT for large low-input Apple arm64 create paths")) return false;
+
+  PAR2ProcCPU manyInputsProc(2);
+  manyInputsProc.setSliceSize(512 * 1024);
+  if (!require(manyInputsProc.init(GF16_AUTO, 4), "PAR2ProcCPU auto init should succeed for higher input grouping")) return false;
+  if (!require(std::string(manyInputsProc.getMethodName()) != Galois16Mul::methodToText(GF16_XOR_JIT_AARCH64),
+               "PAR2ProcCPU auto init should not pick AArch64 XOR-JIT for higher input grouping")) return false;
+
+  PAR2ProcCPU smallProc(2);
+  smallProc.setSliceSize(64 * 1024);
+  if (!require(smallProc.init(GF16_AUTO, 2), "PAR2ProcCPU auto init should succeed for small slices")) return false;
+  if (!require(std::string(smallProc.getMethodName()) != Galois16Mul::methodToText(GF16_XOR_JIT_AARCH64),
+               "PAR2ProcCPU auto init should not pick AArch64 XOR-JIT for small slices")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_direct_packed_aarch64_xorjit_roundtrip() {
 #if defined(__APPLE__) && defined(__aarch64__)
   auto src = make_block();
@@ -1340,6 +1365,7 @@ int main() {
   if (!test_aarch64_exact_xor_layout()) return 1;
   if (!test_direct_packed_aarch64_xorjit_roundtrip()) return 1;
   if (!test_controller_cpu_aarch64_xorjit_roundtrip()) return 1;
+  if (!test_controller_cpu_auto_aarch64_selection()) return 1;
   if (!test_galois16mul_aarch64_partial_packsum()) return 1;
   std::cout << "SUCCESS: gf16_xor_test complete." << std::endl;
   return 0;
