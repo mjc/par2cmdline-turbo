@@ -80,6 +80,21 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_free_page(void* page, size
 		munmap(page, len);
 }
 
+struct gf16_xor_aarch64_jit_write_ctx {
+	void* dst;
+	const void* src;
+	size_t len;
+};
+
+#if defined(PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP)
+static int gf16_xor_aarch64_jit_write_callback(void* ctxPtr) {
+	const struct gf16_xor_aarch64_jit_write_ctx* ctx = (const struct gf16_xor_aarch64_jit_write_ctx*)ctxPtr;
+	memcpy(ctx->dst, ctx->src, ctx->len);
+	return 0;
+}
+PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP(gf16_xor_aarch64_jit_write_callback);
+#endif
+
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_write_begin(void) {
 # if defined(__has_builtin)
 #  if __has_builtin(__builtin_available)
@@ -109,15 +124,40 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_write_end(void* page, size
 	sys_icache_invalidate(page, len);
 }
 
+static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_jit_copy(void* page, const void* src, size_t len) {
+#if defined(PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP)
+# if defined(__has_builtin)
+#  if __has_builtin(__builtin_available)
+	if(__builtin_available(macOS 11.4, *)) {
+		struct gf16_xor_aarch64_jit_write_ctx ctx;
+		ctx.dst = page;
+		ctx.src = src;
+		ctx.len = len;
+		if(pthread_jit_write_with_callback_np(gf16_xor_aarch64_jit_write_callback, &ctx) != 0)
+			return 0;
+		sys_icache_invalidate(page, len);
+		return 1;
+	}
+#  endif
+# endif
+#endif
+	gf16_xor_aarch64_jit_write_begin();
+	memcpy(page, src, len);
+	gf16_xor_aarch64_jit_write_end(page, len);
+	return 1;
+}
+
 static int gf16_xor_aarch64_jit_probe(void) {
 	typedef void(*gf16_xor_aarch64_jit_probe_fn)(void);
 	size_t len = 0;
 	void* page = gf16_xor_aarch64_jit_alloc_page(&len);
 	if(!page)
 		return 0;
-	gf16_xor_aarch64_jit_write_begin();
-	write32(page, GF16_XOR_AARCH64_RET);
-	gf16_xor_aarch64_jit_write_end(page, sizeof(uint32_t));
+	uint32_t retInstr = GF16_XOR_AARCH64_RET;
+	if(!gf16_xor_aarch64_jit_copy(page, &retInstr, sizeof(retInstr))) {
+		gf16_xor_aarch64_jit_free_page(page, len);
+		return 0;
+	}
 	((gf16_xor_aarch64_jit_probe_fn)page)();
 	gf16_xor_aarch64_jit_free_page(page, len);
 	return 1;
@@ -303,9 +343,9 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	words += (GF16_XOR_AARCH64_STRIDE*srcScale > 4095) ? 2 : 1;
 	if(words * sizeof(uint32_t) > cache->jitLen)
 		return 0;
-	uint32_t* code = (uint32_t*)cache->jitPage;
+	uint32_t codeBuf[words];
+	uint32_t* code = codeBuf;
 	uint32_t* loop;
-	gf16_xor_aarch64_jit_write_begin();
 	gf16_xor_aarch64_emit_save_preserved(&code);
 	write32(code++, gf16_xor_aarch64_emit_movz(3, 0, 0));
 	loop = code;
@@ -335,7 +375,6 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 					}
 				break;
 				default:
-					gf16_xor_aarch64_jit_write_end(cache->jitPage, 0);
 					return 0;
 			}
 		}
@@ -356,8 +395,7 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	}
 	gf16_xor_aarch64_emit_restore_preserved(&code);
 	write32(code++, GF16_XOR_AARCH64_RET);
-	gf16_xor_aarch64_jit_write_end(cache->jitPage, (size_t)((uint8_t*)code - (uint8_t*)cache->jitPage));
-	return 1;
+	return gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, (size_t)((uint8_t*)code - (uint8_t*)codeBuf));
 }
 #endif
 
@@ -616,9 +654,9 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 		cache->jitFn = NULL;
 		return;
 	}
-	uint32_t* code = (uint32_t*)cache->jitPage;
+	uint32_t codeBuf[words];
+	uint32_t* code = codeBuf;
 	uint32_t* loop = code;
-	gf16_xor_aarch64_jit_write_begin();
 	gf16_xor_aarch64_emit_save_preserved(&code);
 	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 		write32(code++, gf16_xor_aarch64_emit_ldrq(16 + lane, 1, lane*GF16_XOR_AARCH64_WIDTH));
@@ -639,16 +677,15 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 			case GF16_XOR_AARCH64_OP_XOR2:
 				write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
 			break;
-			case GF16_XOR_AARCH64_OP_XOR3:
-				if(gf16_xor_aarch64_has_sha3)
-					write32(code++, gf16_xor_aarch64_emit_eor3_16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2), gf16_xor_aarch64_phys_reg(op.src3)));
-				else {
-					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
-					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, op.dst, gf16_xor_aarch64_phys_reg(op.src3)));
-				}
+				case GF16_XOR_AARCH64_OP_XOR3:
+					if(gf16_xor_aarch64_has_sha3)
+						write32(code++, gf16_xor_aarch64_emit_eor3_16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2), gf16_xor_aarch64_phys_reg(op.src3)));
+					else {
+						write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
+						write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, op.dst, gf16_xor_aarch64_phys_reg(op.src3)));
+					}
 			break;
 			default:
-				gf16_xor_aarch64_jit_write_end(cache->jitPage, 0);
 				cache->jitFn = NULL;
 				return;
 		}
@@ -662,7 +699,10 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	code++;
 	gf16_xor_aarch64_emit_restore_preserved(&code);
 	write32(code++, GF16_XOR_AARCH64_RET);
-	gf16_xor_aarch64_jit_write_end(cache->jitPage, (size_t)((uint8_t*)code - (uint8_t*)cache->jitPage));
+	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, (size_t)((uint8_t*)code - (uint8_t*)codeBuf))) {
+		cache->jitFn = NULL;
+		return;
+	}
 	cache->jitFn = (void(*)(void *HEDLEY_RESTRICT, const void *HEDLEY_RESTRICT, size_t))cache->jitPage;
 }
 #endif
