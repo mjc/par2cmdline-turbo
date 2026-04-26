@@ -157,6 +157,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit(
 }
 
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_pack_op(const gf16_xor_aarch64_op* op);
+static HEDLEY_ALWAYS_INLINE gf16_xor_aarch64_op gf16_xor_aarch64_unpack_op(uint32_t packed);
 
 #if defined(__APPLE__)
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_movz(unsigned reg, uint16_t imm16, unsigned shift) {
@@ -182,8 +183,16 @@ static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_add_imm(unsigned rd, 
 	return 0x91000000u | ((imm12 & 0xfffu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
 }
 
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_add_reg(unsigned rd, unsigned rn, unsigned rm) {
+	return 0x8B000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_subs_imm(unsigned rd, unsigned rn, unsigned imm12) {
 	return 0xF1000000u | ((imm12 & 0xfffu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_ldr64(unsigned rt, unsigned rn, unsigned offsetBytes) {
+	return 0xF9400000u | (((offsetBytes >> 3) & 0xfffu) << 10) | ((rn & 31u) << 5) | (rt & 31u);
 }
 
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_ldrq(unsigned vt, unsigned rn, unsigned offsetBytes) {
@@ -222,6 +231,61 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_store_lane(
 ) {
 	unsigned offset = lane * GF16_XOR_AARCH64_WIDTH;
 	write32((*code)++, gf16_xor_aarch64_emit_strq(vecReg, 0, offset));
+}
+
+typedef void (*gf16_xor_aarch64_jit_multi_fn)(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT srcPtrs, size_t len);
+
+static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
+	struct gf16_xor_aarch64_mutscratch* cache, unsigned srcCount,
+	const gf16_xor_aarch64_certificate* const* certificates, unsigned srcScale
+) {
+	size_t words = 1 + 16 + 16 + 4 + 1; /* movz x3,#0 + load/store dst lanes + loop maintenance + ret */
+	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
+		words += 2; /* ldr source base + add current offset */
+		for(uint16_t i=0; i<certificates[srcIndex]->opCount; i++) {
+			gf16_xor_aarch64_op op = gf16_xor_aarch64_unpack_op(certificates[srcIndex]->ops[i]);
+			if(op.kind != GF16_XOR_AARCH64_OP_XOR2 || op.src1 != op.dst || op.src2 < 16 || op.src2 >= 32)
+				return 0;
+			words += 2; /* ldr q16 + eor into live dst lane */
+		}
+	}
+	words += (GF16_XOR_AARCH64_STRIDE*srcScale > 4095) ? 2 : 1;
+	if(words * sizeof(uint32_t) > cache->jitLen)
+		return 0;
+	uint32_t* code = (uint32_t*)cache->jitPage;
+	uint32_t* loop;
+	gf16_xor_aarch64_jit_write_begin();
+	write32(code++, gf16_xor_aarch64_emit_movz(3, 0, 0));
+	loop = code;
+	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+		write32(code++, gf16_xor_aarch64_emit_ldrq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
+	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
+		write32(code++, gf16_xor_aarch64_emit_ldr64(9, 1, srcIndex * sizeof(void*)));
+		write32(code++, gf16_xor_aarch64_emit_add_reg(9, 9, 3));
+		for(uint16_t i=0; i<certificates[srcIndex]->opCount; i++) {
+			gf16_xor_aarch64_op op = gf16_xor_aarch64_unpack_op(certificates[srcIndex]->ops[i]);
+			unsigned srcLane = op.src2 - 16;
+			write32(code++, gf16_xor_aarch64_emit_ldrq(16, 9, srcLane * GF16_XOR_AARCH64_WIDTH));
+			write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, op.dst, 16));
+		}
+	}
+	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+		write32(code++, gf16_xor_aarch64_emit_strq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
+	write32(code++, gf16_xor_aarch64_emit_add_imm(0, 0, GF16_XOR_AARCH64_STRIDE));
+	if(GF16_XOR_AARCH64_STRIDE*srcScale > 4095) {
+		write32(code++, gf16_xor_aarch64_emit_add_imm(3, 3, 4095));
+		write32(code++, gf16_xor_aarch64_emit_add_imm(3, 3, GF16_XOR_AARCH64_STRIDE*srcScale - 4095));
+	} else {
+		write32(code++, gf16_xor_aarch64_emit_add_imm(3, 3, GF16_XOR_AARCH64_STRIDE*srcScale));
+	}
+	write32(code++, gf16_xor_aarch64_emit_subs_imm(2, 2, GF16_XOR_AARCH64_STRIDE));
+	{
+		int32_t branchOffset = (int32_t)(loop - code);
+		write32(code++, gf16_xor_aarch64_emit_b_cond(branchOffset, 1));
+	}
+	write32(code++, GF16_XOR_AARCH64_RET);
+	gf16_xor_aarch64_jit_write_end(cache->jitPage, (size_t)((uint8_t*)code - (uint8_t*)cache->jitPage));
+	return 1;
 }
 #endif
 
@@ -726,6 +790,22 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 		certificatePtrs[activeCount] = &certificates[activeCount];
 		srcList[activeCount] = srcList[srcIndex];
 		activeCount++;
+	}
+
+	if(gf16_xor_aarch64_tls_mutScratch && activeCount) {
+#if defined(__APPLE__)
+		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)gf16_xor_aarch64_tls_mutScratch;
+		if(cache->jitPage && gf16_xor_aarch64_write_multi_jit(cache, activeCount, certificatePtrs, srcScale)) {
+			const uint8_t* baseSrcList[18];
+			uint8_t* dstBase = _dst - len;
+			for(unsigned srcIndex=0; srcIndex<activeCount; srcIndex++)
+				baseSrcList[srcIndex] = srcList[srcIndex] - len*srcScale;
+			((gf16_xor_aarch64_jit_multi_fn)cache->jitPage)(dstBase, baseSrcList, len);
+			cache->valid = 0;
+			cache->jitFn = NULL;
+			return;
+		}
+#endif
 	}
 
 	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
