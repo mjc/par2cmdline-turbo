@@ -367,6 +367,19 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_masks_multi_apply(
 	gf16_xor_aarch64_store_regs(dst, regs);
 }
 
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_add_transformed(
+	uint8_t *HEDLEY_RESTRICT dstEnd, const uint8_t *HEDLEY_RESTRICT srcEnd, size_t len, unsigned srcScale
+) {
+	ASSUME((len & (sizeof(uint8x16_t)*2 - 1)) == 0);
+	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += sizeof(uint8x16_t)*2) {
+		uint8x16x2_t dst = vld1q_u8_x2_align(dstEnd + ptr);
+		uint8x16x2_t src = _vld1q_u8_x2(srcEnd + ptr*srcScale);
+		dst.val[0] = veorq_u8(dst.val[0], src.val[0]);
+		dst.val[1] = veorq_u8(dst.val[1], src.val[1]);
+		vst1q_u8_x2_align(dstEnd + ptr, dst);
+	}
+}
+
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_run_set_blocks(
 	void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, const uint16_t masks[GF16_XOR_AARCH64_LANES]
 ) {
@@ -765,15 +778,18 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 		activeCount++;
 	}
 
-	if(addCount) {
-		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
-			uint8_t* dst = _dst + ptr;
-			for(unsigned addIndex=0; addIndex<addCount; addIndex++) {
-				const uint8_t* src = srcList[addIndices[addIndex]] + ptr*srcScale;
-				for(unsigned i=0; i<GF16_XOR_AARCH64_STRIDE; i++)
-					dst[i] ^= src[i];
-			}
+	if(addCount && activeCount) {
+		for(unsigned addIndex=0; addIndex<addCount; addIndex++) {
+			activeCoefficients[activeCount] = 1;
+			activeIndices[activeCount] = addIndices[addIndex];
+			activeCount++;
 		}
+		addCount = 0;
+	}
+
+	if(addCount) {
+		for(unsigned addIndex=0; addIndex<addCount; addIndex++)
+			gf16_xor_aarch64_add_transformed(_dst, srcList[addIndices[addIndex]], len, srcScale);
 	}
 
 	if(gf16_xor_aarch64_tls_mutScratch && activeCount) {
