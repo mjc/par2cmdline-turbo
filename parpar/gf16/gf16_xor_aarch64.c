@@ -506,6 +506,9 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 ) {
 	if(!cache->jitPage)
 		return 0;
+	ASSUME(srcCount <= GF16_XOR_AARCH64_MULTI_REGIONS);
+	if(srcCount > GF16_XOR_AARCH64_MULTI_REGIONS)
+		return 0;
 	if(gf16_xor_aarch64_multi_key_matches(cache, srcCount, coefficients, srcScale))
 		return 1;
 	uint16_t masks[GF16_XOR_AARCH64_MULTI_REGIONS][GF16_XOR_AARCH64_LANES];
