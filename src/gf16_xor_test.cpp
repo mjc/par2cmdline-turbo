@@ -989,17 +989,31 @@ bool test_aarch64_jit_unavailable_fallback() {
             require(mutScratch != nullptr, "AArch64 mutScratch without a JIT page should still allocate for direct fallback");
 
   if (ok) {
-    auto srcBytes = make_bytes(kBlockBytes * 2);
-    auto direct = make_bytes(kBlockBytes * 2);
-    auto fallback = direct;
-    auto preparedSrc = srcBytes;
-    gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
-    gf16_xor_prepare_aarch64(direct.data(), direct.data(), direct.size());
-    gf16_xor_prepare_aarch64(fallback.data(), fallback.data(), fallback.size());
+    auto src0Bytes = make_bytes(kBlockBytes * 2);
+    auto src1Bytes = make_bytes(kBlockBytes * 2);
+    std::rotate(src1Bytes.begin(), src1Bytes.begin() + 19, src1Bytes.end());
+    auto singleDirect = make_bytes(kBlockBytes * 2);
+    auto singleFallback = singleDirect;
+    auto multiDirect = singleDirect;
+    auto multiFallback = singleDirect;
+    auto preparedSrc0 = src0Bytes;
+    auto preparedSrc1 = src1Bytes;
+    gf16_xor_prepare_aarch64(preparedSrc0.data(), src0Bytes.data(), preparedSrc0.size());
+    gf16_xor_prepare_aarch64(preparedSrc1.data(), src1Bytes.data(), preparedSrc1.size());
+    gf16_xor_prepare_aarch64(singleDirect.data(), singleDirect.data(), singleDirect.size());
+    gf16_xor_prepare_aarch64(singleFallback.data(), singleFallback.data(), singleFallback.size());
+    gf16_xor_prepare_aarch64(multiDirect.data(), multiDirect.data(), multiDirect.size());
+    gf16_xor_prepare_aarch64(multiFallback.data(), multiFallback.data(), multiFallback.size());
 
-    gf16_xor_jit_muladd_aarch64(nullptr, direct.data(), preparedSrc.data(), direct.size(), 0x2201u, nullptr);
-    gf16_xor_jit_muladd_aarch64(nullptr, fallback.data(), preparedSrc.data(), fallback.size(), 0x2201u, mutScratch);
-    ok = require(fallback == direct, "AArch64 mutScratch without a JIT page should use direct fallback execution");
+    gf16_xor_jit_muladd_aarch64(nullptr, singleDirect.data(), preparedSrc0.data(), singleDirect.size(), 0x2201u, nullptr);
+    gf16_xor_jit_muladd_aarch64(nullptr, singleFallback.data(), preparedSrc0.data(), singleFallback.size(), 0x2201u, mutScratch);
+    ok = require(singleFallback == singleDirect, "AArch64 mutScratch without a JIT page should use direct single-region fallback execution");
+
+    const void* srcPtrs[2] = {preparedSrc0.data(), preparedSrc1.data()};
+    const uint16_t coeffs[2] = {0x2201u, 0x100bu};
+    gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiDirect.data(), srcPtrs, multiDirect.size(), coeffs, nullptr);
+    gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiFallback.data(), srcPtrs, multiFallback.size(), coeffs, mutScratch);
+    ok = ok && require(multiFallback == multiDirect, "AArch64 mutScratch without a JIT page should use direct multi-region fallback execution");
   }
 
   gf16_xor_jit_uninit_aarch64(mutScratch);
