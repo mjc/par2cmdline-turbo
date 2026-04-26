@@ -254,12 +254,18 @@ bool test_coefficient_zero_paths() {
   auto preparedSrc = srcBytes;
   auto mulOut = dstBytes;
   auto mulAddOut = dstBytes;
+  auto mulAddPfOut = dstBytes;
   auto multiOut = dstBytes;
+  auto mixedZeroOut = dstBytes;
+  auto mixedNonzeroOut = dstBytes;
 
   gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
   gf16_xor_prepare_aarch64(mulOut.data(), dstBytes.data(), mulOut.size());
   gf16_xor_prepare_aarch64(mulAddOut.data(), dstBytes.data(), mulAddOut.size());
+  gf16_xor_prepare_aarch64(mulAddPfOut.data(), dstBytes.data(), mulAddPfOut.size());
   gf16_xor_prepare_aarch64(multiOut.data(), dstBytes.data(), multiOut.size());
+  gf16_xor_prepare_aarch64(mixedZeroOut.data(), dstBytes.data(), mixedZeroOut.size());
+  gf16_xor_prepare_aarch64(mixedNonzeroOut.data(), dstBytes.data(), mixedNonzeroOut.size());
 
   void* mutScratch = gf16_xor_jit_init_mut_aarch64();
   if (!require(mutScratch != nullptr, "coefficient-zero mutScratch should allocate")) return false;
@@ -279,12 +285,29 @@ bool test_coefficient_zero_paths() {
     return false;
   }
 
+  expectedNoOp = mulAddPfOut;
+  gf16_xor_jit_muladd_prefetch_aarch64(nullptr, mulAddPfOut.data(), preparedSrc.data(), mulAddPfOut.size(), 0, mutScratch, preparedSrc.data());
+  if (!require(mulAddPfOut == expectedNoOp, "_mul_add_pf coefficient zero should leave transformed destination unchanged")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
   const void* srcPtrs[2] = {preparedSrc.data(), preparedSrc.data()};
   const uint16_t coeffs[2] = {0, 0};
   expectedNoOp = multiOut;
   gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiOut.data(), srcPtrs, multiOut.size(), coeffs, mutScratch);
+  if (!require(multiOut == expectedNoOp, "_mul_add_multi zero coefficients should leave transformed destination unchanged")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  const uint16_t mixedCoeffs[2] = {0, 0x2201u};
+  const uint16_t nonzeroCoeffs[1] = {0x2201u};
+  const void* nonzeroSrcPtrs[1] = {preparedSrc.data()};
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, mixedZeroOut.data(), srcPtrs, mixedZeroOut.size(), mixedCoeffs, mutScratch);
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 1, 0, mixedNonzeroOut.data(), nonzeroSrcPtrs, mixedNonzeroOut.size(), nonzeroCoeffs, nullptr);
   gf16_xor_jit_uninit_aarch64(mutScratch);
-  if (!require(multiOut == expectedNoOp, "_mul_add_multi zero coefficients should leave transformed destination unchanged")) return false;
+  if (!require(mixedZeroOut == mixedNonzeroOut, "_mul_add_multi should skip zero coefficients while applying nonzero coefficients")) return false;
   return true;
 #else
   return true;
