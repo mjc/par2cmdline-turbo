@@ -31,6 +31,7 @@ FUNCS(aarch64);
 
 void gf16_xor_aarch64_calc_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]);
 void gf16_xor_aarch64_build_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]);
+// Internal instrumentation for the opt-in smoke/perf harness; not a stable public API.
 void gf16_xor_aarch64_reset_jit_stats(void);
 void gf16_xor_aarch64_get_jit_stats(uint64_t *singleCalls, uint64_t *multiCalls);
 

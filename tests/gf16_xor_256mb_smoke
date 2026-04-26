@@ -12,6 +12,10 @@ blocksize="${GF16_XOR_256MB_BLOCK_SIZE:-$((bytes / 2))}"
 recoveryblocks="${GF16_XOR_256MB_RECOVERY_BLOCKS:-2}"
 expected_method="${GF16_XOR_256MB_EXPECT_METHOD:-Xor-Jit (AArch64)}"
 extended="${GF16_XOR_256MB_EXTENDED:-}"
+system_par2="${GF16_XOR_256MB_SYSTEM_PAR2:-}"
+if [ "$mode" = "perf" ] && [ -n "${GF16_XOR_256MB_COMPARE_SYSTEM:-}" ] && [ -z "$system_par2" ]; then
+  system_par2="nix run nixpkgs#par2cmdline-turbo --"
+fi
 
 if [ "$blocksize" -lt 262144 ]; then
   blocksize=262144
@@ -92,6 +96,7 @@ if [ -n "$reportdir" ]; then
     echo "recoveryblocks=$recoveryblocks"
     echo "expected_method=$expected_method"
     echo "extended=$extended"
+    echo "system_par2=$system_par2"
   } >"$reportdir/metadata.txt"
 fi
 
@@ -153,12 +158,27 @@ test -f recovery.par2 || { echo "ERROR: expected recovery.par2 was not created";
 ls recovery*.par2 >/dev/null 2>&1 || { echo "ERROR: expected recovery files were not created"; exit 1; }
 run_counters par2-verify sh -c "$verify_cmd"
 
+if [ "$mode" = "perf" ] && [ -n "$system_par2" ]; then
+  mkdir -p "$workdir/system-cli"
+  ln "$workdir/cli/input-256mb.bin" "$workdir/system-cli/input-256mb.bin" 2>/dev/null || cp "$workdir/cli/input-256mb.bin" "$workdir/system-cli/input-256mb.bin"
+  cd "$workdir/system-cli"
+  system_create_cmd="$system_par2 c -v -t1 -s$blocksize -c$recoveryblocks recovery input-256mb.bin"
+  system_verify_cmd="$system_par2 v recovery.par2"
+  rm -f recovery*.par2
+  run_timed system-par2-create sh -c "$system_create_cmd" 2>&1 | tee "$workdir/system-par2-create.log" || echo "system par2 create unsupported"
+  if [ -f recovery.par2 ]; then
+    run_timed system-par2-verify sh -c "$system_verify_cmd" 2>&1 | tee "$workdir/system-par2-verify.log" || echo "system par2 verify unsupported"
+  fi
+  cd "$workdir/cli"
+fi
+
 if [ -n "$reportdir" ]; then
   cp "$workdir"/metadata.txt "$reportdir"/ 2>/dev/null || true
   cp "$workdir"/*.json "$reportdir"/ 2>/dev/null || true
   cp "$workdir"/*.jsonl "$reportdir"/ 2>/dev/null || true
   cp "$workdir"/*.txt "$reportdir"/ 2>/dev/null || true
   cp "$workdir"/par2-create*.log "$reportdir"/ 2>/dev/null || true
+  cp "$workdir"/system-par2*.log "$reportdir"/ 2>/dev/null || true
   echo "performance report: $reportdir"
 fi
 echo "SUCCESS: 256MB create-and-verify smoke complete."

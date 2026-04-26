@@ -174,6 +174,7 @@ static int gf16_xor_aarch64_jit_probe(void) {
 __attribute__((constructor))
 static void gf16_xor_aarch64_probe_ctor(void) {
 	gf16_xor_available_aarch64 = gf16_xor_aarch64_jit_probe();
+	// Diagnostic toggle for comparing baseline NEON XOR lowering against EOR3 lowering.
 	gf16_xor_aarch64_has_sha3 = CPU_HAS_NEON_SHA3 && !getenv("GF16_XOR_AARCH64_NO_EOR3");
 }
 #endif
@@ -548,6 +549,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	write32(code++, GF16_XOR_AARCH64_RET);
 	size_t codeBytes = (size_t)((uint8_t*)code - (uint8_t*)codeBuf);
 	ASSUME(codeBytes <= words * sizeof(uint32_t));
+	ASSUME(codeBytes <= cache->jitLen);
 	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, codeBytes)) {
 		cache->singleValid = 0;
 		cache->multiValid = 0;
@@ -610,6 +612,7 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	write32(code++, GF16_XOR_AARCH64_RET);
 	size_t codeBytes = (size_t)((uint8_t*)code - (uint8_t*)codeBuf);
 	ASSUME(codeBytes <= words * sizeof(uint32_t));
+	ASSUME(codeBytes <= cache->jitLen);
 	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, codeBytes)) {
 		cache->singleValid = 0;
 		cache->multiValid = 0;
