@@ -23,6 +23,7 @@ static int gf16_xor_aarch64_has_sha3 = 0;
 
 #define GF16_XOR_AARCH64_WORDS 128
 #define GF16_XOR_AARCH64_RET 0xD65F03C0u
+#define GF16_XOR_AARCH64_SAVE_RESTORE_WORDS 18
 
 struct gf16_xor_aarch64_scratch {
 	uint16_t polynomial;
@@ -209,21 +210,6 @@ static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_movz(unsigned reg, ui
 	return 0xD2800000u | ((shift & 3u) << 21) | ((uint32_t)imm16 << 5) | (reg & 31u);
 }
 
-static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_movk(unsigned reg, uint16_t imm16, unsigned shift) {
-	return 0xF2800000u | ((shift & 3u) << 21) | ((uint32_t)imm16 << 5) | (reg & 31u);
-}
-
-static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_mov_imm64(uint32_t** code, unsigned reg, uintptr_t value) {
-	write32((*code)++, gf16_xor_aarch64_emit_movz(reg, (uint16_t)(value & 0xffffu), 0));
-	write32((*code)++, gf16_xor_aarch64_emit_movk(reg, (uint16_t)((value >> 16) & 0xffffu), 1));
-	write32((*code)++, gf16_xor_aarch64_emit_movk(reg, (uint16_t)((value >> 32) & 0xffffu), 2));
-	write32((*code)++, gf16_xor_aarch64_emit_movk(reg, (uint16_t)((value >> 48) & 0xffffu), 3));
-}
-
-static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_br(unsigned reg) {
-	return 0xD61F0000u | ((reg & 31u) << 5);
-}
-
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_add_imm(unsigned rd, unsigned rn, unsigned imm12) {
 	return 0x91000000u | ((imm12 & 0xfffu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
 }
@@ -285,35 +271,13 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_restore_preserved(uint32_
 	write32((*code)++, gf16_xor_aarch64_emit_add_imm(31, 31, 128));
 }
 
-static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_load_logical(
-	uint32_t** code, uint8_t logicalReg, unsigned vecReg
-) {
-	unsigned baseReg;
-	unsigned offset;
-	if(logicalReg < GF16_XOR_AARCH64_LANES) {
-		baseReg = 0;
-		offset = logicalReg * GF16_XOR_AARCH64_WIDTH;
-	} else {
-		baseReg = 1;
-		offset = (unsigned)(logicalReg - 16) * GF16_XOR_AARCH64_WIDTH;
-	}
-	write32((*code)++, gf16_xor_aarch64_emit_ldrq(vecReg, baseReg, offset));
-}
-
-static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_store_lane(
-	uint32_t** code, uint8_t lane, unsigned vecReg
-) {
-	unsigned offset = lane * GF16_XOR_AARCH64_WIDTH;
-	write32((*code)++, gf16_xor_aarch64_emit_strq(vecReg, 0, offset));
-}
-
 typedef void (*gf16_xor_aarch64_jit_multi_fn)(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT srcPtrs, size_t len);
 
 static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	struct gf16_xor_aarch64_mutscratch* cache, unsigned srcCount,
 	const gf16_xor_aarch64_certificate* const* certificates, unsigned srcScale
 ) {
-	size_t words = 10 + 1 + 16 + 16 + 4 + 1; /* save/restore q8-q15 + movz x3,#0 + load/store dst lanes + loop maintenance + ret */
+	size_t words = GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + 1 + 16 + 16 + 4 + 1; /* save/restore q8-q15 + movz x3,#0 + load/store dst lanes + loop maintenance + ret */
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		words += 2 + GF16_XOR_AARCH64_LANES; /* ldr source base + add current offset + source lane loads */
 		for(uint16_t i=0; i<certificates[srcIndex]->opCount; i++) {
@@ -615,7 +579,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 		cache->jitFn = NULL;
 		return;
 	}
-	size_t words = 10 + 16 + 16 + 4 + 1; /* save/restore q8-q15 + source loads + output stores + loop maintenance + ret */
+	size_t words = GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + 16 + 16 + 4 + 1; /* save/restore q8-q15 + source loads + output stores + loop maintenance + ret */
 	if(mode == GF16_XOR_AARCH64_MODE_APPLY)
 		words += 16;
 	else
@@ -656,8 +620,8 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	}
 	uint32_t codeBuf[words];
 	uint32_t* code = codeBuf;
-	uint32_t* loop = code;
 	gf16_xor_aarch64_emit_save_preserved(&code);
+	uint32_t* loop = code;
 	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 		write32(code++, gf16_xor_aarch64_emit_ldrq(16 + lane, 1, lane*GF16_XOR_AARCH64_WIDTH));
 	if(mode == GF16_XOR_AARCH64_MODE_APPLY) {

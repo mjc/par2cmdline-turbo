@@ -335,8 +335,8 @@ bool test_muladd_matches_reference() {
 
 bool test_single_region_mutscratch_matches_interpreter() {
 #if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
-  auto srcBytes = make_block();
-  auto dstBytes = make_block();
+  auto srcBytes = make_bytes(kBlockBytes * 3);
+  auto dstBytes = make_bytes(kBlockBytes * 3);
   std::rotate(dstBytes.begin(), dstBytes.begin() + 23, dstBytes.end());
 
   auto preparedSrc = srcBytes;
