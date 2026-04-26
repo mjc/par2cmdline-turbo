@@ -668,6 +668,38 @@ bool test_multi_region_mutscratch_matches_interpreter() {
 #endif
 }
 
+bool test_multi_region_repeated_coefficients() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  auto src0 = make_bytes(3 * kBlockBytes);
+  auto src1 = make_bytes(3 * kBlockBytes);
+  auto dst = make_bytes(3 * kBlockBytes);
+  std::rotate(src1.begin(), src1.begin() + 19, src1.end());
+
+  auto preparedSrc0 = src0;
+  auto preparedSrc1 = src1;
+  auto direct = dst;
+  auto jit = dst;
+  gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
+  gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
+  gf16_xor_prepare_aarch64(direct.data(), dst.data(), direct.size());
+  gf16_xor_prepare_aarch64(jit.data(), dst.data(), jit.size());
+
+  const void* srcPtrs[2] = {preparedSrc0.data(), preparedSrc1.data()};
+  const uint16_t coeffs[2] = {0x3456u, 0x3456u};
+
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "repeated-coefficient mutScratch should allocate")) return false;
+
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, direct.data(), srcPtrs, direct.size(), coeffs, nullptr);
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, jit.data(), srcPtrs, jit.size(), coeffs, mutScratch);
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+
+  return require(jit == direct, "repeated-coefficient multi path should match direct execution");
+#else
+  return true;
+#endif
+}
+
 bool test_manual_multi_jit_certificate() {
 #if defined(__APPLE__) && defined(__aarch64__)
   auto srcBytes = make_bytes(2 * kBlockBytes);
@@ -918,6 +950,7 @@ int main() {
   if (!test_muladd_multi_packed_matches_reference()) return 1;
   if (!test_muladd_multi_packpf_matches_reference()) return 1;
   if (!test_multi_region_mutscratch_matches_interpreter()) return 1;
+  if (!test_multi_region_repeated_coefficients()) return 1;
   if (!test_manual_multi_jit_certificate()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
   if (!test_aarch64_exact_xor_layout()) return 1;

@@ -913,12 +913,25 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 
 	gf16_xor_aarch64_certificate certificates[18];
 	const gf16_xor_aarch64_certificate* certificatePtrs[18];
+	uint16_t builtCoefficients[18];
 	unsigned activeCount = 0;
+	unsigned builtCount = 0;
 	for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		if(!coefficients[srcIndex])
 			continue;
-		gf16_xor_aarch64_build_certificate((const struct gf16_xor_aarch64_scratch*)scratch, coefficients[srcIndex], &certificates[activeCount], 1);
-		certificatePtrs[activeCount] = &certificates[activeCount];
+		unsigned existing = builtCount;
+		for(unsigned i=0; i<builtCount; i++) {
+			if(coefficients[srcIndex] == builtCoefficients[i]) {
+				existing = i;
+				break;
+			}
+		}
+		if(existing == builtCount) {
+			gf16_xor_aarch64_build_certificate((const struct gf16_xor_aarch64_scratch*)scratch, coefficients[srcIndex], &certificates[builtCount], 1);
+			builtCoefficients[builtCount] = coefficients[srcIndex];
+			existing = builtCount++;
+		}
+		certificatePtrs[activeCount] = &certificates[existing];
 		srcList[activeCount] = srcList[srcIndex];
 		activeCount++;
 	}
