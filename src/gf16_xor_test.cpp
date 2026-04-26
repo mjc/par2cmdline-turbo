@@ -636,9 +636,9 @@ bool test_manual_multi_jit_certificate() {
   cert.opCount = 5;
   cert.ops[0] = pack_op(GF16_XOR_AARCH64_OP_MOV, 0, 16);
   cert.ops[1] = pack_op(GF16_XOR_AARCH64_OP_XOR2, 1, 0, 17);
-  cert.ops[2] = pack_op(GF16_XOR_AARCH64_OP_XOR2, 2, 18, 19);
+  cert.ops[2] = pack_op(GF16_XOR_AARCH64_OP_XOR3, 2, 18, 19, 20);
   cert.ops[3] = pack_op(GF16_XOR_AARCH64_OP_MOV, 3, 2);
-  cert.ops[4] = pack_op(GF16_XOR_AARCH64_OP_XOR2, 4, 3, 20);
+  cert.ops[4] = pack_op(GF16_XOR_AARCH64_OP_XOR2, 4, 3, 21);
 
   for (size_t offset = 0; offset < expected.size(); offset += kBlockBytes)
     gf16_xor_aarch64_execute_certificate_apply(&cert, expected.data() + offset, preparedSrc.data() + offset);

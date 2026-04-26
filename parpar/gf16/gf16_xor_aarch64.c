@@ -265,6 +265,11 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 						return 0;
 					words += 1;
 				break;
+				case GF16_XOR_AARCH64_OP_XOR3:
+					if(op.dst >= GF16_XOR_AARCH64_LANES || op.src1 >= 32 || op.src2 >= 32 || op.src3 >= 32)
+						return 0;
+					words += 2;
+				break;
 				default:
 					return 0;
 			}
@@ -294,6 +299,10 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 				break;
 				case GF16_XOR_AARCH64_OP_XOR2:
 					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
+				break;
+				case GF16_XOR_AARCH64_OP_XOR3:
+					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
+					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, op.dst, gf16_xor_aarch64_phys_reg(op.src3)));
 				break;
 				default:
 					gf16_xor_aarch64_jit_write_end(cache->jitPage, 0);
