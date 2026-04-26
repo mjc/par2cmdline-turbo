@@ -918,6 +918,42 @@ bool test_galois16mul_aarch64_default_selection() {
 #endif
 }
 
+bool test_aarch64_jit_unavailable_fallback() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  int savedAvailable = gf16_xor_available_aarch64;
+  gf16_xor_available_aarch64 = 0;
+
+  auto methods = Galois16Mul::availableMethods(false);
+  bool listed = std::find(methods.begin(), methods.end(), GF16_XOR_JIT_AARCH64) != methods.end();
+  bool defaulted = Galois16Mul::default_method(512 * 1024, 2, 1, false) == GF16_XOR_JIT_AARCH64;
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+
+  bool ok = require(!listed, "AArch64 XOR-JIT should not be listed when JIT setup is unavailable") &&
+            require(!defaulted, "AArch64 XOR-JIT should not be defaulted when JIT setup is unavailable") &&
+            require(mutScratch != nullptr, "AArch64 mutScratch without a JIT page should still allocate for direct fallback");
+
+  if (ok) {
+    auto srcBytes = make_bytes(kBlockBytes * 2);
+    auto direct = make_bytes(kBlockBytes * 2);
+    auto fallback = direct;
+    auto preparedSrc = srcBytes;
+    gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
+    gf16_xor_prepare_aarch64(direct.data(), direct.data(), direct.size());
+    gf16_xor_prepare_aarch64(fallback.data(), fallback.data(), fallback.size());
+
+    gf16_xor_jit_muladd_aarch64(nullptr, direct.data(), preparedSrc.data(), direct.size(), 0x2201u, nullptr);
+    gf16_xor_jit_muladd_aarch64(nullptr, fallback.data(), preparedSrc.data(), fallback.size(), 0x2201u, mutScratch);
+    ok = require(fallback == direct, "AArch64 mutScratch without a JIT page should use direct fallback execution");
+  }
+
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+  gf16_xor_available_aarch64 = savedAvailable;
+  return ok;
+#else
+  return true;
+#endif
+}
+
 bool test_aarch64_transform_xor_layout() {
 #if defined(__APPLE__) && defined(__aarch64__)
   std::vector<uint16_t> words(kWords, 0);
@@ -1117,6 +1153,7 @@ int main() {
   if (!test_multi_region_jit_reuse_after_single()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
   if (!test_galois16mul_aarch64_default_selection()) return 1;
+  if (!test_aarch64_jit_unavailable_fallback()) return 1;
   if (!test_aarch64_transform_xor_layout()) return 1;
   if (!test_direct_packed_aarch64_xorjit_roundtrip()) return 1;
   if (!test_controller_cpu_aarch64_xorjit_roundtrip()) return 1;
