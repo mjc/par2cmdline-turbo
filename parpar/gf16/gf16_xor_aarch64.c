@@ -2,6 +2,8 @@
 #include "gf16_global.h"
 #include "gf16_muladd_multi.h"
 #include "gf16_neon_common.h"
+#include <stdbool.h>
+#include "../src/cpuid.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +18,8 @@
 int gf16_xor_available_aarch64 = 0;
 
 #if defined(__aarch64__)
+
+static int gf16_xor_aarch64_has_sha3 = 0;
 
 #define GF16_XOR_AARCH64_WORDS 128
 #define GF16_XOR_AARCH64_RET 0xD65F03C0u
@@ -122,6 +126,7 @@ static int gf16_xor_aarch64_jit_probe(void) {
 __attribute__((constructor))
 static void gf16_xor_aarch64_probe_ctor(void) {
 	gf16_xor_available_aarch64 = gf16_xor_aarch64_jit_probe();
+	gf16_xor_aarch64_has_sha3 = CPU_HAS_NEON_SHA3;
 }
 #endif
 
@@ -207,6 +212,10 @@ static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_eor16b(unsigned vd, u
 	return 0x6E201C00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u);
 }
 
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_eor3_16b(unsigned vd, unsigned vn, unsigned vm, unsigned va) {
+	return 0xCE000000u | ((va & 31u) << 10) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u);
+}
+
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_mov16b(unsigned vd, unsigned vn) {
 	return 0x4EA01C00u | ((vn & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u);
 }
@@ -268,7 +277,7 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 				case GF16_XOR_AARCH64_OP_XOR3:
 					if(op.dst >= GF16_XOR_AARCH64_LANES || op.src1 >= 32 || op.src2 >= 32 || op.src3 >= 32)
 						return 0;
-					words += 2;
+					words += gf16_xor_aarch64_has_sha3 ? 1 : 2;
 				break;
 				default:
 					return 0;
@@ -301,8 +310,12 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
 				break;
 				case GF16_XOR_AARCH64_OP_XOR3:
-					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
-					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, op.dst, gf16_xor_aarch64_phys_reg(op.src3)));
+					if(gf16_xor_aarch64_has_sha3)
+						write32(code++, gf16_xor_aarch64_emit_eor3_16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2), gf16_xor_aarch64_phys_reg(op.src3)));
+					else {
+						write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
+						write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, op.dst, gf16_xor_aarch64_phys_reg(op.src3)));
+					}
 				break;
 				default:
 					gf16_xor_aarch64_jit_write_end(cache->jitPage, 0);
@@ -574,7 +587,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 					cache->jitFn = NULL;
 					return;
 				}
-				words += 2;
+				words += gf16_xor_aarch64_has_sha3 ? 1 : 2;
 			break;
 			default:
 				cache->jitFn = NULL;
@@ -608,8 +621,12 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 				write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
 			break;
 			case GF16_XOR_AARCH64_OP_XOR3:
-				write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
-				write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, op.dst, gf16_xor_aarch64_phys_reg(op.src3)));
+				if(gf16_xor_aarch64_has_sha3)
+					write32(code++, gf16_xor_aarch64_emit_eor3_16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2), gf16_xor_aarch64_phys_reg(op.src3)));
+				else {
+					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
+					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, op.dst, gf16_xor_aarch64_phys_reg(op.src3)));
+				}
 			break;
 			default:
 				gf16_xor_aarch64_jit_write_end(cache->jitPage, 0);
