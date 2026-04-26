@@ -423,13 +423,14 @@ EXTRA_DIST = ROADMAP \
 			 tests/test34.ps1 \
 			 tests/test35 \
 			 tests/test35.ps1 \
+			 tests/gf16_xor_256mb_smoke \
 			 tests/unit_tests \
 			 tests/unit_tests.ps1
 
 
 # Programs that need to be compiled for the test suite.
 # These are the unit tests.
-check_PROGRAMS = tests/letype_test tests/crc_test tests/md5_test tests/diskfile_test tests/libpar2_test tests/commandline_test tests/descriptionpacket_test tests/criticalpacket_test tests/reedsolomon_test tests/galois_test tests/gf16_xor_test tests/utf8_test
+check_PROGRAMS = tests/letype_test tests/crc_test tests/md5_test tests/diskfile_test tests/libpar2_test tests/commandline_test tests/descriptionpacket_test tests/criticalpacket_test tests/reedsolomon_test tests/galois_test tests/gf16_xor_test tests/gf16_xor_perf_smoke tests/utf8_test
 
 tests_letype_test_SOURCES = src/letype_test.cpp src/letype.h
 
@@ -461,7 +462,16 @@ tests_galois_test_SOURCES = src/galois_test.cpp src/galois.cpp src/galois.h
 tests_gf16_xor_test_SOURCES = src/gf16_xor_test.cpp
 tests_gf16_xor_test_LDADD = libpar2.a $(LDADD)
 
+tests_gf16_xor_perf_smoke_SOURCES = src/gf16_xor_perf_smoke.cpp
+tests_gf16_xor_perf_smoke_LDADD = libpar2.a $(LDADD)
+
 tests_utf8_test_SOURCES = src/utf8_test.cpp src/utf8.cpp src/utf8.h
+
+gf16-xor-smoke-256mb: par2 tests/gf16_xor_perf_smoke
+	GF16_XOR_256MB_MODE=smoke $(SHELL) $(srcdir)/tests/gf16_xor_256mb_smoke
+
+gf16-xor-perf-256mb: par2 tests/gf16_xor_perf_smoke
+	GF16_XOR_256MB_MODE=perf $(SHELL) $(srcdir)/tests/gf16_xor_256mb_smoke
 
 
 # List of all tests.

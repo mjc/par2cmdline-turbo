@@ -1,0 +1,104 @@
+#!/bin/sh
+
+set -eu
+
+execdir="$PWD"
+bytes="${GF16_XOR_256MB_BYTES:-268435456}"
+mode="${GF16_XOR_256MB_MODE:-smoke}"
+runs="${GF16_XOR_256MB_RUNS:-3}"
+workdir="${GF16_XOR_256MB_WORKDIR:-}"
+
+if [ -n "${PARVALGRINDOPTS+set}" ]; then
+  PARBINARY="valgrind $PARVALGRINDOPTS $execdir/par2"
+elif [ "`which wine 2>/dev/null || true`" != "" ] && [ -f "$execdir/par2.exe" ]; then
+  PARBINARY="wine $execdir/par2.exe"
+else
+  PARBINARY="$execdir/par2"
+fi
+
+if [ -z "$workdir" ]; then
+  workdir="$(mktemp -d "${TMPDIR:-/tmp}/gf16-xor-256mb.XXXXXX")"
+fi
+
+cleanup() {
+  if [ -z "${GF16_XOR_256MB_KEEP:-}" ]; then
+    rm -rf "$workdir"
+  else
+    echo "keeping smoke directory: $workdir"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+run_cmd() {
+  echo "+ $*"
+  "$@"
+}
+
+run_timed() {
+  label="$1"
+  shift
+  if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
+    hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/$label.hyperfine.json" "$*"
+  elif command -v /usr/bin/time >/dev/null 2>&1; then
+    /usr/bin/time -p "$@"
+  else
+    time "$@"
+  fi
+}
+
+run_counters() {
+  label="$1"
+  shift
+  if [ "$mode" != "perf" ]; then
+    return 0
+  fi
+  if command -v perf >/dev/null 2>&1; then
+    perf stat -e instructions,cache-misses -o "$workdir/$label.perf.txt" -- "$@" || echo "perf counters unsupported for $label"
+  elif command -v xctrace >/dev/null 2>&1; then
+    echo "xctrace available for $label; automated PMU collection is unsupported by this smoke runner"
+  else
+    echo "instruction/cache counters unsupported for $label"
+  fi
+}
+
+cd "$execdir"
+if [ ! -x "$execdir/tests/gf16_xor_perf_smoke" ]; then
+  run_cmd make -j2 tests/gf16_xor_perf_smoke
+fi
+
+if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
+  hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/gf16-direct.hyperfine.json" \
+    "$execdir/tests/gf16_xor_perf_smoke --bytes $bytes --smoke"
+else
+  run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke
+fi
+run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke
+
+mkdir -p "$workdir/cli"
+cd "$workdir/cli"
+echo "creating deterministic ${bytes}-byte input"
+dd if=/dev/zero of=input-256mb.bin bs=1048576 count=$((bytes / 1048576)) >/dev/null 2>&1
+remaining=$((bytes % 1048576))
+if [ "$remaining" -ne 0 ]; then
+  dd if=/dev/zero of=input-256mb.bin bs=1 count="$remaining" seek=$((bytes - remaining)) >/dev/null 2>&1
+fi
+
+create_cmd="$PARBINARY c -t1 -s1048576 -c16 recovery input-256mb.bin"
+verify_cmd="$PARBINARY v recovery.par2"
+
+if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
+  hyperfine --warmup 0 --runs "$runs" --export-json "$workdir/par2-create-verify.hyperfine.json" \
+    --prepare "rm -f recovery*.par2" \
+    "$create_cmd && $verify_cmd"
+else
+  run_timed par2-create sh -c "$create_cmd"
+  test -f recovery.par2 || { echo "ERROR: expected recovery.par2 was not created"; exit 1; }
+  ls recovery*.par2 >/dev/null 2>&1 || { echo "ERROR: expected recovery files were not created"; exit 1; }
+  run_timed par2-verify sh -c "$verify_cmd"
+fi
+
+test -f recovery.par2 || { echo "ERROR: expected recovery.par2 was not created"; exit 1; }
+ls recovery*.par2 >/dev/null 2>&1 || { echo "ERROR: expected recovery files were not created"; exit 1; }
+run_counters par2-verify sh -c "$verify_cmd"
+
+echo "SUCCESS: 256MB create-and-verify smoke complete."
