@@ -207,8 +207,17 @@ static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_eor16b(unsigned vd, u
 	return 0x6E201C00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u);
 }
 
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_mov16b(unsigned vd, unsigned vn) {
+	return 0x4EA01C00u | ((vn & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u);
+}
+
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_b_cond(int32_t wordOffset, unsigned cond) {
 	return 0x54000000u | ((((uint32_t)wordOffset) & 0x7ffffu) << 5) | (cond & 0xfu);
+}
+
+static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_phys_reg(uint8_t logicalReg) {
+	ASSUME(logicalReg < 32);
+	return logicalReg;
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_load_logical(
@@ -241,12 +250,24 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 ) {
 	size_t words = 1 + 16 + 16 + 4 + 1; /* movz x3,#0 + load/store dst lanes + loop maintenance + ret */
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
-		words += 2; /* ldr source base + add current offset */
+		words += 2 + GF16_XOR_AARCH64_LANES; /* ldr source base + add current offset + source lane loads */
 		for(uint16_t i=0; i<certificates[srcIndex]->opCount; i++) {
 			gf16_xor_aarch64_op op = gf16_xor_aarch64_unpack_op(certificates[srcIndex]->ops[i]);
-			if(op.kind != GF16_XOR_AARCH64_OP_XOR2 || op.src1 != op.dst || op.src2 < 16 || op.src2 >= 32)
-				return 0;
-			words += 2; /* ldr q16 + eor into live dst lane */
+			switch(op.kind) {
+				case GF16_XOR_AARCH64_OP_MOV:
+					if(op.dst >= GF16_XOR_AARCH64_LANES || op.src1 >= 32)
+						return 0;
+					if(op.dst != op.src1)
+						words += 1;
+				break;
+				case GF16_XOR_AARCH64_OP_XOR2:
+					if(op.dst >= GF16_XOR_AARCH64_LANES || op.src1 >= 32 || op.src2 >= 32)
+						return 0;
+					words += 1;
+				break;
+				default:
+					return 0;
+			}
 		}
 	}
 	words += (GF16_XOR_AARCH64_STRIDE*srcScale > 4095) ? 2 : 1;
@@ -262,11 +283,22 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		write32(code++, gf16_xor_aarch64_emit_ldr64(9, 1, srcIndex * sizeof(void*)));
 		write32(code++, gf16_xor_aarch64_emit_add_reg(9, 9, 3));
+		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+			write32(code++, gf16_xor_aarch64_emit_ldrq(16 + lane, 9, lane * GF16_XOR_AARCH64_WIDTH));
 		for(uint16_t i=0; i<certificates[srcIndex]->opCount; i++) {
 			gf16_xor_aarch64_op op = gf16_xor_aarch64_unpack_op(certificates[srcIndex]->ops[i]);
-			unsigned srcLane = op.src2 - 16;
-			write32(code++, gf16_xor_aarch64_emit_ldrq(16, 9, srcLane * GF16_XOR_AARCH64_WIDTH));
-			write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, op.dst, 16));
+			switch(op.kind) {
+				case GF16_XOR_AARCH64_OP_MOV:
+					if(op.dst != op.src1)
+						write32(code++, gf16_xor_aarch64_emit_mov16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1)));
+				break;
+				case GF16_XOR_AARCH64_OP_XOR2:
+					write32(code++, gf16_xor_aarch64_emit_eor16b(op.dst, gf16_xor_aarch64_phys_reg(op.src1), gf16_xor_aarch64_phys_reg(op.src2)));
+				break;
+				default:
+					gf16_xor_aarch64_jit_write_end(cache->jitPage, 0);
+					return 0;
+			}
 		}
 	}
 	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
@@ -602,6 +634,23 @@ void gf16_xor_aarch64_execute_certificate_set(const gf16_xor_aarch64_certificate
 
 void gf16_xor_aarch64_execute_certificate_apply(const gf16_xor_aarch64_certificate* certificate, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
 	gf16_xor_aarch64_execute_ops(certificate->opCount, certificate->ops, (uint8_t*)dst, (const uint8_t*)src, 1);
+}
+
+int gf16_xor_aarch64_test_multi_jit(void *HEDLEY_RESTRICT mutScratch, unsigned srcCount, const gf16_xor_aarch64_certificate* const* certificates, unsigned srcScale, void *HEDLEY_RESTRICT dst, const void* const* HEDLEY_RESTRICT srcList, size_t len) {
+#if defined(__APPLE__)
+	struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)mutScratch;
+	if(!cache || !cache->jitPage)
+		return 0;
+	if(!gf16_xor_aarch64_write_multi_jit(cache, srcCount, certificates, srcScale))
+		return 0;
+	((gf16_xor_aarch64_jit_multi_fn)cache->jitPage)(dst, srcList, len);
+	cache->valid = 0;
+	cache->jitFn = NULL;
+	return 1;
+#else
+	UNUSED(mutScratch); UNUSED(srcCount); UNUSED(certificates); UNUSED(srcScale); UNUSED(dst); UNUSED(srcList); UNUSED(len);
+	return 0;
+#endif
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_prepare_block_scalar(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {

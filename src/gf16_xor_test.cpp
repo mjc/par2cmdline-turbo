@@ -402,6 +402,14 @@ std::vector<uint16_t> load_words(const std::vector<uint8_t>& bytes) {
   return words;
 }
 
+uint32_t pack_op(uint8_t kind, uint8_t dst, uint8_t src1, uint8_t src2 = 0, uint8_t src3 = 0) {
+  return static_cast<uint32_t>(kind) |
+         (static_cast<uint32_t>(dst) << 2) |
+         (static_cast<uint32_t>(src1) << 6) |
+         (static_cast<uint32_t>(src2) << 11) |
+         (static_cast<uint32_t>(src3) << 16);
+}
+
 bool test_muladd_multi_matches_reference() {
 #if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   auto src0 = make_block();
@@ -608,6 +616,41 @@ bool test_multi_region_mutscratch_matches_interpreter() {
 
   gf16_xor_jit_uninit_aarch64(mutScratch);
   return true;
+#else
+  return true;
+#endif
+}
+
+bool test_manual_multi_jit_certificate() {
+#if defined(__APPLE__) && defined(__aarch64__)
+  auto srcBytes = make_bytes(2 * kBlockBytes);
+  auto dstBytes = make_bytes(2 * kBlockBytes);
+  auto preparedSrc = srcBytes;
+  auto expected = dstBytes;
+  auto actual = dstBytes;
+  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
+  gf16_xor_prepare_aarch64(expected.data(), dstBytes.data(), expected.size());
+  gf16_xor_prepare_aarch64(actual.data(), dstBytes.data(), actual.size());
+
+  gf16_xor_aarch64_certificate cert{};
+  cert.opCount = 5;
+  cert.ops[0] = pack_op(GF16_XOR_AARCH64_OP_MOV, 0, 16);
+  cert.ops[1] = pack_op(GF16_XOR_AARCH64_OP_XOR2, 1, 0, 17);
+  cert.ops[2] = pack_op(GF16_XOR_AARCH64_OP_XOR2, 2, 18, 19);
+  cert.ops[3] = pack_op(GF16_XOR_AARCH64_OP_MOV, 3, 2);
+  cert.ops[4] = pack_op(GF16_XOR_AARCH64_OP_XOR2, 4, 3, 20);
+
+  for (size_t offset = 0; offset < expected.size(); offset += kBlockBytes)
+    gf16_xor_aarch64_execute_certificate_apply(&cert, expected.data() + offset, preparedSrc.data() + offset);
+
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "manual multi JIT mutScratch should allocate")) return false;
+  const gf16_xor_aarch64_certificate* certs[1] = {&cert};
+  const void* srcPtrs[1] = {preparedSrc.data()};
+  bool ok = gf16_xor_aarch64_test_multi_jit(mutScratch, 1, certs, 1, actual.data(), srcPtrs, actual.size()) != 0;
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+  if (!require(ok, "manual multi JIT certificate should emit successfully")) return false;
+  return require(actual == expected, "manual multi JIT certificate should match interpreter execution");
 #else
   return true;
 #endif
@@ -828,6 +871,7 @@ int main() {
   if (!test_muladd_multi_packed_matches_reference()) return 1;
   if (!test_muladd_multi_packpf_matches_reference()) return 1;
   if (!test_multi_region_mutscratch_matches_interpreter()) return 1;
+  if (!test_manual_multi_jit_certificate()) return 1;
   if (!test_galois16mul_aarch64_method()) return 1;
   if (!test_aarch64_exact_xor_layout()) return 1;
   if (!test_direct_packed_aarch64_xorjit_roundtrip()) return 1;
