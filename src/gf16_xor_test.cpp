@@ -315,6 +315,68 @@ bool test_muladd_matches_reference() {
 #endif
 }
 
+bool test_runtime_scratch_matches_direct_path() {
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  void* runtimeScratch = gf16_xor_jit_init_aarch64(GF16_POLYNOMIAL, GF16_XOR_JIT_STRAT_NONE);
+  if (!require(runtimeScratch != nullptr, "runtime AArch64 XOR scratch should allocate")) return false;
+
+  auto srcBytes = make_bytes(3 * kBlockBytes);
+  auto dstBytes = make_bytes(3 * kBlockBytes);
+  std::rotate(dstBytes.begin(), dstBytes.begin() + 37, dstBytes.end());
+
+  auto preparedSrc = srcBytes;
+  auto preparedMulDirect = srcBytes;
+  auto preparedMulScratch = srcBytes;
+  auto preparedApplyDirect = dstBytes;
+  auto preparedApplyScratch = dstBytes;
+  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
+  gf16_xor_prepare_aarch64(preparedMulDirect.data(), srcBytes.data(), preparedMulDirect.size());
+  gf16_xor_prepare_aarch64(preparedMulScratch.data(), srcBytes.data(), preparedMulScratch.size());
+  gf16_xor_prepare_aarch64(preparedApplyDirect.data(), dstBytes.data(), preparedApplyDirect.size());
+  gf16_xor_prepare_aarch64(preparedApplyScratch.data(), dstBytes.data(), preparedApplyScratch.size());
+
+  gf16_xor_jit_mul_aarch64(nullptr, preparedMulDirect.data(), preparedSrc.data(), preparedMulDirect.size(), 0x1234u, nullptr);
+  gf16_xor_jit_mul_aarch64(runtimeScratch, preparedMulScratch.data(), preparedSrc.data(), preparedMulScratch.size(), 0x1234u, nullptr);
+  if (!require(preparedMulScratch == preparedMulDirect, "runtime scratch _mul path should match direct builder path")) {
+    ALIGN_FREE(runtimeScratch);
+    return false;
+  }
+
+  gf16_xor_jit_muladd_aarch64(nullptr, preparedApplyDirect.data(), preparedSrc.data(), preparedApplyDirect.size(), 0x4455u, nullptr);
+  gf16_xor_jit_muladd_aarch64(runtimeScratch, preparedApplyScratch.data(), preparedSrc.data(), preparedApplyScratch.size(), 0x4455u, nullptr);
+  if (!require(preparedApplyScratch == preparedApplyDirect, "runtime scratch _mul_add path should match direct builder path")) {
+    ALIGN_FREE(runtimeScratch);
+    return false;
+  }
+
+  auto src0 = make_bytes(3 * kBlockBytes);
+  auto src1 = make_bytes(3 * kBlockBytes);
+  std::reverse(src1.begin(), src1.end());
+  auto multiDstBytes = make_bytes(3 * kBlockBytes);
+  auto multiDstDirect = multiDstBytes;
+  auto multiDstScratch = multiDstBytes;
+  auto preparedSrc0 = src0;
+  auto preparedSrc1 = src1;
+  gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
+  gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
+  gf16_xor_prepare_aarch64(multiDstDirect.data(), multiDstBytes.data(), multiDstDirect.size());
+  gf16_xor_prepare_aarch64(multiDstScratch.data(), multiDstBytes.data(), multiDstScratch.size());
+  const void* srcPtrs[2] = {preparedSrc0.data(), preparedSrc1.data()};
+  const uint16_t coeffs[2] = {0x100bu, 0x2201u};
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiDstDirect.data(), srcPtrs, multiDstDirect.size(), coeffs, nullptr);
+  gf16_xor_jit_muladd_multi_aarch64(runtimeScratch, 2, 0, multiDstScratch.data(), srcPtrs, multiDstScratch.size(), coeffs, nullptr);
+  if (!require(multiDstScratch == multiDstDirect, "runtime scratch multi path should match direct builder path")) {
+    ALIGN_FREE(runtimeScratch);
+    return false;
+  }
+
+  ALIGN_FREE(runtimeScratch);
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_single_region_mutscratch_matches_interpreter() {
 #if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   auto srcBytes = make_bytes(kBlockBytes * 3);
@@ -849,6 +911,7 @@ int main() {
   if (!test_mul_matches_reference()) return 1;
   if (!test_mul_insitu_matches_reference()) return 1;
   if (!test_muladd_matches_reference()) return 1;
+  if (!test_runtime_scratch_matches_direct_path()) return 1;
   if (!test_single_region_mutscratch_matches_interpreter()) return 1;
   if (!test_muladd_multi_matches_reference()) return 1;
   if (!test_muladd_multi_stridepf_matches_reference()) return 1;
