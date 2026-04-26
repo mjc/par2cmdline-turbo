@@ -34,11 +34,15 @@ struct gf16_xor_aarch64_mutscratch {
 	uint16_t coefficient;
 	uint8_t mode;
 	uint8_t valid;
+	uint8_t multiValid;
+	uint8_t multiSrcCount;
+	uint8_t multiSrcScale;
 #if defined(__APPLE__)
 	void* jitPage;
 	size_t jitLen;
 	void (*jitFn)(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len);
 #endif
+	uint16_t multiCoefficients[18];
 	gf16_xor_aarch64_certificate certificate;
 };
 
@@ -291,8 +295,19 @@ typedef void (*gf16_xor_aarch64_jit_multi_fn)(void *HEDLEY_RESTRICT dst, const v
 
 static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	struct gf16_xor_aarch64_mutscratch* cache, unsigned srcCount,
-	const gf16_xor_aarch64_certificate* const* certificates, unsigned srcScale
+	const gf16_xor_aarch64_certificate* const* certificates, const uint16_t* coefficients, unsigned srcScale
 ) {
+	if(cache->multiValid && cache->multiSrcCount == srcCount && cache->multiSrcScale == srcScale) {
+		int same = 1;
+		for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
+			if(cache->multiCoefficients[srcIndex] != coefficients[srcIndex]) {
+				same = 0;
+				break;
+			}
+		}
+		if(same)
+			return 1;
+	}
 	size_t words = GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + 1 + 16 + 16 + 4 + 1; /* save/restore q8-q15 + movz x3,#0 + load/store dst lanes + loop maintenance + ret */
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		words += 2 + GF16_XOR_AARCH64_LANES; /* ldr source base + add current offset + source lane loads */
@@ -375,7 +390,15 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	}
 	gf16_xor_aarch64_emit_restore_preserved(&code);
 	write32(code++, GF16_XOR_AARCH64_RET);
-	return gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, (size_t)((uint8_t*)code - (uint8_t*)codeBuf));
+	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, (size_t)((uint8_t*)code - (uint8_t*)codeBuf))) {
+		cache->multiValid = 0;
+		return 0;
+	}
+	cache->multiValid = 1;
+	cache->multiSrcCount = (uint8_t)srcCount;
+	cache->multiSrcScale = (uint8_t)srcScale;
+	memcpy(cache->multiCoefficients, coefficients, srcCount * sizeof(uint16_t));
+	return 1;
 }
 #endif
 
@@ -593,6 +616,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 ) {
 	if(!cache->jitPage) {
 		cache->jitFn = NULL;
+		cache->multiValid = 0;
 		return;
 	}
 	size_t words = GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + 16 + 16 + 4 + 1; /* save/restore q8-q15 + source loads + output stores + loop maintenance + ret */
@@ -606,6 +630,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 			case GF16_XOR_AARCH64_OP_MOV:
 				if(op.dst >= GF16_XOR_AARCH64_LANES || op.src1 >= 32) {
 					cache->jitFn = NULL;
+					cache->multiValid = 0;
 					return;
 				}
 				if(op.dst != op.src1)
@@ -614,6 +639,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 			case GF16_XOR_AARCH64_OP_XOR2:
 				if(op.dst >= GF16_XOR_AARCH64_LANES || op.src1 >= 32 || op.src2 >= 32) {
 					cache->jitFn = NULL;
+					cache->multiValid = 0;
 					return;
 				}
 				words += 1;
@@ -621,17 +647,20 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 			case GF16_XOR_AARCH64_OP_XOR3:
 				if(op.dst >= GF16_XOR_AARCH64_LANES || op.src1 >= 32 || op.src2 >= 32 || op.src3 >= 32) {
 					cache->jitFn = NULL;
+					cache->multiValid = 0;
 					return;
 				}
 				words += gf16_xor_aarch64_has_sha3 ? 1 : 2;
 			break;
 			default:
 				cache->jitFn = NULL;
+				cache->multiValid = 0;
 				return;
 		}
 	}
 	if(words * sizeof(uint32_t) > cache->jitLen) {
 		cache->jitFn = NULL;
+		cache->multiValid = 0;
 		return;
 	}
 	uint32_t codeBuf[words];
@@ -667,6 +696,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 			break;
 			default:
 				cache->jitFn = NULL;
+				cache->multiValid = 0;
 				return;
 		}
 	}
@@ -681,9 +711,11 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	write32(code++, GF16_XOR_AARCH64_RET);
 	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, (size_t)((uint8_t*)code - (uint8_t*)codeBuf))) {
 		cache->jitFn = NULL;
+		cache->multiValid = 0;
 		return;
 	}
 	cache->jitFn = (void(*)(void *HEDLEY_RESTRICT, const void *HEDLEY_RESTRICT, size_t))cache->jitPage;
+	cache->multiValid = 0;
 }
 #endif
 
@@ -738,13 +770,18 @@ void gf16_xor_aarch64_execute_certificate_apply(const gf16_xor_aarch64_certifica
 int gf16_xor_aarch64_test_multi_jit(void *HEDLEY_RESTRICT mutScratch, unsigned srcCount, const gf16_xor_aarch64_certificate* const* certificates, unsigned srcScale, void *HEDLEY_RESTRICT dst, const void* const* HEDLEY_RESTRICT srcList, size_t len) {
 #if defined(__APPLE__)
 	struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)mutScratch;
+	uint16_t coefficients[18];
 	if(!cache || !cache->jitPage)
 		return 0;
-	if(!gf16_xor_aarch64_write_multi_jit(cache, srcCount, certificates, srcScale))
+	cache->multiValid = 0;
+	for(unsigned i=0; i<srcCount; i++)
+		coefficients[i] = (uint16_t)(i + 1);
+	if(!gf16_xor_aarch64_write_multi_jit(cache, srcCount, certificates, coefficients, srcScale))
 		return 0;
 	((gf16_xor_aarch64_jit_multi_fn)cache->jitPage)(dst, srcList, len);
 	cache->valid = 0;
 	cache->jitFn = NULL;
+	cache->multiValid = 0;
 	return 1;
 #else
 	UNUSED(mutScratch); UNUSED(srcCount); UNUSED(certificates); UNUSED(srcScale); UNUSED(dst); UNUSED(srcList); UNUSED(len);
@@ -914,6 +951,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 	gf16_xor_aarch64_certificate certificates[18];
 	const gf16_xor_aarch64_certificate* certificatePtrs[18];
 	uint16_t builtCoefficients[18];
+	uint16_t activeCoefficients[18];
 	unsigned activeCount = 0;
 	unsigned builtCount = 0;
 	for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
@@ -932,6 +970,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 			existing = builtCount++;
 		}
 		certificatePtrs[activeCount] = &certificates[existing];
+		activeCoefficients[activeCount] = coefficients[srcIndex];
 		srcList[activeCount] = srcList[srcIndex];
 		activeCount++;
 	}
@@ -939,7 +978,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 	if(gf16_xor_aarch64_tls_mutScratch && activeCount) {
 #if defined(__APPLE__)
 		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)gf16_xor_aarch64_tls_mutScratch;
-		if(cache->jitPage && gf16_xor_aarch64_write_multi_jit(cache, activeCount, certificatePtrs, srcScale)) {
+		if(cache->jitPage && gf16_xor_aarch64_write_multi_jit(cache, activeCount, certificatePtrs, activeCoefficients, srcScale)) {
 			const uint8_t* baseSrcList[18];
 			uint8_t* dstBase = _dst - len;
 			for(unsigned srcIndex=0; srcIndex<activeCount; srcIndex++)
