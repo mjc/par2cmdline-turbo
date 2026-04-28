@@ -476,6 +476,13 @@ gf16-xor-perf-256mb: par2 tests/gf16_xor_perf_smoke
 gf16-xor-cache-256mb: par2 tests/gf16_xor_perf_smoke
 	GF16_XOR_256MB_MODE=cache GF16_XOR_256MB_COMPARE_SYSTEM=1 $(SHELL) $(srcdir)/tests/gf16_xor_256mb_smoke
 
+# Larger benchmarks are opt-in only; they are not part of TESTS or default smoke/perf runs.
+gf16-xor-perf-1gb: par2 tests/gf16_xor_perf_smoke
+	GF16_XOR_256MB_MODE=perf GF16_XOR_256MB_COMPARE_SYSTEM=1 GF16_XOR_256MB_RUNS=1 GF16_XOR_256MB_DIRECT_CHUNK_BYTES=67108864 GF16_XOR_256MB_MEMORY_LIMIT_MB=1024 GF16_XOR_256MB_EXPECT_METHOD= GF16_XOR_256MB_BYTES=1073741824 GF16_XOR_256MB_BLOCK_SIZE=134217728 $(SHELL) $(srcdir)/tests/gf16_xor_256mb_smoke
+
+gf16-xor-perf-5gb: par2 tests/gf16_xor_perf_smoke
+	GF16_XOR_256MB_MODE=perf GF16_XOR_256MB_COMPARE_SYSTEM=1 GF16_XOR_256MB_RUNS=1 GF16_XOR_256MB_DIRECT_CHUNK_BYTES=67108864 GF16_XOR_256MB_MEMORY_LIMIT_MB=1024 GF16_XOR_256MB_EXPECT_METHOD= GF16_XOR_256MB_BYTES=5368709120 GF16_XOR_256MB_BLOCK_SIZE=134217728 $(SHELL) $(srcdir)/tests/gf16_xor_256mb_smoke
+
 
 # List of all tests.
 # tests/test* are integration tests that use the binary.

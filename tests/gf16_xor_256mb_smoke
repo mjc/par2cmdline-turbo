@@ -11,11 +11,27 @@ xctrace_time_limit="${GF16_XOR_256MB_XCTRACE_TIME_LIMIT:-30s}"
 xctrace_timeout_seconds="${GF16_XOR_256MB_XCTRACE_TIMEOUT_SECONDS:-90}"
 workdir="${GF16_XOR_256MB_WORKDIR:-}"
 reportdir="${GF16_XOR_256MB_REPORT_DIR:-}"
-blocksize="${GF16_XOR_256MB_BLOCK_SIZE:-$((bytes / 2))}"
+max_blocksize="${GF16_XOR_256MB_MAX_BLOCK_SIZE:-134217728}"
+if [ -n "${GF16_XOR_256MB_BLOCK_SIZE:-}" ]; then
+  blocksize="${GF16_XOR_256MB_BLOCK_SIZE}"
+else
+  blocksize=$((bytes / 2))
+  if [ "$blocksize" -gt "$max_blocksize" ]; then
+    blocksize="$max_blocksize"
+  fi
+fi
 recoveryblocks="${GF16_XOR_256MB_RECOVERY_BLOCKS:-2}"
-expected_method="${GF16_XOR_256MB_EXPECT_METHOD:-Xor-Jit (AArch64)}"
+if [ "${GF16_XOR_256MB_EXPECT_METHOD+set}" = "set" ]; then
+  expected_method="${GF16_XOR_256MB_EXPECT_METHOD}"
+else
+  expected_method="Xor-Jit (AArch64)"
+fi
 extended="${GF16_XOR_256MB_EXTENDED:-}"
+skip_direct="${GF16_XOR_256MB_SKIP_DIRECT:-}"
+direct_chunk_bytes="${GF16_XOR_256MB_DIRECT_CHUNK_BYTES:-}"
+memory_limit_mb="${GF16_XOR_256MB_MEMORY_LIMIT_MB:-}"
 system_par2="${GF16_XOR_256MB_SYSTEM_PAR2:-}"
+input_file="${GF16_XOR_256MB_INPUT_FILE:-input.bin}"
 if { [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; } && [ -n "${GF16_XOR_256MB_COMPARE_SYSTEM:-}" ] && [ -z "$system_par2" ]; then
   system_store="$(nix build --no-link --print-out-paths nixpkgs#par2cmdline-turbo 2>/dev/null || true)"
   if [ -n "$system_store" ] && [ -x "$system_store/bin/par2" ]; then
@@ -38,7 +54,7 @@ else
 fi
 
 if [ -z "$workdir" ]; then
-  workdir="$(mktemp -d "${TMPDIR:-/tmp}/gf16-xor-256mb.XXXXXX")"
+  workdir="$(mktemp -d "${TMPDIR:-/tmp}/gf16-xor-bench.XXXXXX")"
 fi
 if { [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; } && [ -z "$reportdir" ]; then
   reportdir="$execdir/perf-results/gf16-xor-aarch64/$(date -u +%Y%m%dT%H%M%SZ)"
@@ -263,6 +279,9 @@ if [ -n "$reportdir" ]; then
     echo "recoveryblocks=$recoveryblocks"
     echo "expected_method=$expected_method"
     echo "extended=$extended"
+    echo "skip_direct=$skip_direct"
+    echo "direct_chunk_bytes=$direct_chunk_bytes"
+    echo "memory_limit_mb=$memory_limit_mb"
     echo "counter_repeat=$counter_repeat"
     echo "xctrace_time_limit=$xctrace_time_limit"
     echo "xctrace_timeout_seconds=$xctrace_timeout_seconds"
@@ -277,51 +296,63 @@ if [ -n "$reportdir" ]; then
   } >"$reportdir/metadata.txt"
 fi
 
-direct_args="--bytes $bytes --smoke --require-aarch64-xor-jit"
-if [ -n "$extended" ]; then
-  direct_args="$direct_args --extended"
-fi
+if [ -z "$skip_direct" ]; then
+  direct_args="--bytes $bytes --smoke --require-aarch64-xor-jit"
+  if [ -n "$direct_chunk_bytes" ]; then
+    direct_args="$direct_args --chunk-bytes $direct_chunk_bytes"
+  fi
+  if [ -n "$extended" ]; then
+    direct_args="$direct_args --extended"
+  fi
 
-if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
-  hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/gf16-direct.hyperfine.json" \
-    "$execdir/tests/gf16_xor_perf_smoke $direct_args"
-else
-  run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
-  cat "$workdir/gf16-direct.jsonl"
-fi
-if [ "$mode" = "perf" ]; then
-  "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
-fi
-run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args
+  if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
+    hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/gf16-direct.hyperfine.json" \
+      "$execdir/tests/gf16_xor_perf_smoke $direct_args"
+  else
+    run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
+    cat "$workdir/gf16-direct.jsonl"
+  fi
+  if [ "$mode" = "perf" ]; then
+    "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
+  fi
+  run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args
 
-if [ "$mode" = "cache" ]; then
-  direct_methods="${GF16_XOR_256MB_COUNTER_METHODS:-GF16_XOR_JIT_AARCH64 GF16_SHUFFLE_NEON GF16_CLMUL_SHA3 GF16_AUTO}"
-  direct_scenarios="${GF16_XOR_256MB_COUNTER_SCENARIOS:-mul mul_add multi2 multi8 multi9 multi16 multi18 stride8 packed8 packpf8}"
-  direct_phases="${GF16_XOR_256MB_COUNTER_PHASES:-prepare kernel finish total}"
-  for direct_method in $direct_methods; do
-    for direct_scenario in $direct_scenarios; do
-      for direct_phase in $direct_phases; do
-        run_counters "direct-$direct_method-$direct_scenario-$direct_phase" \
-          "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --extended \
-          --scenario "$direct_scenario" --method "$direct_method" --phase "$direct_phase" --repeat "$counter_repeat"
+  if [ "$mode" = "cache" ]; then
+    direct_methods="${GF16_XOR_256MB_COUNTER_METHODS:-GF16_XOR_JIT_AARCH64 GF16_SHUFFLE_NEON GF16_CLMUL_SHA3 GF16_AUTO}"
+    direct_scenarios="${GF16_XOR_256MB_COUNTER_SCENARIOS:-mul mul_add multi2 multi8 multi9 multi16 multi18 stride8 packed8 packpf8}"
+    direct_phases="${GF16_XOR_256MB_COUNTER_PHASES:-prepare kernel finish total}"
+    for direct_method in $direct_methods; do
+      for direct_scenario in $direct_scenarios; do
+        for direct_phase in $direct_phases; do
+          run_counters "direct-$direct_method-$direct_scenario-$direct_phase" \
+            "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --extended \
+            --scenario "$direct_scenario" --method "$direct_method" --phase "$direct_phase" --repeat "$counter_repeat"
+        done
       done
     done
-  done
+  fi
 fi
 
 mkdir -p "$workdir/cli"
 cd "$workdir/cli"
 echo "creating deterministic ${bytes}-byte input"
-dd if=/dev/zero of=input-256mb.bin bs=1048576 count=$((bytes / 1048576)) >/dev/null 2>&1
+dd if=/dev/zero of="$input_file" bs=1048576 count=$((bytes / 1048576)) >/dev/null 2>&1
 remaining=$((bytes % 1048576))
 if [ "$remaining" -ne 0 ]; then
-  dd if=/dev/zero of=input-256mb.bin bs=1 count="$remaining" seek=$((bytes - remaining)) >/dev/null 2>&1
+  dd if=/dev/zero of="$input_file" bs=1 count="$remaining" seek=$((bytes - remaining)) >/dev/null 2>&1
 fi
 
-create_cmd="$PARBINARY c -v -t1 -s$blocksize -c$recoveryblocks recovery input-256mb.bin"
+create_cmd="$PARBINARY c -v -t1"
+if [ -n "$memory_limit_mb" ]; then
+  create_cmd="$create_cmd -m$memory_limit_mb"
+fi
+create_cmd="$create_cmd -s$blocksize -c$recoveryblocks recovery $input_file"
 verify_cmd="$PARBINARY v recovery.par2"
 assert_create_method() {
   logfile="$1"
+  if [ -z "$expected_method" ]; then
+    return 0
+  fi
   if ! grep -F "Multiply method: $expected_method" "$logfile" >/dev/null 2>&1; then
     echo "ERROR: create did not use expected multiply method: $expected_method"
     echo "Create log:"
@@ -358,9 +389,13 @@ fi
 
 if { [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; } && [ -n "$system_par2" ]; then
  mkdir -p "$workdir/system-cli"
- ln "$workdir/cli/input-256mb.bin" "$workdir/system-cli/input-256mb.bin" 2>/dev/null || cp "$workdir/cli/input-256mb.bin" "$workdir/system-cli/input-256mb.bin"
+ ln "$workdir/cli/$input_file" "$workdir/system-cli/$input_file" 2>/dev/null || cp "$workdir/cli/$input_file" "$workdir/system-cli/$input_file"
  cd "$workdir/system-cli"
- system_create_cmd="$system_par2 c -v -t1 -s$blocksize -c$recoveryblocks recovery input-256mb.bin"
+ system_create_cmd="$system_par2 c -v -t1"
+ if [ -n "$memory_limit_mb" ]; then
+   system_create_cmd="$system_create_cmd -m$memory_limit_mb"
+ fi
+ system_create_cmd="$system_create_cmd -s$blocksize -c$recoveryblocks recovery $input_file"
  system_verify_cmd="$system_par2 v recovery.par2"
  rm -f recovery*.par2
  if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
@@ -389,7 +424,7 @@ if [ -n "$reportdir" ]; then
   cp "$workdir"/*.jsonl "$reportdir"/ 2>/dev/null || true
  cp "$workdir"/*.txt "$reportdir"/ 2>/dev/null || true
  cp "$workdir"/par2-create*.log "$reportdir"/ 2>/dev/null || true
- cp "$workdir"/system-par2*.log "$reportdir"/ 2>/dev/null || true
+  cp "$workdir"/system-par2*.log "$reportdir"/ 2>/dev/null || true
   echo "performance report: $reportdir"
 fi
-echo "SUCCESS: 256MB create-and-verify smoke complete."
+echo "SUCCESS: ${bytes}-byte create-and-verify ${mode} complete."

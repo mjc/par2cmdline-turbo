@@ -54,8 +54,18 @@ enum class Phase {
 };
 
 uint64_t fnv1a64(const void* data, size_t len) {
+  const uint64_t kOffsetBasis = 1469598103934665603ull;
   const uint8_t* bytes = static_cast<const uint8_t*>(data);
-  uint64_t hash = 1469598103934665603ull;
+  uint64_t hash = kOffsetBasis;
+  for (size_t i = 0; i < len; i++) {
+    hash ^= bytes[i];
+    hash *= 1099511628211ull;
+  }
+  return hash;
+}
+
+uint64_t fnv1a64_update(uint64_t hash, const void* data, size_t len) {
+  const uint8_t* bytes = static_cast<const uint8_t*>(data);
   for (size_t i = 0; i < len; i++) {
     hash ^= bytes[i];
     hash *= 1099511628211ull;
@@ -68,6 +78,20 @@ void fill_deterministic(std::vector<uint8_t>& data, uint32_t seed) {
   for (size_t i = 0; i < data.size(); i++) {
     x = x * 1664525u + 1013904223u;
     data[i] = static_cast<uint8_t>(x >> 24);
+  }
+}
+
+uint64_t splitmix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ull;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+
+void fill_deterministic_range(std::vector<uint8_t>& data, uint32_t seed, uint64_t offset) {
+  const uint64_t base = (static_cast<uint64_t>(seed) << 32) ^ offset;
+  for (size_t i = 0; i < data.size(); i++) {
+    data[i] = static_cast<uint8_t>(splitmix64(base + i) >> 56);
   }
 }
 
@@ -146,8 +170,8 @@ size_t align_to(size_t value, size_t stride) {
 uint64_t run_scenario_hash(
     Galois16Methods method,
     const Scenario& scenario,
-    const std::vector<uint8_t>& src,
-    const std::vector<uint8_t>& dst,
+    size_t bytes,
+    size_t chunkBytes,
     Phase phase,
     unsigned repeat,
     double* prepareSeconds,
@@ -157,104 +181,129 @@ uint64_t run_scenario_hash(
     uint64_t* jitSingleCalls,
     uint64_t* jitMultiCalls) {
   Galois16Mul gf(method);
-  const size_t len = align_to(src.size(), gf.info().stride);
-
-  std::vector<std::vector<uint8_t> > preparedSrcs(scenario.regions ? scenario.regions : 1, std::vector<uint8_t>(len, 0));
-  std::vector<std::vector<uint8_t> > regionInputs(preparedSrcs.size(), src);
-  std::vector<uint8_t> work(len, 0);
-  std::vector<uint8_t> strideSrc(len * preparedSrcs.size(), 0);
-  std::vector<uint8_t> packedSrc(len * preparedSrcs.size(), 0);
-
-  for (unsigned region = 0; region < regionInputs.size(); region++) {
-    if (region) {
-      for (size_t i = 0; i < regionInputs[region].size(); i++)
-        regionInputs[region][i] = static_cast<uint8_t>(regionInputs[region][i] + region * 17u + (i & 7u));
-    }
-  }
-
+  const size_t stride = gf.info().stride;
+  const size_t regionCount = scenario.regions ? scenario.regions : 1;
+  const size_t effectiveChunkBytes = (chunkBytes && chunkBytes < bytes) ? chunkBytes : bytes;
   double prepareTotal = 0.0;
   double kernelTotal = 0.0;
   double finishTotal = 0.0;
-  uint64_t hash = 0;
+  uint64_t hash = 1469598103934665603ull;
+  uint64_t totalJitSingleCalls = 0;
+  uint64_t totalJitMultiCalls = 0;
 
-  auto do_prepare = [&]() {
-    for (unsigned region = 0; region < preparedSrcs.size(); region++) {
-      gf.prepare(preparedSrcs[region].data(), regionInputs[region].data(), regionInputs[region].size());
-      std::memcpy(strideSrc.data() + len * region, preparedSrcs[region].data(), len);
-    }
-    for (size_t block = 0; block < len; block += gf.info().stride) {
-      size_t packedBlock = (block / gf.info().stride) * preparedSrcs.size() * gf.info().stride;
-      for (unsigned region = 0; region < preparedSrcs.size(); region++)
-        std::memcpy(packedSrc.data() + packedBlock + region * gf.info().stride, preparedSrcs[region].data() + block, gf.info().stride);
-    }
-    if (scenario.kind != ScenarioKind::Mul)
-      gf.prepare(work.data(), dst.data(), dst.size());
-  };
+  for (size_t offset = 0; offset < bytes; offset += effectiveChunkBytes) {
+    const size_t chunkLenBytes = std::min(effectiveChunkBytes, bytes - offset);
+    const size_t len = align_to(chunkLenBytes, stride);
+    std::vector<uint8_t> src(chunkLenBytes);
+    std::vector<uint8_t> dst(chunkLenBytes);
+    fill_deterministic_range(src, 0x12345678u, offset);
+    fill_deterministic_range(dst, 0x9e3779b9u, offset);
 
-  if (phase == Phase::Prepare) {
-    auto prepareStart = std::chrono::steady_clock::now();
-    for (unsigned iter = 0; iter < repeat; iter++)
-      do_prepare();
-    auto prepareEnd = std::chrono::steady_clock::now();
-    prepareTotal = std::chrono::duration<double>(prepareEnd - prepareStart).count();
-    hash = fnv1a64(preparedSrcs[0].data(), src.size());
-  } else {
+    std::vector<std::vector<uint8_t> > preparedSrcs(regionCount, std::vector<uint8_t>(len, 0));
+    std::vector<uint8_t> work(len, 0);
+    std::vector<uint8_t> regionInput;
+    if (regionCount > 1)
+      regionInput.resize(chunkLenBytes);
+    std::vector<uint8_t> strideSrc;
+    if (scenario.kind == ScenarioKind::MultiStride)
+      strideSrc.resize(len * regionCount, 0);
+    std::vector<uint8_t> packedSrc;
+    if (scenario.kind == ScenarioKind::MultiPacked || scenario.kind == ScenarioKind::MultiPackPf)
+      packedSrc.resize(len * regionCount, 0);
+
+    auto do_prepare = [&]() {
+      for (size_t region = 0; region < regionCount; region++) {
+        if (region == 0) {
+          gf.prepare(preparedSrcs[region].data(), src.data(), chunkLenBytes);
+        } else {
+          for (size_t i = 0; i < chunkLenBytes; i++)
+            regionInput[i] = static_cast<uint8_t>(src[i] + region * 17u + (i & 7u));
+          gf.prepare(preparedSrcs[region].data(), regionInput.data(), chunkLenBytes);
+        }
+        if (scenario.kind == ScenarioKind::MultiStride)
+          std::memcpy(strideSrc.data() + len * region, preparedSrcs[region].data(), len);
+      }
+      if (scenario.kind == ScenarioKind::MultiPacked || scenario.kind == ScenarioKind::MultiPackPf) {
+        for (size_t block = 0; block < len; block += stride) {
+          size_t packedBlock = (block / stride) * regionCount * stride;
+          for (size_t region = 0; region < regionCount; region++)
+            std::memcpy(packedSrc.data() + packedBlock + region * stride, preparedSrcs[region].data() + block, stride);
+        }
+      }
+      if (scenario.kind != ScenarioKind::Mul)
+        gf.prepare(work.data(), dst.data(), chunkLenBytes);
+    };
+
+    if (phase == Phase::Prepare) {
+      auto prepareStart = std::chrono::steady_clock::now();
+      for (unsigned iter = 0; iter < repeat; iter++)
+        do_prepare();
+      auto prepareEnd = std::chrono::steady_clock::now();
+      prepareTotal += std::chrono::duration<double>(prepareEnd - prepareStart).count();
+      hash = fnv1a64_update(hash, preparedSrcs[0].data(), chunkLenBytes);
+      continue;
+    }
+
     auto prepareStart = std::chrono::steady_clock::now();
     do_prepare();
     auto prepareEnd = std::chrono::steady_clock::now();
-    prepareTotal = std::chrono::duration<double>(prepareEnd - prepareStart).count();
-  }
+    prepareTotal += std::chrono::duration<double>(prepareEnd - prepareStart).count();
 
-  void* mutScratch = gf.mutScratch_alloc();
-  gf16_xor_aarch64_reset_jit_stats();
-  auto do_kernel = [&]() {
-    if (scenario.kind == ScenarioKind::Mul) {
-      gf.mul(work.data(), preparedSrcs[0].data(), len, scenario.coefficients[0], mutScratch);
-    } else if (scenario.kind == ScenarioKind::MulAdd) {
-      gf.mul_add(work.data(), preparedSrcs[0].data(), len, scenario.coefficients[0], mutScratch);
-    } else if (scenario.kind == ScenarioKind::Multi) {
-      const void* srcPtrs[18];
-      for (unsigned i = 0; i < scenario.regions; i++)
-        srcPtrs[i] = preparedSrcs[i].data();
-      gf.mul_add_multi(scenario.regions, 0, work.data(), srcPtrs, len, scenario.coefficients, mutScratch);
-    } else if (scenario.kind == ScenarioKind::MultiStride) {
-      gf.mul_add_multi_stridepf(scenario.regions, len, work.data(), strideSrc.data(), len, scenario.coefficients, mutScratch, strideSrc.data());
-    } else if (scenario.kind == ScenarioKind::MultiPacked) {
-      gf.mul_add_multi_packed(scenario.regions, scenario.regions, work.data(), packedSrc.data(), len, scenario.coefficients, mutScratch);
-    } else if (scenario.kind == ScenarioKind::MultiPackPf) {
-      gf.mul_add_multi_packpf(scenario.regions, scenario.regions, work.data(), packedSrc.data(), len, scenario.coefficients, mutScratch, packedSrc.data(), work.data());
+    void* mutScratch = gf.mutScratch_alloc();
+    gf16_xor_aarch64_reset_jit_stats();
+    auto do_kernel = [&]() {
+      if (scenario.kind == ScenarioKind::Mul) {
+        gf.mul(work.data(), preparedSrcs[0].data(), len, scenario.coefficients[0], mutScratch);
+      } else if (scenario.kind == ScenarioKind::MulAdd) {
+        gf.mul_add(work.data(), preparedSrcs[0].data(), len, scenario.coefficients[0], mutScratch);
+      } else if (scenario.kind == ScenarioKind::Multi) {
+        const void* srcPtrs[18];
+        for (unsigned i = 0; i < scenario.regions; i++)
+          srcPtrs[i] = preparedSrcs[i].data();
+        gf.mul_add_multi(scenario.regions, 0, work.data(), srcPtrs, len, scenario.coefficients, mutScratch);
+      } else if (scenario.kind == ScenarioKind::MultiStride) {
+        gf.mul_add_multi_stridepf(scenario.regions, len, work.data(), strideSrc.data(), len, scenario.coefficients, mutScratch, strideSrc.data());
+      } else if (scenario.kind == ScenarioKind::MultiPacked) {
+        gf.mul_add_multi_packed(scenario.regions, scenario.regions, work.data(), packedSrc.data(), len, scenario.coefficients, mutScratch);
+      } else if (scenario.kind == ScenarioKind::MultiPackPf) {
+        gf.mul_add_multi_packpf(scenario.regions, scenario.regions, work.data(), packedSrc.data(), len, scenario.coefficients, mutScratch, packedSrc.data(), work.data());
+      }
+    };
+
+    if (phase != Phase::Prepare) {
+      auto kernelStart = std::chrono::steady_clock::now();
+      for (unsigned iter = 0; iter < (phase == Phase::Kernel ? repeat : 1); iter++)
+        do_kernel();
+      auto kernelEnd = std::chrono::steady_clock::now();
+      kernelTotal += std::chrono::duration<double>(kernelEnd - kernelStart).count();
     }
-  };
+    uint64_t chunkJitSingleCalls = 0;
+    uint64_t chunkJitMultiCalls = 0;
+    gf16_xor_aarch64_get_jit_stats(&chunkJitSingleCalls, &chunkJitMultiCalls);
+    totalJitSingleCalls += chunkJitSingleCalls;
+    totalJitMultiCalls += chunkJitMultiCalls;
+    gf.mutScratch_free(mutScratch);
 
-  if (phase != Phase::Prepare) {
-    auto kernelStart = std::chrono::steady_clock::now();
-    for (unsigned iter = 0; iter < (phase == Phase::Kernel ? repeat : 1); iter++)
-      do_kernel();
-    auto kernelEnd = std::chrono::steady_clock::now();
-    kernelTotal = std::chrono::duration<double>(kernelEnd - kernelStart).count();
-  }
-  gf.mutScratch_free(mutScratch);
-  gf16_xor_aarch64_get_jit_stats(jitSingleCalls, jitMultiCalls);
-
-  if (phase == Phase::Finish) {
-    std::vector<uint8_t> finishWork(work);
-    auto finishStart = std::chrono::steady_clock::now();
-    for (unsigned iter = 0; iter < repeat; iter++) {
-      if (iter)
-        std::memcpy(finishWork.data(), work.data(), len);
-      gf.finish(finishWork.data(), len);
+    if (phase == Phase::Finish) {
+      std::vector<uint8_t> finishWork(work);
+      auto finishStart = std::chrono::steady_clock::now();
+      for (unsigned iter = 0; iter < repeat; iter++) {
+        if (iter)
+          std::memcpy(finishWork.data(), work.data(), len);
+        gf.finish(finishWork.data(), len);
+      }
+      auto finishEnd = std::chrono::steady_clock::now();
+      finishTotal += std::chrono::duration<double>(finishEnd - finishStart).count();
+      hash = fnv1a64_update(hash, finishWork.data(), chunkLenBytes);
+    } else if (phase == Phase::Total) {
+      auto finishStart = std::chrono::steady_clock::now();
+      gf.finish(work.data(), len);
+      auto finishEnd = std::chrono::steady_clock::now();
+      finishTotal += std::chrono::duration<double>(finishEnd - finishStart).count();
+      hash = fnv1a64_update(hash, work.data(), chunkLenBytes);
+    } else {
+      hash = fnv1a64_update(hash, work.data(), chunkLenBytes);
     }
-    auto finishEnd = std::chrono::steady_clock::now();
-    finishTotal = std::chrono::duration<double>(finishEnd - finishStart).count();
-    hash = fnv1a64(finishWork.data(), src.size());
-  } else if (phase == Phase::Total) {
-    auto finishStart = std::chrono::steady_clock::now();
-    gf.finish(work.data(), len);
-    auto finishEnd = std::chrono::steady_clock::now();
-    finishTotal = std::chrono::duration<double>(finishEnd - finishStart).count();
-    hash = fnv1a64(work.data(), src.size());
-  } else {
-    hash = fnv1a64(work.data(), src.size());
   }
   if (prepareSeconds)
     *prepareSeconds = prepareTotal;
@@ -264,6 +313,10 @@ uint64_t run_scenario_hash(
     *finishSeconds = finishTotal;
   if (totalSeconds)
     *totalSeconds = prepareTotal + kernelTotal + finishTotal;
+  if (jitSingleCalls)
+    *jitSingleCalls = totalJitSingleCalls;
+  if (jitMultiCalls)
+    *jitMultiCalls = totalJitMultiCalls;
   return hash;
 }
 
@@ -296,6 +349,7 @@ int main(int argc, char** argv) {
   bool methodFilterSet = false;
   Galois16Methods methodFilter = GF16_AUTO;
   Phase phase = Phase::Total;
+  size_t chunkBytes = 0;
   unsigned repeat = 1;
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--smoke") == 0) {
@@ -327,8 +381,13 @@ int main(int argc, char** argv) {
         std::cerr << "invalid --repeat value" << std::endl;
         return 2;
       }
+    } else if (std::strcmp(argv[i], "--chunk-bytes") == 0 && i + 1 < argc) {
+      if (!parse_size(argv[++i], &chunkBytes) || chunkBytes == 0) {
+        std::cerr << "invalid --chunk-bytes value" << std::endl;
+        return 2;
+      }
     } else {
-      std::cerr << "usage: " << argv[0] << " [--bytes N] [--smoke] [--extended] [--require-aarch64-xor-jit] [--scenario NAME] [--method NAME] [--phase prepare|kernel|finish|total] [--repeat N]" << std::endl;
+      std::cerr << "usage: " << argv[0] << " [--bytes N] [--chunk-bytes N] [--smoke] [--extended] [--require-aarch64-xor-jit] [--scenario NAME] [--method NAME] [--phase prepare|kernel|finish|total] [--repeat N]" << std::endl;
       return 2;
     }
   }
@@ -359,11 +418,6 @@ int main(int argc, char** argv) {
       GF16_CLMUL_SHA3,
   };
 
-  std::vector<uint8_t> src(bytes);
-  std::vector<uint8_t> dst(bytes);
-  fill_deterministic(src, 0x12345678u);
-  fill_deterministic(dst, 0x9e3779b9u);
-
   bool ok = true;
   bool ranAarch64XorJit = false;
   std::vector<RunResult> results;
@@ -376,7 +430,7 @@ int main(int argc, char** argv) {
         expectedScenario.kind == ScenarioKind::MultiPackPf) {
       expectedScenario.kind = ScenarioKind::Multi;
     }
-    uint64_t expected = run_scenario_hash(GF16_LOOKUP, expectedScenario, src, dst, Phase::Total, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    uint64_t expected = run_scenario_hash(GF16_LOOKUP, expectedScenario, bytes, chunkBytes, Phase::Total, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     for (Galois16Methods requestedMethod : methods) {
       if (methodFilterSet && requestedMethod != methodFilter)
         continue;
@@ -394,7 +448,7 @@ int main(int argc, char** argv) {
       double totalSeconds = 0.0;
       uint64_t jitSingleCalls = 0;
       uint64_t jitMultiCalls = 0;
-      uint64_t actual = run_scenario_hash(requestedMethod, scenario, src, dst, phase, repeat, &prepareSeconds, &kernelSeconds, &finishSeconds, &totalSeconds, &jitSingleCalls, &jitMultiCalls);
+      uint64_t actual = run_scenario_hash(requestedMethod, scenario, bytes, chunkBytes, phase, repeat, &prepareSeconds, &kernelSeconds, &finishSeconds, &totalSeconds, &jitSingleCalls, &jitMultiCalls);
       Galois16Mul resolved(requestedMethod);
       if (resolved.info().id == GF16_XOR_JIT_AARCH64)
         ranAarch64XorJit = true;
