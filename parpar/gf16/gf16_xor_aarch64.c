@@ -9,11 +9,16 @@
 #include <string.h>
 #include <limits.h>
 
-#if defined(__APPLE__) && defined(__aarch64__)
-# include <pthread.h>
-# include <sys/mman.h>
-# include <unistd.h>
-# include <libkern/OSCacheControl.h>
+#if defined(__aarch64__)
+# if defined(__APPLE__)
+#  include <pthread.h>
+#  include <sys/mman.h>
+#  include <unistd.h>
+#  include <libkern/OSCacheControl.h>
+# elif !defined(_WIN32)
+#  include <sys/mman.h>
+#  include <unistd.h>
+# endif
 #endif
 
 int gf16_xor_available_aarch64 = 0;
@@ -44,10 +49,8 @@ struct gf16_xor_aarch64_mutscratch {
 	uint8_t multiValid;
 	uint8_t multiSrcCount;
 	unsigned multiSrcScale;
-#if defined(__APPLE__)
 	void* jitPage;
 	size_t jitLen;
-#endif
 	uint16_t multiCoefficients[GF16_XOR_AARCH64_MULTI_REGIONS];
 };
 
@@ -62,14 +65,18 @@ static __thread void* gf16_xor_aarch64_tls_mutScratch = NULL;
 static void* gf16_xor_aarch64_tls_mutScratch = NULL;
 #endif
 
-#if defined(__APPLE__)
 static HEDLEY_ALWAYS_INLINE size_t gf16_xor_aarch64_jit_pagesize(void) {
+#if defined(__APPLE__) || !defined(_WIN32)
 	long pageSize = sysconf(_SC_PAGESIZE);
 	return pageSize > 0 ? (size_t)pageSize : (size_t)16384;
+#else
+	return (size_t)16384;
+#endif
 }
 
 static HEDLEY_ALWAYS_INLINE void* gf16_xor_aarch64_jit_alloc_page(size_t* len) {
 	size_t pageLen = gf16_xor_aarch64_jit_pagesize();
+#if defined(__APPLE__)
 	void* mem = mmap(NULL, pageLen, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE |
 # ifdef MAP_ANONYMOUS
 		MAP_ANONYMOUS |
@@ -81,13 +88,34 @@ static HEDLEY_ALWAYS_INLINE void* gf16_xor_aarch64_jit_alloc_page(size_t* len) {
 		return NULL;
 	*len = pageLen;
 	return mem;
+#elif !defined(_WIN32)
+	void* mem = mmap(NULL, pageLen, PROT_READ | PROT_WRITE, MAP_PRIVATE |
+# ifdef MAP_ANONYMOUS
+		MAP_ANONYMOUS,
+# else
+		MAP_ANON,
+# endif
+		-1, 0);
+	if(mem == MAP_FAILED)
+		return NULL;
+	*len = pageLen;
+	return mem;
+#else
+	UNUSED(len);
+	return NULL;
+#endif
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_free_page(void* page, size_t len) {
+#if defined(__APPLE__) || !defined(_WIN32)
 	if(page)
 		munmap(page, len);
+#else
+	UNUSED(page); UNUSED(len);
+#endif
 }
 
+#if defined(__APPLE__)
 struct gf16_xor_aarch64_jit_write_ctx {
 	void* dst;
 	const void* src;
@@ -103,7 +131,8 @@ static int gf16_xor_aarch64_jit_write_callback(void* ctxPtr) {
 PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP(gf16_xor_aarch64_jit_write_callback);
 #endif
 
-static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_write_begin(void) {
+static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_jit_write_begin(void* page, size_t len) {
+	UNUSED(page); UNUSED(len);
 # if defined(__has_builtin)
 #  if __has_builtin(__builtin_available)
 	if(__builtin_available(macOS 11.0, *)) {
@@ -115,9 +144,10 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_write_begin(void) {
 	if(pthread_jit_write_protect_supported_np())
 		pthread_jit_write_protect_np(0);
 # endif
+	return 1;
 }
 
-static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_write_end(void* page, size_t len) {
+static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_jit_write_end(void* page, size_t len) {
 # if defined(__has_builtin)
 #  if __has_builtin(__builtin_available)
 	if(__builtin_available(macOS 11.0, *)) {
@@ -130,7 +160,38 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_write_end(void* page, size
 		pthread_jit_write_protect_np(1);
 # endif
 	sys_icache_invalidate(page, len);
+	return 1;
 }
+#else
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_jit_flush(void* page, size_t len) {
+# if defined(__GNUC__) || defined(__clang__)
+	__builtin___clear_cache((char*)page, (char*)page + len);
+# else
+	UNUSED(page); UNUSED(len);
+# endif
+}
+
+static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_jit_write_begin(void* page, size_t len) {
+# if !defined(_WIN32)
+	return mprotect(page, len, PROT_READ | PROT_WRITE) == 0;
+# else
+	UNUSED(page); UNUSED(len);
+	return 0;
+# endif
+}
+
+static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_jit_write_end(void* page, size_t len) {
+# if !defined(_WIN32)
+	if(mprotect(page, len, PROT_READ | PROT_EXEC) != 0)
+		return 0;
+	gf16_xor_aarch64_jit_flush(page, len);
+	return 1;
+# else
+	UNUSED(page); UNUSED(len);
+	return 0;
+# endif
+}
+#endif
 
 static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_jit_copy(void* page, const void* src, size_t len) {
 #if defined(PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP)
@@ -149,10 +210,10 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_jit_copy(void* page, const void
 #  endif
 # endif
 #endif
-	gf16_xor_aarch64_jit_write_begin();
+	if(!gf16_xor_aarch64_jit_write_begin(page, len))
+		return 0;
 	memcpy(page, src, len);
-	gf16_xor_aarch64_jit_write_end(page, len);
-	return 1;
+	return gf16_xor_aarch64_jit_write_end(page, len);
 }
 
 static int gf16_xor_aarch64_jit_probe(void) {
@@ -177,7 +238,6 @@ static void gf16_xor_aarch64_probe_ctor(void) {
 	// Diagnostic toggle for comparing baseline NEON XOR lowering against EOR3 lowering.
 	gf16_xor_aarch64_has_sha3 = CPU_HAS_NEON_SHA3 && !getenv("GF16_XOR_AARCH64_NO_EOR3");
 }
-#endif
 
 void gf16_xor_aarch64_calc_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_AARCH64_LANES]) {
 	for(int i=0; i<GF16_XOR_AARCH64_LANES; i++)
@@ -225,7 +285,6 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_build_masks_with_scratch(
 	}
 }
 
-#if defined(__APPLE__)
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_add_imm(unsigned rd, unsigned rn, unsigned imm12) {
 	return 0x91000000u | ((imm12 & 0xfffu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
 }
@@ -311,7 +370,6 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_multi_key_matches(
 	return gf16_xor_aarch64_multi_key_eq(cache->multiSrcCount, cache->multiSrcScale, cache->multiCoefficients, srcCount, coefficients, srcScale);
 }
 
-#endif
 
 static HEDLEY_ALWAYS_INLINE gf16_xor_aarch64_vec gf16_xor_aarch64_load_lane(const uint8_t* src, uint8_t lane) {
 	gf16_xor_aarch64_vec value;
@@ -430,7 +488,6 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_run_apply_blocks(
 		gf16_xor_aarch64_execute_masks(masks, out + ptr, in + ptr, 1);
 }
 
-#if defined(__APPLE__)
 static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_mask_emit_words(uint16_t mask, int apply) {
 	unsigned count = (unsigned)__builtin_popcount(mask);
 	if(!count)
@@ -625,7 +682,6 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	memcpy(cache->multiCoefficients, coefficients, srcCount * sizeof(uint16_t));
 	return 1;
 }
-#endif
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_prepare_block_scalar(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
 	uint16_t* out = (uint16_t*)dst;
@@ -846,7 +902,6 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 	}
 
 	if(gf16_xor_aarch64_tls_mutScratch && activeCount) {
-#if defined(__APPLE__)
 		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)gf16_xor_aarch64_tls_mutScratch;
 		if(cache->jitPage) {
 			uint8_t* dstBase = _dst - len;
@@ -871,7 +926,6 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 			}
 			fallbackStart = activeIndex;
 		}
-#endif
 		if(srcScale == 1) {
 			uint8_t* dstBase = _dst - len;
 			for(unsigned srcIndex=fallbackStart; srcIndex<activeCount; srcIndex++) {
@@ -914,7 +968,6 @@ void gf16_xor_jit_mul_aarch64(const void *HEDLEY_RESTRICT scratch, void* dst, co
 		return;
 	}
 	const struct gf16_xor_aarch64_scratch* depScratch = (const struct gf16_xor_aarch64_scratch*)scratch;
-#if defined(__APPLE__)
 	if(mutScratch) {
 		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)mutScratch;
 		if(cache->jitPage) {
@@ -926,7 +979,6 @@ void gf16_xor_jit_mul_aarch64(const void *HEDLEY_RESTRICT scratch, void* dst, co
 			}
 		}
 	}
-#endif
 	uint16_t masks[GF16_XOR_AARCH64_LANES];
 	gf16_xor_aarch64_build_masks_with_scratch(depScratch, coefficient, masks);
 	gf16_xor_aarch64_run_set_blocks(dst, src, len, masks);
@@ -939,7 +991,6 @@ void gf16_xor_jit_muladd_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDL
 	if(coefficient == 0)
 		return;
 	const struct gf16_xor_aarch64_scratch* depScratch = (const struct gf16_xor_aarch64_scratch*)scratch;
-#if defined(__APPLE__)
 	if(mutScratch) {
 		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)mutScratch;
 		if(cache->jitPage) {
@@ -951,7 +1002,6 @@ void gf16_xor_jit_muladd_aarch64(const void *HEDLEY_RESTRICT scratch, void *HEDL
 			}
 		}
 	}
-#endif
 	uint16_t masks[GF16_XOR_AARCH64_LANES];
 	gf16_xor_aarch64_build_masks_with_scratch(depScratch, coefficient, masks);
 	gf16_xor_aarch64_run_apply_blocks(dst, src, len, masks);
@@ -965,7 +1015,6 @@ void gf16_xor_jit_muladd_prefetch_aarch64(const void *HEDLEY_RESTRICT scratch, v
 	if(prefetch)
 		__builtin_prefetch(prefetch, 0, 2);
 	const struct gf16_xor_aarch64_scratch* depScratch = (const struct gf16_xor_aarch64_scratch*)scratch;
-#if defined(__APPLE__)
 	if(mutScratch) {
 		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)mutScratch;
 		if(cache->jitPage) {
@@ -977,7 +1026,6 @@ void gf16_xor_jit_muladd_prefetch_aarch64(const void *HEDLEY_RESTRICT scratch, v
 			}
 		}
 	}
-#endif
 	uint16_t masks[GF16_XOR_AARCH64_LANES];
 	gf16_xor_aarch64_build_masks_with_scratch(depScratch, coefficient, masks);
 	gf16_xor_aarch64_run_apply_blocks(dst, src, len, masks);
@@ -1188,14 +1236,12 @@ void* gf16_xor_jit_init_mut_aarch64() {
 	struct gf16_xor_aarch64_mutscratch* ret;
 	ALIGN_ALLOC(ret, sizeof(*ret), 16);
 	memset(ret, 0, sizeof(*ret));
-#if defined(__APPLE__)
 	if(gf16_xor_available_aarch64) {
 		ret->jitPage = gf16_xor_aarch64_jit_alloc_page(&ret->jitLen);
 		if(!ret->jitPage) {
 			gf16_xor_available_aarch64 = 0;
 		}
 	}
-#endif
 	return ret;
 }
 
@@ -1203,9 +1249,7 @@ void gf16_xor_jit_uninit_aarch64(void* scratch) {
 	struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)scratch;
 	if(!cache)
 		return;
-#if defined(__APPLE__)
 	gf16_xor_aarch64_jit_free_page(cache->jitPage, cache->jitLen);
-#endif
 	ALIGN_FREE(cache);
 }
 

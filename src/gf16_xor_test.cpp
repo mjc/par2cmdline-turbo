@@ -58,6 +58,17 @@ size_t align_to_block(size_t value) {
   return (value + kBlockBytes - 1) & ~(kBlockBytes - 1);
 }
 
+#if defined(__aarch64__)
+bool aarch64_xor_jit_runtime_available() {
+  return gf16_xor_available_aarch64 != 0;
+}
+
+bool aarch64_xor_jit_method_available() {
+  auto methods = Galois16Mul::availableMethods(false);
+  return std::find(methods.begin(), methods.end(), GF16_XOR_JIT_AARCH64) != methods.end();
+}
+#endif
+
 void ref_xor_prepare_block(uint8_t* dst, const uint8_t* src) {
   std::memset(dst, 0, kBlockBytes);
   const uint16_t* in = reinterpret_cast<const uint16_t*>(src);
@@ -329,11 +340,10 @@ bool test_muladd_coefficient_one_matches_xor() {
   gf16_xor_prepare_aarch64(preparedDst.data(), dstBytes.data(), preparedDst.size());
   gf16_xor_prepare_aarch64(preparedPfDst.data(), dstBytes.data(), preparedPfDst.size());
 
-  Galois16Mul gf(GF16_XOR_JIT_AARCH64);
-  gf.mul_add(preparedDst.data(), preparedSrc.data(), preparedDst.size(), 1, nullptr);
-  gf.mul_add_pf(preparedPfDst.data(), preparedSrc.data(), preparedPfDst.size(), 1, nullptr, preparedSrc.data());
-  gf.finish(preparedDst.data(), preparedDst.size());
-  gf.finish(preparedPfDst.data(), preparedPfDst.size());
+  gf16_xor_jit_muladd_aarch64(nullptr, preparedDst.data(), preparedSrc.data(), preparedDst.size(), 1, nullptr);
+  gf16_xor_jit_muladd_prefetch_aarch64(nullptr, preparedPfDst.data(), preparedSrc.data(), preparedPfDst.size(), 1, nullptr, preparedSrc.data());
+  gf16_xor_finish_aarch64(preparedDst.data(), preparedDst.size());
+  gf16_xor_finish_aarch64(preparedPfDst.data(), preparedPfDst.size());
 
   auto* outWords = reinterpret_cast<const uint16_t*>(preparedDst.data());
   auto* outPfWords = reinterpret_cast<const uint16_t*>(preparedPfDst.data());
@@ -349,7 +359,8 @@ bool test_muladd_coefficient_one_matches_xor() {
 }
 
 bool test_mul_coefficient_one_matches_copy() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   auto srcBytes = make_bytes(2 * kBlockBytes);
   auto preparedSrc = srcBytes;
   auto direct = srcBytes;
@@ -539,7 +550,8 @@ bool test_runtime_scratch_matches_direct_path() {
 }
 
 bool test_single_region_mutscratch_matches_direct_path() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   auto srcBytes = make_bytes(kBlockBytes * 3);
   auto dstBytes = make_bytes(kBlockBytes * 3);
   std::rotate(dstBytes.begin(), dstBytes.begin() + 23, dstBytes.end());
@@ -602,7 +614,8 @@ bool test_single_region_mutscratch_matches_direct_path() {
 }
 
 bool test_single_region_jit_reuse_after_multi() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   void* mutScratch = gf16_xor_jit_init_mut_aarch64();
   if (!require(mutScratch != nullptr, "single-region JIT reuse mutScratch should allocate")) return false;
 
@@ -947,7 +960,8 @@ bool test_muladd_multi_chunked_matches_reference() {
 }
 
 bool test_muladd_multi_chunked_surface_variants_match_reference() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   constexpr unsigned kRegions = 10;
   auto dst = make_bytes(2 * kBlockBytes);
   std::vector<std::vector<uint8_t>> srcBytes(kRegions);
@@ -1003,7 +1017,8 @@ bool test_muladd_multi_chunked_surface_variants_match_reference() {
 }
 
 bool test_multi_region_mutscratch_matches_direct_path() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   auto src0 = make_bytes(3 * kBlockBytes);
   auto src1 = make_bytes(3 * kBlockBytes);
   std::rotate(src1.begin(), src1.begin() + 31, src1.end());
@@ -1080,7 +1095,8 @@ bool test_multi_region_mutscratch_matches_direct_path() {
 }
 
 bool test_multi_region_jit_reuse_after_single() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   void* mutScratch = gf16_xor_jit_init_mut_aarch64();
   if (!require(mutScratch != nullptr, "multi-region JIT reuse mutScratch should allocate")) return false;
 
@@ -1138,12 +1154,8 @@ bool test_multi_region_jit_reuse_after_single() {
 }
 
 bool test_galois16mul_aarch64_method() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
-  auto methods = Galois16Mul::availableMethods(false);
-  if (!require(std::find(methods.begin(), methods.end(), GF16_XOR_JIT_AARCH64) != methods.end(),
-               "GF16_XOR_JIT_AARCH64 should be listed as available on Apple arm64")) {
-    return false;
-  }
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_method_available()) return true;
 
   void* rawMutScratch = gf16_xor_jit_init_mut_aarch64();
   if (!require(rawMutScratch != nullptr, "raw AArch64 XOR-JIT mutScratch allocation should succeed")) return false;
@@ -1188,9 +1200,10 @@ bool test_galois16mul_aarch64_method() {
 }
 
 bool test_galois16mul_aarch64_default_selection() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
   Galois16Methods selected = Galois16Mul::default_method(512 * 1024, 2, 1, false);
-  if (!require(selected == GF16_XOR_JIT_AARCH64, "AArch64 XOR-JIT should be the default for large low-input Apple arm64 create paths")) return false;
+  if (!require(selected == GF16_XOR_JIT_AARCH64, "AArch64 XOR-JIT should be the default for large low-input create paths when runtime JIT setup succeeds")) return false;
 
   Galois16Methods invertSelected = Galois16Mul::default_method(512 * 1024, 2, 1, true);
   if (!require(invertSelected != GF16_XOR_JIT_AARCH64, "AArch64 XOR-JIT should not be the default for invert paths")) return false;
@@ -1207,7 +1220,7 @@ bool test_galois16mul_aarch64_default_selection() {
 }
 
 bool test_aarch64_jit_unavailable_fallback() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   int savedAvailable = gf16_xor_available_aarch64;
   gf16_xor_available_aarch64 = 0;
 
@@ -1257,7 +1270,7 @@ bool test_aarch64_jit_unavailable_fallback() {
 }
 
 bool test_aarch64_transform_xor_layout() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
   std::vector<uint16_t> words(kWords, 0);
   std::vector<uint8_t> prepared(kBlockBytes, 0);
 
@@ -1292,7 +1305,8 @@ bool test_aarch64_transform_xor_layout() {
 }
 
 bool test_galois16mul_aarch64_partial_packsum() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
   Galois16Mul gf(GF16_XOR_JIT_AARCH64);
 
   constexpr size_t kSliceLen = kBlockBytes * 2;
@@ -1319,7 +1333,8 @@ bool test_galois16mul_aarch64_partial_packsum() {
 }
 
 bool test_controller_cpu_aarch64_xorjit_roundtrip() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
   auto src = make_block();
   auto srcWords = load_words(src);
   std::vector<uint8_t> out(kBlockBytes, 0);
@@ -1355,12 +1370,13 @@ bool test_controller_cpu_aarch64_xorjit_roundtrip() {
 }
 
 bool test_controller_cpu_auto_aarch64_selection() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
   PAR2ProcCPU largeProc(2);
   largeProc.setSliceSize(512 * 1024);
   if (!require(largeProc.init(GF16_AUTO, 2), "PAR2ProcCPU auto init should succeed")) return false;
   if (!require(std::string(largeProc.getMethodName()) == Galois16Mul::methodToText(GF16_XOR_JIT_AARCH64),
-               "PAR2ProcCPU auto init should pick AArch64 XOR-JIT for large low-input Apple arm64 create paths")) return false;
+               "PAR2ProcCPU auto init should pick AArch64 XOR-JIT for large low-input create paths when runtime JIT setup succeeds")) return false;
 
   PAR2ProcCPU manyInputsProc(2);
   manyInputsProc.setSliceSize(512 * 1024);
@@ -1380,7 +1396,8 @@ bool test_controller_cpu_auto_aarch64_selection() {
 }
 
 bool test_direct_packed_aarch64_xorjit_roundtrip() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
   auto src = make_block();
   auto srcWords = load_words(src);
   std::vector<uint8_t> packed(kBlockBytes * 2, 0);

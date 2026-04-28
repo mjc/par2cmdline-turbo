@@ -74,6 +74,81 @@ run_timed() {
   fi
 }
 
+xctrace_export_cpu_bottlenecks() {
+  label="$1"
+  tracepath="$2"
+  tocpath="$3"
+  outfile="$4"
+  counter_jsonl="$5"
+  counter_fields="$6"
+  exportpath="$7"
+  if ! env -u DEVELOPER_DIR "$xctrace_path" export --input "$tracepath" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="CounterMetricAggregatedForProcess"]' --output "$exportpath" >>"$outfile" 2>&1; then
+    return 1
+  fi
+  if ! awk -v label="$label" -v bytes="$bytes" -v fields="$counter_fields" -v tracepath="$tracepath" -v tocpath="$tocpath" '
+    function extract_tag_text(line, tagName, openTag, closeTag, startPos, tail, endPos) {
+      openTag = "<" tagName;
+      startPos = index(line, openTag);
+      if (!startPos) {
+        return "";
+      }
+      tail = substr(line, startPos);
+      startPos = index(tail, ">");
+      if (!startPos) {
+        return "";
+      }
+      tail = substr(tail, startPos + 1);
+      closeTag = "</" tagName ">";
+      endPos = index(tail, closeTag);
+      if (!endPos) {
+        return "";
+      }
+      return substr(tail, 1, endPos - 1);
+    }
+    {
+      raw = extract_tag_text($0, "uint64-array");
+      if (raw != "") {
+        valueCount = split(raw, values, /[[:space:]]+/);
+        if (valueCount >= 4) {
+          precise = -1;
+          boolText = extract_tag_text($0, "boolean");
+          if (boolText != "") {
+            precise = boolText + 0;
+          }
+          rows++;
+          for (i = 1; i <= 4; i++) {
+            allSum[i] += values[i] + 0;
+          }
+          if (precise == 1) {
+            preciseRows++;
+            for (i = 1; i <= 4; i++) {
+              preciseSum[i] += values[i] + 0;
+            }
+          } else if (precise == 0) {
+            impreciseRows++;
+          }
+        }
+      }
+    }
+    END {
+      if (rows == 0) {
+        exit 1;
+      }
+      usePrecise = preciseRows > 0;
+      denom = usePrecise ? preciseRows : rows;
+      delivery = (usePrecise ? preciseSum[1] : allSum[1]) / denom;
+      discarded = (usePrecise ? preciseSum[2] : allSum[2]) / denom;
+      processing = (usePrecise ? preciseSum[3] : allSum[3]) / denom;
+      useful = (usePrecise ? preciseSum[4] : allSum[4]) / denom;
+      printf("{\"label\":\"%s\",\"tool\":\"xctrace\",%s,\"bytes\":%s,\"trace\":\"%s\",\"toc\":\"%s\",\"schema\":\"cpu_bottlenecks_guided\",\"sample_basis\":\"%s\",\"sample_count\":%d,\"precise_samples\":%d,\"imprecise_samples\":%d,\"instruction_delivery_bottleneck_mean\":%.6f,\"discarded_bottleneck_mean\":%.6f,\"instruction_processing_bottleneck_mean\":%.6f,\"useful_mean\":%.6f,\"result\":\"ok\"}\n",
+        label, fields, bytes, tracepath, tocpath, (usePrecise ? "precise" : "all"), denom, preciseRows, impreciseRows, delivery, discarded, processing, useful);
+    }
+  ' "$exportpath" >>"$counter_jsonl"; then
+    return 1
+  fi
+  return 0
+}
+
 run_counters() {
   label="$1"
   shift
@@ -152,11 +227,14 @@ run_counters() {
     else
       tracepath="$counters_dir/$label.trace"
       tocpath="$counters_dir/$label.xctrace-toc.xml"
+      exportpath="$counters_dir/$label.xctrace-process.xml"
       rm -rf "$tracepath"
       if perl -e 'alarm shift; exec @ARGV' "$xctrace_timeout_seconds" env -u DEVELOPER_DIR "$xctrace_path" record --no-prompt --time-limit "$xctrace_time_limit" --template "CPU Counters" --output "$tracepath" --launch -- "$@" >"$outfile" 2>&1; then
         if [ -d "$tracepath" ]; then
           env -u DEVELOPER_DIR "$xctrace_path" export --input "$tracepath" --toc --output "$tocpath" >>"$outfile" 2>&1 || true
-          echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"trace\":\"$tracepath\",\"toc\":\"$tocpath\",\"result\":\"recorded_unparsed\"}" >>"$counter_jsonl"
+          if ! xctrace_export_cpu_bottlenecks "$label" "$tracepath" "$tocpath" "$outfile" "$counter_jsonl" "$counter_fields" "$exportpath"; then
+            echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"trace\":\"$tracepath\",\"toc\":\"$tocpath\",\"result\":\"recorded_unparsed\"}" >>"$counter_jsonl"
+          fi
         else
           echo "{\"label\":\"$label\",\"tool\":\"xctrace\",$counter_fields,\"bytes\":$bytes,\"result\":\"unsupported\",\"reason\":\"trace bundle was not finalized\"}" >>"$counter_jsonl"
           echo "xctrace counters unsupported for $label"

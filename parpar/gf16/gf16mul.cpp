@@ -1390,7 +1390,7 @@ void Galois16Mul::setupMethod(Galois16Methods _method) {
 #endif
 		} break;
 		case GF16_XOR_JIT_AARCH64:
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
 			METHOD_REQUIRES(gf16_xor_available_aarch64, 1)
 			scratch = gf16_xor_jit_init_aarch64(GF16_POLYNOMIAL, GF16_XOR_JIT_STRAT_NONE);
 			if(!scratch) {
@@ -1650,10 +1650,8 @@ Galois16Methods Galois16Mul::default_method(size_t regionSizeHint, unsigned inpu
 	if(gf16_available_sve && caps.hasSVE && gf16_sve_get_size() > 16)
 		return GF16_SHUFFLE_128_SVE;
 # ifdef __aarch64__
-	#if defined(__APPLE__)
 	if(gf16_xor_available_aarch64 && gf16_available_neon && caps.hasNEON && !forInvert && regionSizeHint >= 262144 && inputs <= 2)
 		return GF16_XOR_JIT_AARCH64;
-	#endif
 	if(gf16_available_neon_sha3 && caps.hasSHA3)
 #  if PARPAR_SLIM_GF16
 		return GF16_CLMUL_SHA3;
@@ -1765,7 +1763,7 @@ std::vector<Galois16Methods> Galois16Mul::availableMethods(bool checkCpuid) {
 #endif
 #ifdef PLATFORM_ARM
 	const GF16CpuCap caps(checkCpuid);
-	#if defined(__APPLE__) && defined(__aarch64__)
+	#if defined(__aarch64__)
 	if(gf16_xor_available_aarch64 && gf16_available_neon && caps.hasNEON)
 		ret.push_back(GF16_XOR_JIT_AARCH64);
 	#endif
