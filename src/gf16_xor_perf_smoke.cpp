@@ -15,7 +15,7 @@
 namespace {
 
 constexpr size_t kDefaultBytes = 256ull * 1024ull * 1024ull;
-constexpr size_t kDefaultWorkingSetLimitBytes = 768ull * 1024ull * 1024ull;
+constexpr size_t kDefaultWorkingSetLimitBytes = 384ull * 1024ull * 1024ull;
 constexpr size_t kChunkAlignmentBytes = 1ull * 1024ull * 1024ull;
 
 enum class ScenarioKind {

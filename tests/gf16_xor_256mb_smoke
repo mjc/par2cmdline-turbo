@@ -30,6 +30,7 @@ extended="${GF16_XOR_256MB_EXTENDED:-}"
 skip_direct="${GF16_XOR_256MB_SKIP_DIRECT:-}"
 skip_cli="${GF16_XOR_256MB_SKIP_CLI:-}"
 direct_chunk_bytes="${GF16_XOR_256MB_DIRECT_CHUNK_BYTES:-}"
+default_direct_chunk_bytes="${GF16_XOR_256MB_DEFAULT_DIRECT_CHUNK_BYTES:-33554432}"
 direct_matrix="${GF16_XOR_256MB_DIRECT_MATRIX:-}"
 direct_methods="${GF16_XOR_256MB_DIRECT_METHODS:-}"
 direct_scenarios="${GF16_XOR_256MB_DIRECT_SCENARIOS:-}"
@@ -43,6 +44,9 @@ system_par2="${GF16_XOR_256MB_SYSTEM_PAR2:-}"
 input_file="${GF16_XOR_256MB_INPUT_FILE:-input.bin}"
 if [ -z "$direct_matrix" ] && { [ -n "$direct_methods" ] || [ -n "$direct_scenarios" ] || [ -n "$direct_phases" ]; }; then
   direct_matrix=1
+fi
+if [ -z "$direct_chunk_bytes" ]; then
+  direct_chunk_bytes="$default_direct_chunk_bytes"
 fi
 if { [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; } && [ -n "${GF16_XOR_256MB_COMPARE_SYSTEM:-}" ] && [ -z "$system_par2" ]; then
   system_store="$(nix build --no-link --print-out-paths nixpkgs#par2cmdline-turbo 2>/dev/null || true)"
