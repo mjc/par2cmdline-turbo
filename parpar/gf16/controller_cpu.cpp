@@ -80,8 +80,12 @@ bool PAR2ProcCPU::init(Galois16Methods method, unsigned _inputGrouping, size_t _
 	freeGf();
 	bool ret = true;
 	
-	// TODO: accept & pass on hint info
-	gf = new Galois16Mul(method);
+	unsigned hintedInputs = _inputGrouping ? _inputGrouping : 12;
+	size_t hintedSliceSize = sliceSize ? sliceSize : 1048576;
+	Galois16Methods selectedMethod = method == GF16_AUTO
+		? Galois16Mul::default_method(hintedSliceSize, hintedInputs, 65535, false)
+		: method;
+	gf = new Galois16Mul(selectedMethod);
 	const Galois16MethodInfo& info = gf->info();
 	chunkLen = _chunkLen ? _chunkLen : info.idealChunkSize;
 	alignment = info.alignment;
@@ -492,9 +496,10 @@ void PAR2ProcCPU::compute_worker(ThreadMessageQueue<void*>& q) {
 				const uint16_t* vals = req->coeffs + out*req->inputGrouping;
 				
 				char* dstPtr = static_cast<char*>(req->output) + out*procSize + round*req->numOutputs*req->chunkSize;
-				if(!req->add) memset(dstPtr, 0, procSize);
 				if(round == req->numChunks-1) {
-					if(out+1 < req->numOutputs) {
+					if(!req->add) {
+						req->gf->mul_add_multi_packed_first(req->inputGrouping, req->numInputs, dstPtr, srcPtr, procSize, vals, req->mutScratch);
+					} else if(out+1 < req->numOutputs) {
 						if(req->outNonZero[out])
 							req->gf->mul_add_multi_packpf(req->inputGrouping, req->numInputs, dstPtr, srcPtr, procSize, vals, req->mutScratch, NULL, dstPtr+procSize);
 						else
@@ -506,7 +511,9 @@ void PAR2ProcCPU::compute_worker(ThreadMessageQueue<void*>& q) {
 					const char* pfInput = out >= inputPrefetchOutOffset ? static_cast<const char*>(req->input) + (round+1)*req->chunkSize*req->inputGrouping + ((inputsPrefetchedPerInvok*(out-inputPrefetchOutOffset)*procSize)>>MAX_PF_FACTOR) : NULL;
 					// procSize input prefetch may be wrong for final round, but it's the closest we've got; TODO: perhaps consider skipping out of prefetching, if the final round has a different region size
 					
-					if(req->outNonZero[out])
+					if(!req->add)
+						req->gf->mul_add_multi_packpf_first(req->inputGrouping, req->numInputs, dstPtr, srcPtr, procSize, vals, req->mutScratch, pfInput, dstPtr+procSize);
+					else if(req->outNonZero[out])
 						req->gf->mul_add_multi_packpf(req->inputGrouping, req->numInputs, dstPtr, srcPtr, procSize, vals, req->mutScratch, pfInput, dstPtr+procSize);
 					else
 						req->gf->add_multi_packpf(req->inputGrouping, req->numInputs, dstPtr, srcPtr, procSize, pfInput, dstPtr+procSize);
@@ -656,4 +663,3 @@ void PAR2ProcCPU::processing_finished() {
 		area.src = nullptr;
 	}
 }
-
