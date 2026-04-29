@@ -15,6 +15,8 @@
 namespace {
 
 constexpr size_t kDefaultBytes = 256ull * 1024ull * 1024ull;
+constexpr size_t kDefaultWorkingSetLimitBytes = 768ull * 1024ull * 1024ull;
+constexpr size_t kChunkAlignmentBytes = 1ull * 1024ull * 1024ull;
 
 enum class ScenarioKind {
   Mul,
@@ -167,6 +169,43 @@ size_t align_to(size_t value, size_t stride) {
   return (value + stride - 1) & ~(stride - 1);
 }
 
+size_t estimate_chunk_storage_units(const Scenario& scenario, Phase phase) {
+  const size_t regionCount = scenario.regions ? scenario.regions : 1;
+  size_t units = regionCount + 3;  // prepared sources + src + dst + work
+  if (regionCount > 1)
+    units++;
+  if (scenario.kind == ScenarioKind::MultiStride ||
+      scenario.kind == ScenarioKind::MultiPacked ||
+      scenario.kind == ScenarioKind::MultiPackPf) {
+    units += regionCount;
+  }
+  if (phase == Phase::Finish)
+    units++;
+  return units;
+}
+
+size_t choose_chunk_bytes(const Scenario& scenario, size_t bytes, size_t stride, size_t requestedChunkBytes, Phase phase) {
+  if (requestedChunkBytes)
+    return std::min(bytes, requestedChunkBytes);
+  if (bytes <= stride)
+    return bytes;
+
+  const size_t units = estimate_chunk_storage_units(scenario, phase);
+  if (!units)
+    return bytes;
+
+  size_t chunkBytes = kDefaultWorkingSetLimitBytes / units;
+  if (chunkBytes >= bytes)
+    return bytes;
+
+  const size_t alignment = std::max(stride, kChunkAlignmentBytes);
+  chunkBytes = std::max(stride, chunkBytes);
+  chunkBytes = (chunkBytes / alignment) * alignment;
+  if (chunkBytes < stride)
+    chunkBytes = stride;
+  return std::min(bytes, chunkBytes);
+}
+
 uint64_t run_scenario_hash(
     Galois16Methods method,
     const Scenario& scenario,
@@ -183,7 +222,7 @@ uint64_t run_scenario_hash(
   Galois16Mul gf(method);
   const size_t stride = gf.info().stride;
   const size_t regionCount = scenario.regions ? scenario.regions : 1;
-  const size_t effectiveChunkBytes = (chunkBytes && chunkBytes < bytes) ? chunkBytes : bytes;
+  const size_t effectiveChunkBytes = choose_chunk_bytes(scenario, bytes, stride, chunkBytes, phase);
   double prepareTotal = 0.0;
   double kernelTotal = 0.0;
   double finishTotal = 0.0;
