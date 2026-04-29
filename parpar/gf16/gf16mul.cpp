@@ -1650,6 +1650,10 @@ Galois16Methods Galois16Mul::default_method(size_t regionSizeHint, unsigned inpu
 	if(gf16_available_sve && caps.hasSVE && gf16_sve_get_size() > 16)
 		return GF16_SHUFFLE_128_SVE;
 # ifdef __aarch64__
+	#if defined(__APPLE__)
+	if(gf16_xor_available_aarch64 && gf16_available_neon && caps.hasNEON && !forInvert && regionSizeHint >= 262144 && inputs <= 2)
+		return GF16_XOR_JIT_AARCH64;
+	#endif
 	if(gf16_available_neon_sha3 && caps.hasSHA3)
 #  if PARPAR_SLIM_GF16
 		return GF16_CLMUL_SHA3;

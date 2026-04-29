@@ -80,8 +80,12 @@ bool PAR2ProcCPU::init(Galois16Methods method, unsigned _inputGrouping, size_t _
 	freeGf();
 	bool ret = true;
 	
-	// TODO: accept & pass on hint info
-	gf = new Galois16Mul(method);
+	unsigned hintedInputs = _inputGrouping ? _inputGrouping : 12;
+	size_t hintedSliceSize = sliceSize ? sliceSize : 1048576;
+	Galois16Methods selectedMethod = method == GF16_AUTO
+		? Galois16Mul::default_method(hintedSliceSize, hintedInputs, 65535, false)
+		: method;
+	gf = new Galois16Mul(selectedMethod);
 	const Galois16MethodInfo& info = gf->info();
 	chunkLen = _chunkLen ? _chunkLen : info.idealChunkSize;
 	alignment = info.alignment;
@@ -656,4 +660,3 @@ void PAR2ProcCPU::processing_finished() {
 		area.src = nullptr;
 	}
 }
-
