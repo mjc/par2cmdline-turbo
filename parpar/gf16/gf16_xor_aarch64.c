@@ -7,6 +7,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 #if defined(__APPLE__) && defined(__aarch64__)
 # include <pthread.h>
@@ -445,6 +446,13 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_add_scaled_imm(uint32_t**
 		write32((*code)++, gf16_xor_aarch64_emit_add_imm(rd, rn, value));
 }
 
+static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_stride_scale(unsigned srcScale, unsigned* scaledStride) {
+	if(srcScale > UINT_MAX / GF16_XOR_AARCH64_STRIDE)
+		return 0;
+	*scaledStride = GF16_XOR_AARCH64_STRIDE * srcScale;
+	return 1;
+}
+
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	const struct gf16_xor_aarch64_scratch* scratch, struct gf16_xor_aarch64_mutscratch* cache, uint16_t coefficient, uint8_t mode
 ) {
@@ -489,6 +497,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	gf16_xor_aarch64_emit_restore_preserved(&code);
 	write32(code++, GF16_XOR_AARCH64_RET);
 	size_t codeBytes = (size_t)((uint8_t*)code - (uint8_t*)codeBuf);
+	ASSUME(codeBytes <= words * sizeof(uint32_t));
 	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, codeBytes)) {
 		cache->singleValid = 0;
 		cache->multiValid = 0;
@@ -506,9 +515,15 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 ) {
 	if(!cache->jitPage)
 		return 0;
+	ASSUME(srcCount <= GF16_XOR_AARCH64_MULTI_REGIONS);
+	if(srcCount > GF16_XOR_AARCH64_MULTI_REGIONS)
+		return 0;
 	if(gf16_xor_aarch64_multi_key_matches(cache, srcCount, coefficients, srcScale))
 		return 1;
 	uint16_t masks[GF16_XOR_AARCH64_MULTI_REGIONS][GF16_XOR_AARCH64_LANES];
+	unsigned scaledStride;
+	if(!gf16_xor_aarch64_stride_scale(srcScale, &scaledStride))
+		return 0;
 	size_t words = GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + 1 + 16 + 16 + 4 + 1;
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		gf16_xor_aarch64_build_masks_with_scratch(scratch, coefficients[srcIndex], masks[srcIndex]);
@@ -516,7 +531,7 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 			words += gf16_xor_aarch64_mask_emit_words(masks[srcIndex][lane], 1);
 	}
-	words += ((GF16_XOR_AARCH64_STRIDE * srcScale + 4094) / 4095);
+	words += ((scaledStride + 4094) / 4095);
 	if(words * sizeof(uint32_t) > cache->jitLen)
 		return 0;
 	uint32_t codeBuf[words];
@@ -537,13 +552,14 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 		write32(code++, gf16_xor_aarch64_emit_strq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
 	write32(code++, gf16_xor_aarch64_emit_add_imm(0, 0, GF16_XOR_AARCH64_STRIDE));
-	gf16_xor_aarch64_emit_add_scaled_imm(&code, 3, 3, GF16_XOR_AARCH64_STRIDE * srcScale);
+	gf16_xor_aarch64_emit_add_scaled_imm(&code, 3, 3, scaledStride);
 	write32(code++, gf16_xor_aarch64_emit_subs_imm(2, 2, GF16_XOR_AARCH64_STRIDE));
 	int32_t branchOffset = (int32_t)(loop - code);
 	write32(code++, gf16_xor_aarch64_emit_b_cond(branchOffset, 1));
 	gf16_xor_aarch64_emit_restore_preserved(&code);
 	write32(code++, GF16_XOR_AARCH64_RET);
 	size_t codeBytes = (size_t)((uint8_t*)code - (uint8_t*)codeBuf);
+	ASSUME(codeBytes <= words * sizeof(uint32_t));
 	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, codeBytes)) {
 		cache->multiValid = 0;
 		return 0;
