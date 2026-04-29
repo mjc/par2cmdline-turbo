@@ -36,6 +36,12 @@ void HasherInput::reset() {
 #ifndef _MD5x2_UPDATEFN_ATTRIB
 # define _MD5x2_UPDATEFN_ATTRIB
 #endif
+#ifndef _FNPROCESS_FULLBLOCK
+# define _FNPROCESS_FULLBLOCK(crc, md5, blockData, fileData) do { \
+		_FNCRC(crc_process_block)(crc, blockData); \
+		_FNMD5x2(md5_update_block_x2)(md5, blockData, fileData); \
+	} while(0)
+#endif
 _MD5x2_UPDATEFN_ATTRIB void HasherInput::update(const void* data, size_t len) {
 	dataLen[HASH2X_BLOCK] += len;
 	dataLen[HASH2X_FILE] += len;
@@ -61,8 +67,7 @@ _MD5x2_UPDATEFN_ATTRIB void HasherInput::update(const void* data, size_t len) {
 				}
 				
 				memcpy(tmp + tmpLen, data_, wanted);
-				_FNCRC(crc_process_block)(crcState, blockData);
-				_FNMD5x2(md5_update_block_x2)(md5State, blockData, tmp);
+				_FNPROCESS_FULLBLOCK(crcState, md5State, blockData, tmp);
 				len -= wanted;
 				data_ += wanted;
 
@@ -77,8 +82,7 @@ _MD5x2_UPDATEFN_ATTRIB void HasherInput::update(const void* data, size_t len) {
 	}
 	
 	while(len >= (unsigned)MD5_BLOCKSIZE+posOffset) {
-		_FNCRC(crc_process_block)(crcState, data_ + posOffset);
-		_FNMD5x2(md5_update_block_x2)(md5State, data_ + posOffset, data_);
+		_FNPROCESS_FULLBLOCK(crcState, md5State, data_ + posOffset, data_);
 		data_ += MD5_BLOCKSIZE;
 		len -= MD5_BLOCKSIZE;
 	}
@@ -133,4 +137,5 @@ void HasherInput::extractFileMD5(MD5Single& outMD5) {
 	}
 }
 #endif
+#undef _FNPROCESS_FULLBLOCK
 #endif

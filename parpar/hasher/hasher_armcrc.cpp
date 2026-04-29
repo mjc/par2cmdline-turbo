@@ -33,6 +33,25 @@ HEDLEY_WARNING("CRC32 acceleration has been disabled due to missing arm_acle.h")
 
 #if defined(__ARM_FEATURE_CRC32) || (defined(_M_ARM64) && !defined(__clang__)) // MSVC doesn't support CRC for ARM32
 # include "crc_arm.h"
+# if defined(__aarch64__) && defined(PARPAR_EXPERIMENTAL_ARMCRC_FUSED_ASM)
+static thread_local uint32_t* md5crc_fused_crc_state = NULL;
+#  define MD5X2_ARM_ASM_FN md5_process_block_x2_armcrc_fused
+#  define MD5X2_FUSED_CRC_STATE md5crc_fused_crc_state
+#  include "md5x2-arm-asm.h"
+#  undef MD5X2_FUSED_CRC_STATE
+#  undef MD5X2_ARM_ASM_FN
+
+static HEDLEY_ALWAYS_INLINE void md5crc_update_block_x2_arm_fused(void* crcState, void* md5State, const void* blockSrc, const void* fileSrc) {
+	uint32_t crc = *(uint32_t*)crcState;
+	const uint8_t* const data[] = {(const uint8_t*)blockSrc, (const uint8_t*)fileSrc};
+	md5crc_fused_crc_state = &crc;
+	md5_process_block_x2_armcrc_fused((uint32_t*)md5State, data, 0);
+	md5crc_fused_crc_state = NULL;
+	*(uint32_t*)crcState = crc;
+}
+#  define _FNPROCESS_FULLBLOCK(crcState, md5State, blockData, fileData) \
+	md5crc_update_block_x2_arm_fused(crcState, md5State, blockData, fileData)
+# endif
 # include "md5x2-scalar.h"
 # include "md5-scalar.h"
 # include "hasher_input_base.h"
