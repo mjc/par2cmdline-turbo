@@ -247,6 +247,100 @@ bool test_muladd_coefficient_one_matches_xor() {
 #endif
 }
 
+bool test_mul_coefficient_one_matches_copy() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  auto srcBytes = make_bytes(2 * kBlockBytes);
+  auto preparedSrc = srcBytes;
+  auto direct = srcBytes;
+  auto jit = srcBytes;
+  auto insitu = srcBytes;
+  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
+
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "_mul coefficient-one mutScratch should allocate")) return false;
+
+  gf16_xor_jit_mul_aarch64(nullptr, direct.data(), preparedSrc.data(), direct.size(), 1, nullptr);
+  gf16_xor_jit_mul_aarch64(nullptr, jit.data(), preparedSrc.data(), jit.size(), 1, mutScratch);
+  gf16_xor_prepare_aarch64(insitu.data(), srcBytes.data(), insitu.size());
+  gf16_xor_jit_mul_aarch64(nullptr, insitu.data(), insitu.data(), insitu.size(), 1, mutScratch);
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+
+  if (!require(direct == preparedSrc, "_mul coefficient one should copy transformed source in direct path")) return false;
+  if (!require(jit == preparedSrc, "_mul coefficient one should copy transformed source in JIT path")) return false;
+  if (!require(insitu == preparedSrc, "in-situ _mul coefficient one should preserve transformed source")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_coefficient_zero_paths() {
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  auto srcBytes = make_bytes(2 * kBlockBytes);
+  auto dstBytes = make_bytes(2 * kBlockBytes);
+  auto preparedSrc = srcBytes;
+  auto mulOut = dstBytes;
+  auto mulAddOut = dstBytes;
+  auto mulAddPfOut = dstBytes;
+  auto multiOut = dstBytes;
+  auto mixedZeroOut = dstBytes;
+  auto mixedNonzeroOut = dstBytes;
+
+  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
+  gf16_xor_prepare_aarch64(mulOut.data(), dstBytes.data(), mulOut.size());
+  gf16_xor_prepare_aarch64(mulAddOut.data(), dstBytes.data(), mulAddOut.size());
+  gf16_xor_prepare_aarch64(mulAddPfOut.data(), dstBytes.data(), mulAddPfOut.size());
+  gf16_xor_prepare_aarch64(multiOut.data(), dstBytes.data(), multiOut.size());
+  gf16_xor_prepare_aarch64(mixedZeroOut.data(), dstBytes.data(), mixedZeroOut.size());
+  gf16_xor_prepare_aarch64(mixedNonzeroOut.data(), dstBytes.data(), mixedNonzeroOut.size());
+
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "coefficient-zero mutScratch should allocate")) return false;
+
+  gf16_xor_jit_mul_aarch64(nullptr, mulOut.data(), preparedSrc.data(), mulOut.size(), 0, mutScratch);
+  for (uint8_t value : mulOut) {
+    if (!require(value == 0, "_mul coefficient zero should clear transformed output")) {
+      gf16_xor_jit_uninit_aarch64(mutScratch);
+      return false;
+    }
+  }
+
+  auto expectedNoOp = mulAddOut;
+  gf16_xor_jit_muladd_aarch64(nullptr, mulAddOut.data(), preparedSrc.data(), mulAddOut.size(), 0, mutScratch);
+  if (!require(mulAddOut == expectedNoOp, "_mul_add coefficient zero should leave transformed destination unchanged")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  expectedNoOp = mulAddPfOut;
+  gf16_xor_jit_muladd_prefetch_aarch64(nullptr, mulAddPfOut.data(), preparedSrc.data(), mulAddPfOut.size(), 0, mutScratch, preparedSrc.data());
+  if (!require(mulAddPfOut == expectedNoOp, "_mul_add_pf coefficient zero should leave transformed destination unchanged")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  const void* srcPtrs[2] = {preparedSrc.data(), preparedSrc.data()};
+  const uint16_t coeffs[2] = {0, 0};
+  expectedNoOp = multiOut;
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiOut.data(), srcPtrs, multiOut.size(), coeffs, mutScratch);
+  if (!require(multiOut == expectedNoOp, "_mul_add_multi zero coefficients should leave transformed destination unchanged")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  const uint16_t mixedCoeffs[2] = {0, 0x2201u};
+  const uint16_t nonzeroCoeffs[1] = {0x2201u};
+  const void* nonzeroSrcPtrs[1] = {preparedSrc.data()};
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, mixedZeroOut.data(), srcPtrs, mixedZeroOut.size(), mixedCoeffs, mutScratch);
+  gf16_xor_jit_muladd_multi_aarch64(nullptr, 1, 0, mixedNonzeroOut.data(), nonzeroSrcPtrs, mixedNonzeroOut.size(), nonzeroCoeffs, nullptr);
+  gf16_xor_jit_uninit_aarch64(mutScratch);
+  if (!require(mixedZeroOut == mixedNonzeroOut, "_mul_add_multi should skip zero coefficients while applying nonzero coefficients")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_runtime_scratch_matches_direct_path() {
 #if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   void* runtimeScratch = gf16_xor_jit_init_aarch64(GF16_POLYNOMIAL, GF16_XOR_JIT_STRAT_NONE);
@@ -1210,6 +1304,8 @@ int main() {
   if (!test_mul_insitu_matches_reference()) return 1;
   if (!test_muladd_matches_reference()) return 1;
   if (!test_muladd_coefficient_one_matches_xor()) return 1;
+  if (!test_mul_coefficient_one_matches_copy()) return 1;
+  if (!test_coefficient_zero_paths()) return 1;
   if (!test_runtime_scratch_matches_direct_path()) return 1;
   if (!test_single_region_mutscratch_matches_direct_path()) return 1;
   if (!test_single_region_jit_reuse_after_multi()) return 1;
