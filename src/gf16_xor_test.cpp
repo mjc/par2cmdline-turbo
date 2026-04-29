@@ -374,6 +374,43 @@ bool test_muladd_matches_reference() {
 #endif
 }
 
+bool test_muladd_coefficient_one_matches_xor() {
+#if defined(__aarch64__)
+  auto srcBytes = make_block();
+  auto dstBytes = make_block();
+  std::reverse(dstBytes.begin(), dstBytes.end());
+
+  std::vector<uint16_t> srcWords(kWords);
+  std::vector<uint16_t> dstWords(kWords);
+  std::memcpy(srcWords.data(), srcBytes.data(), srcBytes.size());
+  std::memcpy(dstWords.data(), dstBytes.data(), dstBytes.size());
+
+  auto preparedSrc = srcBytes;
+  auto preparedDst = dstBytes;
+  auto preparedPfDst = dstBytes;
+  gf16_xor_prepare_aarch64(preparedSrc.data(), srcBytes.data(), preparedSrc.size());
+  gf16_xor_prepare_aarch64(preparedDst.data(), dstBytes.data(), preparedDst.size());
+  gf16_xor_prepare_aarch64(preparedPfDst.data(), dstBytes.data(), preparedPfDst.size());
+
+  Galois16Mul gf(GF16_XOR_JIT_AARCH64);
+  gf.mul_add(preparedDst.data(), preparedSrc.data(), preparedDst.size(), 1, nullptr);
+  gf.mul_add_pf(preparedPfDst.data(), preparedSrc.data(), preparedPfDst.size(), 1, nullptr, preparedSrc.data());
+  gf.finish(preparedDst.data(), preparedDst.size());
+  gf.finish(preparedPfDst.data(), preparedPfDst.size());
+
+  auto* outWords = reinterpret_cast<const uint16_t*>(preparedDst.data());
+  auto* outPfWords = reinterpret_cast<const uint16_t*>(preparedPfDst.data());
+  for (size_t i = 0; i < kWords; i++) {
+    uint16_t expected = static_cast<uint16_t>(dstWords[i] ^ srcWords[i]);
+    if (!require(outWords[i] == expected, "_mul_add coefficient 1 should reduce to XOR/add")) return false;
+    if (!require(outPfWords[i] == expected, "_mul_add_pf coefficient 1 should reduce to XOR/add")) return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_runtime_scratch_matches_direct_path() {
 #if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   void* runtimeScratch = gf16_xor_jit_init_aarch64(GF16_POLYNOMIAL, GF16_XOR_JIT_STRAT_NONE);
@@ -599,7 +636,7 @@ bool test_single_region_jit_reuse_after_multi() {
 }
 
 std::vector<uint16_t> load_words(const std::vector<uint8_t>& bytes) {
-  std::vector<uint16_t> words(kWords);
+  std::vector<uint16_t> words(bytes.size() / sizeof(uint16_t));
   std::memcpy(words.data(), bytes.data(), bytes.size());
   return words;
 }
@@ -743,6 +780,113 @@ bool test_muladd_multi_packpf_matches_reference() {
       return false;
     }
   }
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_muladd_multi_coefficient_one_matches_reference() {
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  auto src0 = make_bytes(3 * kBlockBytes);
+  auto src1 = make_bytes(3 * kBlockBytes);
+  auto dst = make_bytes(3 * kBlockBytes);
+  std::rotate(src0.begin(), src0.begin() + 9, src0.end());
+  std::rotate(src1.begin(), src1.begin() + 21, src1.end());
+
+  auto src0Words = load_words(src0);
+  auto src1Words = load_words(src1);
+  auto dstWords = load_words(dst);
+
+  auto preparedSrc0 = src0;
+  auto preparedSrc1 = src1;
+  gf16_xor_prepare_aarch64(preparedSrc0.data(), src0.data(), preparedSrc0.size());
+  gf16_xor_prepare_aarch64(preparedSrc1.data(), src1.data(), preparedSrc1.size());
+
+  void* mutScratch = gf16_xor_jit_init_mut_aarch64();
+  if (!require(mutScratch != nullptr, "coefficient-one multi mutScratch should allocate")) return false;
+
+  {
+    auto preparedDst = dst;
+    gf16_xor_prepare_aarch64(preparedDst.data(), dst.data(), preparedDst.size());
+    const void* srcPtrs[2] = {preparedSrc0.data(), preparedSrc1.data()};
+    const uint16_t coeffs[2] = {1u, 0x2201u};
+    gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, preparedDst.data(), srcPtrs, preparedDst.size(), coeffs, mutScratch);
+    gf16_xor_finish_aarch64(preparedDst.data(), preparedDst.size());
+    auto* outWords = reinterpret_cast<const uint16_t*>(preparedDst.data());
+    for (size_t i = 0; i < kWords * 3; i++) {
+      uint16_t expected = dstWords[i] ^ src0Words[i] ^ gf16_mul_ref(src1Words[i], coeffs[1]);
+      if (!require(outWords[i] == expected, "_mul_add_multi coefficient 1 should reduce to XOR for that source")) {
+        gf16_xor_jit_uninit_aarch64(mutScratch);
+        return false;
+      }
+    }
+  }
+
+  {
+    std::vector<uint8_t> preparedStride(2 * src0.size());
+    auto preparedDst = dst;
+    gf16_xor_prepare_aarch64(preparedStride.data(), src0.data(), src0.size());
+    gf16_xor_prepare_aarch64(preparedStride.data() + src0.size(), src1.data(), src1.size());
+    gf16_xor_prepare_aarch64(preparedDst.data(), dst.data(), preparedDst.size());
+    const uint16_t coeffs[2] = {1u, 0x2201u};
+    gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, src0.size(), preparedDst.data(), preparedStride.data(), preparedDst.size(), coeffs, mutScratch, preparedStride.data());
+    gf16_xor_finish_aarch64(preparedDst.data(), preparedDst.size());
+    auto* outWords = reinterpret_cast<const uint16_t*>(preparedDst.data());
+    for (size_t i = 0; i < kWords * 3; i++) {
+      uint16_t expected = dstWords[i] ^ src0Words[i] ^ gf16_mul_ref(src1Words[i], coeffs[1]);
+      if (!require(outWords[i] == expected, "_mul_add_multi_stridepf coefficient 1 should reduce to XOR for that source")) {
+        gf16_xor_jit_uninit_aarch64(mutScratch);
+        return false;
+      }
+    }
+  }
+
+  {
+    std::vector<uint8_t> packed(2 * src0.size());
+    for (size_t block = 0; block < src0.size(); block += kBlockBytes) {
+      size_t packedOffset = (block / kBlockBytes) * 2 * kBlockBytes;
+      gf16_xor_prepare_aarch64(packed.data() + packedOffset, src0.data() + block, kBlockBytes);
+      gf16_xor_prepare_aarch64(packed.data() + packedOffset + kBlockBytes, src1.data() + block, kBlockBytes);
+    }
+    auto preparedDst = dst;
+    gf16_xor_prepare_aarch64(preparedDst.data(), dst.data(), preparedDst.size());
+    const uint16_t coeffs[2] = {1u, 0x2201u};
+    gf16_xor_jit_muladd_multi_packed_aarch64(nullptr, 2, 2, preparedDst.data(), packed.data(), preparedDst.size(), coeffs, mutScratch);
+    gf16_xor_finish_aarch64(preparedDst.data(), preparedDst.size());
+    auto* outWords = reinterpret_cast<const uint16_t*>(preparedDst.data());
+    for (size_t i = 0; i < kWords * 3; i++) {
+      uint16_t expected = dstWords[i] ^ src0Words[i] ^ gf16_mul_ref(src1Words[i], coeffs[1]);
+      if (!require(outWords[i] == expected, "_mul_add_multi_packed coefficient 1 should reduce to XOR for that source")) {
+        gf16_xor_jit_uninit_aarch64(mutScratch);
+        return false;
+      }
+    }
+  }
+
+  {
+    std::vector<uint8_t> packed(2 * src0.size());
+    for (size_t block = 0; block < src0.size(); block += kBlockBytes) {
+      size_t packedOffset = (block / kBlockBytes) * 2 * kBlockBytes;
+      gf16_xor_prepare_aarch64(packed.data() + packedOffset, src0.data() + block, kBlockBytes);
+      gf16_xor_prepare_aarch64(packed.data() + packedOffset + kBlockBytes, src1.data() + block, kBlockBytes);
+    }
+    auto preparedDst = dst;
+    gf16_xor_prepare_aarch64(preparedDst.data(), dst.data(), preparedDst.size());
+    const uint16_t coeffs[2] = {1u, 0x2201u};
+    gf16_xor_jit_muladd_multi_packpf_aarch64(nullptr, 2, 2, preparedDst.data(), packed.data(), preparedDst.size(), coeffs, mutScratch, packed.data(), preparedDst.data());
+    gf16_xor_finish_aarch64(preparedDst.data(), preparedDst.size());
+    auto* outWords = reinterpret_cast<const uint16_t*>(preparedDst.data());
+    for (size_t i = 0; i < kWords * 3; i++) {
+      uint16_t expected = dstWords[i] ^ src0Words[i] ^ gf16_mul_ref(src1Words[i], coeffs[1]);
+      if (!require(outWords[i] == expected, "_mul_add_multi_packpf coefficient 1 should reduce to XOR for that source")) {
+        gf16_xor_jit_uninit_aarch64(mutScratch);
+        return false;
+      }
+    }
+  }
+
+  gf16_xor_jit_uninit_aarch64(mutScratch);
   return true;
 #else
   return true;
@@ -1345,11 +1489,13 @@ int main() {
   if (!test_mul_matches_reference()) return 1;
   if (!test_mul_insitu_matches_reference()) return 1;
   if (!test_muladd_matches_reference()) return 1;
+  if (!test_muladd_coefficient_one_matches_xor()) return 1;
   if (!test_runtime_scratch_matches_direct_path()) return 1;
   if (!test_single_region_mutscratch_matches_interpreter()) return 1;
   if (!test_single_region_cached_coefficient_reuse()) return 1;
   if (!test_single_region_jit_reuse_after_multi()) return 1;
   if (!test_muladd_multi_matches_reference()) return 1;
+  if (!test_muladd_multi_coefficient_one_matches_reference()) return 1;
   if (!test_muladd_multi_stridepf_matches_reference()) return 1;
   if (!test_muladd_multi_packed_matches_reference()) return 1;
   if (!test_muladd_multi_packpf_matches_reference()) return 1;

@@ -1117,15 +1117,32 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 	if(doPrefetch && _pf)
 		__builtin_prefetch(_pf, 1, 2);
 
+	unsigned addIndices[18];
+	unsigned addCount = 0;
 	uint16_t activeCoefficients[18];
 	unsigned activeIndices[18];
 	unsigned activeCount = 0;
 	for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		if(!coefficients[srcIndex])
 			continue;
+		if(coefficients[srcIndex] == 1) {
+			addIndices[addCount++] = (unsigned)srcIndex;
+			continue;
+		}
 		activeCoefficients[activeCount] = coefficients[srcIndex];
 		activeIndices[activeCount] = (unsigned)srcIndex;
 		activeCount++;
+	}
+
+	if(addCount) {
+		for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
+			uint8_t* dst = _dst + ptr;
+			for(unsigned addIndex=0; addIndex<addCount; addIndex++) {
+				const uint8_t* src = srcList[addIndices[addIndex]] + ptr*srcScale;
+				for(unsigned i=0; i<GF16_XOR_AARCH64_STRIDE; i++)
+					dst[i] ^= src[i];
+			}
+		}
 	}
 
 	if(gf16_xor_aarch64_tls_mutScratch && activeCount) {
