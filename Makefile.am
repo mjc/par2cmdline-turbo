@@ -332,9 +332,9 @@ AM_CPPFLAGS = -Wall -DNDEBUG -DPARPAR_ENABLE_HASHER_MD5CRC -DPARPAR_INVERT_SUPPO
 AM_CXXFLAGS = -std=c++14 $(PTHREAD_CFLAGS)
 
 EXTRA_DIST = ROADMAP \
-			 man/par2.1 \
-			 automake.sh \
-			 tests/flatdata.tar.gz \
+				 man/par2.1 \
+				 automake.sh \
+				 tests/flatdata.tar.gz \
 			 tests/flatdata-par1files.tar.gz \
 			 tests/flatdata-par2files.tar.gz \
 			 tests/subdirdata.tar.gz \
