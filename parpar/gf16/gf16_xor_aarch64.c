@@ -33,6 +33,7 @@ static uint64_t gf16_xor_aarch64_jit_multi_calls = 0;
 #define GF16_XOR_AARCH64_RET 0xD65F03C0u
 #define GF16_XOR_AARCH64_SAVE_RESTORE_WORDS 18
 #define GF16_XOR_AARCH64_MULTI_REGIONS 8
+#define GF16_XOR_AARCH64_PACKED_INTERLEAVE 18
 #define GF16_XOR_AARCH64_MODE_SET 1
 #define GF16_XOR_AARCH64_MODE_APPLY 2
 
@@ -48,6 +49,7 @@ struct gf16_xor_aarch64_mutscratch {
 	uint8_t singleValid;
 	uint8_t multiValid;
 	uint8_t multiSrcCount;
+	uint8_t multiMode;
 	unsigned multiSrcScale;
 	void* jitPage;
 	size_t jitLen;
@@ -349,10 +351,10 @@ typedef void (*gf16_xor_aarch64_jit_multi_fn)(void *HEDLEY_RESTRICT dst, const v
 typedef void (*gf16_xor_aarch64_jit_single_fn)(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len);
 
 static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_multi_key_eq(
-	unsigned storedSrcCount, unsigned storedSrcScale, const uint16_t* storedCoefficients,
-	unsigned srcCount, const uint16_t* coefficients, unsigned srcScale
+	unsigned storedSrcCount, unsigned storedSrcScale, uint8_t storedMode, const uint16_t* storedCoefficients,
+	unsigned srcCount, const uint16_t* coefficients, unsigned srcScale, uint8_t mode
 ) {
-	if(storedSrcCount != srcCount || storedSrcScale != srcScale)
+	if(storedSrcCount != srcCount || storedSrcScale != srcScale || storedMode != mode)
 		return 0;
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		if(storedCoefficients[srcIndex] != coefficients[srcIndex])
@@ -363,11 +365,11 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_multi_key_eq(
 
 static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_multi_key_matches(
 	const struct gf16_xor_aarch64_mutscratch* cache, unsigned srcCount,
-	const uint16_t* coefficients, unsigned srcScale
+	const uint16_t* coefficients, unsigned srcScale, uint8_t mode
 ) {
 	if(!cache->multiValid)
 		return 0;
-	return gf16_xor_aarch64_multi_key_eq(cache->multiSrcCount, cache->multiSrcScale, cache->multiCoefficients, srcCount, coefficients, srcScale);
+	return gf16_xor_aarch64_multi_key_eq(cache->multiSrcCount, cache->multiSrcScale, cache->multiMode, cache->multiCoefficients, srcCount, coefficients, srcScale, mode);
 }
 
 
@@ -419,6 +421,19 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_masks_multi_apply(
 	gf16_xor_aarch64_vec regs[GF16_XOR_AARCH64_LANES];
 	for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 		regs[lane] = gf16_xor_aarch64_load_lane(dst, lane);
+	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
+		for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+			gf16_xor_aarch64_apply_mask_to_reg(&regs[lane], masks[srcIndex][lane], srcList[srcIndex]);
+	}
+	gf16_xor_aarch64_store_regs(dst, regs);
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_masks_multi_set(
+	unsigned srcCount, const uint16_t masks[][GF16_XOR_AARCH64_LANES], uint8_t* dst, const uint8_t* const* srcList
+) {
+	gf16_xor_aarch64_vec regs[GF16_XOR_AARCH64_LANES];
+	for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+		regs[lane].lo = regs[lane].hi = 0;
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		for(uint8_t lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 			gf16_xor_aarch64_apply_mask_to_reg(&regs[lane], masks[srcIndex][lane], srcList[srcIndex]);
@@ -664,14 +679,14 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 
 static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	const struct gf16_xor_aarch64_scratch* scratch, struct gf16_xor_aarch64_mutscratch* cache,
-	unsigned srcCount, const uint16_t* coefficients, unsigned srcScale
+	unsigned srcCount, const uint16_t* coefficients, unsigned srcScale, uint8_t mode
 ) {
 	if(!cache->jitPage)
 		return 0;
 	ASSUME(srcCount <= GF16_XOR_AARCH64_MULTI_REGIONS);
 	if(srcCount > GF16_XOR_AARCH64_MULTI_REGIONS)
 		return 0;
-	if(gf16_xor_aarch64_multi_key_matches(cache, srcCount, coefficients, srcScale))
+	if(gf16_xor_aarch64_multi_key_matches(cache, srcCount, coefficients, srcScale, mode))
 		return 1;
 	uint16_t masks[GF16_XOR_AARCH64_MULTI_REGIONS][GF16_XOR_AARCH64_LANES];
 	unsigned scaledStride;
@@ -692,8 +707,13 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	gf16_xor_aarch64_emit_save_preserved(&code);
 	write32(code++, gf16_xor_aarch64_emit_movz(3, 0, 0));
 	uint32_t* loop = code;
-	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
-		write32(code++, gf16_xor_aarch64_emit_ldrq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
+	if(mode == GF16_XOR_AARCH64_MODE_APPLY) {
+		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+			write32(code++, gf16_xor_aarch64_emit_ldrq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
+	} else {
+		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
+			write32(code++, gf16_xor_aarch64_emit_eor16b(lane, lane, lane));
+	}
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		write32(code++, gf16_xor_aarch64_emit_ldr64(9, 1, srcIndex * sizeof(void*)));
 		write32(code++, gf16_xor_aarch64_emit_add_reg(9, 9, 3));
@@ -722,6 +742,7 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	cache->singleValid = 0;
 	cache->multiValid = 1;
 	cache->multiSrcCount = (uint8_t)srcCount;
+	cache->multiMode = mode;
 	cache->multiSrcScale = srcScale;
 	memcpy(cache->multiCoefficients, coefficients, srcCount * sizeof(uint16_t));
 	return 1;
@@ -921,7 +942,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 	for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		if(!coefficients[srcIndex])
 			continue;
-		if(coefficients[srcIndex] == 1) {
+		if(srcScale == 1 && coefficients[srcIndex] == 1) {
 			addIndices[addCount++] = (unsigned)srcIndex;
 			continue;
 		}
@@ -953,7 +974,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 				unsigned chunkCount = activeCount - activeIndex;
 				if(chunkCount > GF16_XOR_AARCH64_MULTI_REGIONS)
 					chunkCount = GF16_XOR_AARCH64_MULTI_REGIONS;
-				if(!gf16_xor_aarch64_write_multi_jit(depScratch, cache, chunkCount, activeCoefficients + activeIndex, srcScale))
+				if(!gf16_xor_aarch64_write_multi_jit(depScratch, cache, chunkCount, activeCoefficients + activeIndex, srcScale, GF16_XOR_AARCH64_MODE_APPLY))
 					break;
 				const uint8_t* baseSrcList[GF16_XOR_AARCH64_MULTI_REGIONS];
 				for(unsigned chunkIndex=0; chunkIndex<chunkCount; chunkIndex++) {
@@ -996,6 +1017,113 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_x_aarch64(
 			blockSrcList[srcIndex] = srcList[activeIndices[srcIndex]] + ptr*srcScale;
 		if(activeCount > fallbackStart)
 			gf16_xor_aarch64_execute_masks_multi_apply(activeCount - fallbackStart, activeMasks + fallbackStart, dst, blockSrcList + fallbackStart);
+		else {
+			(void)scratch;
+		}
+	}
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_muladd_setfirst_x_aarch64(
+	const void *HEDLEY_RESTRICT scratch, uint8_t *HEDLEY_RESTRICT _dst, const unsigned srcScale,
+	GF16_MULADD_MULTI_SRCLIST, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients,
+	const int doPrefetch, const char* _pf
+) {
+	const struct gf16_xor_aarch64_scratch* depScratch = (const struct gf16_xor_aarch64_scratch*)scratch;
+	GF16_MULADD_MULTI_SRC_UNUSED(18);
+	const uint8_t* srcList[18] = {
+		_src1, _src2, _src3, _src4, _src5, _src6, _src7, _src8, _src9,
+		_src10, _src11, _src12, _src13, _src14, _src15, _src16, _src17, _src18
+	};
+	
+	if(doPrefetch && _pf)
+		__builtin_prefetch(_pf, 1, 2);
+	
+	uint16_t activeCoefficients[18];
+	unsigned activeIndices[18];
+	unsigned activeCount = 0;
+	unsigned fallbackStart = 0;
+	for(int srcIndex=0; srcIndex<srcCount; srcIndex++) {
+		if(!coefficients[srcIndex])
+			continue;
+		activeCoefficients[activeCount] = coefficients[srcIndex];
+		activeIndices[activeCount] = (unsigned)srcIndex;
+		activeCount++;
+	}
+	
+	if(!activeCount) {
+		memset(_dst - len, 0, len);
+		return;
+	}
+	
+	if(gf16_xor_aarch64_tls_mutScratch && activeCount) {
+		struct gf16_xor_aarch64_mutscratch* cache = (struct gf16_xor_aarch64_mutscratch*)gf16_xor_aarch64_tls_mutScratch;
+		if(cache->jitPage) {
+			uint8_t* dstBase = _dst - len;
+			unsigned activeIndex = 0;
+			for(; activeIndex<activeCount; activeIndex += GF16_XOR_AARCH64_MULTI_REGIONS) {
+				unsigned chunkCount = activeCount - activeIndex;
+				if(chunkCount > GF16_XOR_AARCH64_MULTI_REGIONS)
+					chunkCount = GF16_XOR_AARCH64_MULTI_REGIONS;
+				uint8_t chunkMode = activeIndex == 0 ? GF16_XOR_AARCH64_MODE_SET : GF16_XOR_AARCH64_MODE_APPLY;
+				if(!gf16_xor_aarch64_write_multi_jit(depScratch, cache, chunkCount, activeCoefficients + activeIndex, srcScale, chunkMode))
+					break;
+				const uint8_t* baseSrcList[GF16_XOR_AARCH64_MULTI_REGIONS];
+				for(unsigned chunkIndex=0; chunkIndex<chunkCount; chunkIndex++) {
+					unsigned srcIndex = activeIndices[activeIndex + chunkIndex];
+					baseSrcList[chunkIndex] = srcList[srcIndex] - len*srcScale;
+				}
+				gf16_xor_aarch64_jit_multi_calls++;
+				((gf16_xor_aarch64_jit_multi_fn)cache->jitPage)(dstBase, baseSrcList, len);
+			}
+			if(activeIndex == activeCount) {
+				cache->singleValid = 0;
+				return;
+			}
+			fallbackStart = activeIndex;
+		}
+		if(srcScale == 1) {
+			uint8_t* dstBase = _dst - len;
+			unsigned activeIndex = fallbackStart;
+			if(activeIndex == 0 && activeIndex < activeCount) {
+				gf16_xor_jit_mul_aarch64(
+					scratch,
+					dstBase,
+					srcList[activeIndices[activeIndex]] - len,
+					len,
+					activeCoefficients[activeIndex],
+					gf16_xor_aarch64_tls_mutScratch
+				);
+				activeIndex++;
+			}
+			for(; activeIndex<activeCount; activeIndex++) {
+				gf16_xor_jit_muladd_aarch64(
+					scratch,
+					dstBase,
+					srcList[activeIndices[activeIndex]] - len,
+					len,
+					activeCoefficients[activeIndex],
+					gf16_xor_aarch64_tls_mutScratch
+				);
+			}
+			return;
+		}
+	}
+	
+	uint16_t activeMasks[18][GF16_XOR_AARCH64_LANES];
+	for(unsigned activeIndex=fallbackStart; activeIndex<activeCount; activeIndex++)
+		gf16_xor_aarch64_build_masks_with_scratch(depScratch, activeCoefficients[activeIndex], activeMasks[activeIndex]);
+	
+	for(intptr_t ptr = -(intptr_t)len; ptr; ptr += GF16_XOR_AARCH64_STRIDE) {
+		uint8_t* dst = _dst + ptr;
+		const uint8_t* blockSrcList[18];
+		for(unsigned srcIndex=fallbackStart; srcIndex<activeCount; srcIndex++)
+			blockSrcList[srcIndex] = srcList[activeIndices[srcIndex]] + ptr*srcScale;
+		if(activeCount > fallbackStart) {
+			if(fallbackStart == 0)
+				gf16_xor_aarch64_execute_masks_multi_set(activeCount - fallbackStart, activeMasks + fallbackStart, dst, blockSrcList + fallbackStart);
+			else
+				gf16_xor_aarch64_execute_masks_multi_apply(activeCount - fallbackStart, activeMasks + fallbackStart, dst, blockSrcList + fallbackStart);
+		}
 		else {
 			(void)scratch;
 		}
@@ -1088,6 +1216,20 @@ void gf16_xor_jit_muladd_multi_stridepf_aarch64(const void *HEDLEY_RESTRICT scra
 	gf16_muladd_multi_stridepf(scratch, &gf16_xor_muladd_x_aarch64, 18, regions, srcStride, dst, src, len, coefficients, 0, prefetch);
 	gf16_xor_aarch64_tls_mutScratch = savedMutScratch;
 }
+
+void gf16_xor_jit_muladd_multi_first_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned regions, size_t offset, void *HEDLEY_RESTRICT dst, const void* const*HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) {
+	void* savedMutScratch = gf16_xor_aarch64_tls_mutScratch;
+	gf16_xor_aarch64_tls_mutScratch = mutScratch;
+	gf16_muladd_multi(scratch, &gf16_xor_muladd_setfirst_x_aarch64, 18, regions, offset, dst, src, len, coefficients);
+	gf16_xor_aarch64_tls_mutScratch = savedMutScratch;
+}
+
+void gf16_xor_jit_muladd_multi_stridepf_first_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned regions, size_t srcStride, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetch) {
+	void* savedMutScratch = gf16_xor_aarch64_tls_mutScratch;
+	gf16_xor_aarch64_tls_mutScratch = mutScratch;
+	gf16_muladd_multi_stridepf(scratch, &gf16_xor_muladd_setfirst_x_aarch64, 18, regions, srcStride, dst, src, len, coefficients, 0, prefetch);
+	gf16_xor_aarch64_tls_mutScratch = savedMutScratch;
+}
 #endif
 
 void gf16_xor_jit_muladd_multi_packed_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) {
@@ -1104,12 +1246,22 @@ void gf16_xor_jit_muladd_multi_packpf_aarch64(const void *HEDLEY_RESTRICT scratc
 	gf16_xor_aarch64_tls_mutScratch = savedMutScratch;
 }
 
+void gf16_xor_jit_muladd_multi_packed_first_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) {
+	memset(dst, 0, len);
+	gf16_xor_jit_muladd_multi_packed_aarch64(scratch, packedRegions, regions, dst, src, len, coefficients, mutScratch);
+}
+
+void gf16_xor_jit_muladd_multi_packpf_first_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetchIn, const void* HEDLEY_RESTRICT prefetchOut) {
+	memset(dst, 0, len);
+	gf16_xor_jit_muladd_multi_packpf_aarch64(scratch, packedRegions, regions, dst, src, len, coefficients, mutScratch, prefetchIn, prefetchOut);
+}
+
 void gf16_xor_prepare_packed_cksum_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen) {
 	ALIGN_TO(16, uint8_t checksum[sizeof(uint8x16_t)]) = {0};
 	gf16_prepare_packed(
 		dst, src, srcLen, sliceLen, GF16_XOR_AARCH64_STRIDE,
 		&gf16_xor_prepare_block_aarch64, &gf16_xor_prepare_blocku_aarch64,
-		inputPackSize, inputNum, chunkLen, 1,
+		inputPackSize, inputNum, chunkLen, GF16_XOR_AARCH64_PACKED_INTERLEAVE,
 		0, srcLen,
 		checksum, &gf16_checksum_block_neon, &gf16_checksum_blocku_neon, &gf16_checksum_exp_neon, &gf16_xor_checksum_prepare_aarch64
 	);
@@ -1117,7 +1269,7 @@ void gf16_xor_prepare_packed_cksum_aarch64(void *HEDLEY_RESTRICT dst, const void
 
 void gf16_xor_prepare_partial_packsum_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen, size_t partOffset, size_t partLen) {
 	ALIGN_TO(16, uint8_t checksum[sizeof(uint8x16_t)]);
-	void* dstChecksum = gf16_checksum_ptr(dst, sliceLen, GF16_XOR_AARCH64_STRIDE, inputPackSize, inputNum, chunkLen, 1);
+	void* dstChecksum = gf16_checksum_ptr(dst, sliceLen, GF16_XOR_AARCH64_STRIDE, inputPackSize, inputNum, chunkLen, GF16_XOR_AARCH64_PACKED_INTERLEAVE);
 	if(partOffset == 0)
 		memset(checksum, 0, sizeof(checksum));
 	else
@@ -1125,7 +1277,7 @@ void gf16_xor_prepare_partial_packsum_aarch64(void *HEDLEY_RESTRICT dst, const v
 	gf16_prepare_packed(
 		dst, src, srcLen, sliceLen, GF16_XOR_AARCH64_STRIDE,
 		&gf16_xor_prepare_block_aarch64, &gf16_xor_prepare_blocku_aarch64,
-		inputPackSize, inputNum, chunkLen, 1,
+		inputPackSize, inputNum, chunkLen, GF16_XOR_AARCH64_PACKED_INTERLEAVE,
 		partOffset, partLen,
 		checksum, &gf16_checksum_block_neon, &gf16_checksum_blocku_neon, &gf16_checksum_exp_neon, &gf16_xor_checksum_prepare_aarch64
 	);
@@ -1137,7 +1289,7 @@ void gf16_xor_prepare_packed_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDL
 	gf16_prepare_packed(
 		dst, src, srcLen, sliceLen, GF16_XOR_AARCH64_STRIDE,
 		&gf16_xor_prepare_block_aarch64, &gf16_xor_prepare_blocku_aarch64,
-		inputPackSize, inputNum, chunkLen, 1,
+		inputPackSize, inputNum, chunkLen, GF16_XOR_AARCH64_PACKED_INTERLEAVE,
 		0, srcLen,
 		NULL, NULL, NULL, NULL, NULL
 	);
@@ -1235,7 +1387,14 @@ finish_done:
 }
 
 int gf16_xor_finish_packed_cksum_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen) {
-	return gf16_xor_finish_packed_cksum_internal_aarch64(dst, (void*)src, sliceLen, numOutputs, outputNum, chunkLen, 0, sliceLen);
+	return gf16_finish_packed(
+		dst, (void*)src, sliceLen, GF16_XOR_AARCH64_STRIDE,
+		&gf16_xor_finish_copy_block_aarch64, &gf16_xor_finish_copy_blocku_aarch64,
+		numOutputs, outputNum, chunkLen, 1,
+		0, sliceLen,
+		&gf16_checksum_block_neon, &gf16_checksum_blocku_neon, &gf16_checksum_exp_neon, &gf16_xor_finish_block_aarch64,
+		sizeof(uint8x16_t)
+	);
 }
 
 int gf16_xor_finish_partial_packsum_aarch64(void *HEDLEY_RESTRICT dst, void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen, size_t partOffset, size_t partLen) {

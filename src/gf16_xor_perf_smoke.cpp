@@ -270,7 +270,7 @@ uint64_t run_scenario_hash(
         }
       }
       if (scenario.kind != ScenarioKind::Mul)
-        gf.prepare(work.data(), dst.data(), chunkLenBytes);
+        std::fill(work.begin(), work.end(), 0);
     };
 
     if (phase == Phase::Prepare) {
@@ -294,18 +294,18 @@ uint64_t run_scenario_hash(
       if (scenario.kind == ScenarioKind::Mul) {
         gf.mul(work.data(), preparedSrcs[0].data(), len, scenario.coefficients[0], mutScratch);
       } else if (scenario.kind == ScenarioKind::MulAdd) {
-        gf.mul_add(work.data(), preparedSrcs[0].data(), len, scenario.coefficients[0], mutScratch);
+        gf.mul_add_first(work.data(), preparedSrcs[0].data(), len, scenario.coefficients[0], mutScratch);
       } else if (scenario.kind == ScenarioKind::Multi) {
         const void* srcPtrs[18];
         for (unsigned i = 0; i < scenario.regions; i++)
           srcPtrs[i] = preparedSrcs[i].data();
-        gf.mul_add_multi(scenario.regions, 0, work.data(), srcPtrs, len, scenario.coefficients, mutScratch);
+        gf.mul_add_multi_first(scenario.regions, 0, work.data(), srcPtrs, len, scenario.coefficients, mutScratch);
       } else if (scenario.kind == ScenarioKind::MultiStride) {
-        gf.mul_add_multi_stridepf(scenario.regions, len, work.data(), strideSrc.data(), len, scenario.coefficients, mutScratch, strideSrc.data());
+        gf.mul_add_multi_stridepf_first(scenario.regions, len, work.data(), strideSrc.data(), len, scenario.coefficients, mutScratch, strideSrc.data());
       } else if (scenario.kind == ScenarioKind::MultiPacked) {
-        gf.mul_add_multi_packed(scenario.regions, scenario.regions, work.data(), packedSrc.data(), len, scenario.coefficients, mutScratch);
+        gf.mul_add_multi_packed_first(scenario.regions, scenario.regions, work.data(), packedSrc.data(), len, scenario.coefficients, mutScratch);
       } else if (scenario.kind == ScenarioKind::MultiPackPf) {
-        gf.mul_add_multi_packpf(scenario.regions, scenario.regions, work.data(), packedSrc.data(), len, scenario.coefficients, mutScratch, packedSrc.data(), work.data());
+        gf.mul_add_multi_packpf_first(scenario.regions, scenario.regions, work.data(), packedSrc.data(), len, scenario.coefficients, mutScratch, packedSrc.data(), work.data());
       }
     };
 

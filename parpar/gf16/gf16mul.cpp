@@ -1402,6 +1402,8 @@ void Galois16Mul::setupMethod(Galois16Methods _method) {
 			_mul_add_pf = &gf16_xor_jit_muladd_prefetch_aarch64;
 			SET_FOR_INVERT(_mul_add_multi, gf16_xor_jit_muladd_multi_aarch64);
 			SET_FOR_INVERT(_mul_add_multi_stridepf, gf16_xor_jit_muladd_multi_stridepf_aarch64);
+			SET_FOR_INVERT(_mul_add_multi_first, gf16_xor_jit_muladd_multi_first_aarch64);
+			SET_FOR_INVERT(_mul_add_multi_stridepf_first, gf16_xor_jit_muladd_multi_stridepf_first_aarch64);
 			_mul_add_multi_packed = &gf16_xor_jit_muladd_multi_packed_aarch64;
 			_mul_add_multi_packpf = &gf16_xor_jit_muladd_multi_packpf_aarch64;
 			SET_FOR_INVERT(prepare, gf16_xor_prepare_aarch64);
@@ -1492,9 +1494,13 @@ Galois16Mul::Galois16Mul(Galois16Methods method) {
 #ifdef PARPAR_INVERT_SUPPORT
 	_mul_add_multi = NULL;
 	_mul_add_multi_stridepf = NULL;
+	_mul_add_multi_first = NULL;
+	_mul_add_multi_stridepf_first = NULL;
 #endif
 	_mul_add_multi_packed = NULL;
 	_mul_add_multi_packpf = NULL;
+	_mul_add_multi_packed_first = NULL;
+	_mul_add_multi_packpf_first = NULL;
 #ifdef PARPAR_OPENCL_SUPPORT
 	copy_cksum = &gf16_cksum_copy_generic;
 	copy_cksum_check = &gf16_cksum_copy_check_generic;
@@ -1542,9 +1548,13 @@ void Galois16Mul::move(Galois16Mul& other) {
 	_mul = other._mul;
 	_mul_add_multi = other._mul_add_multi;
 	_mul_add_multi_stridepf = other._mul_add_multi_stridepf;
+	_mul_add_multi_first = other._mul_add_multi_first;
+	_mul_add_multi_stridepf_first = other._mul_add_multi_stridepf_first;
 #endif
 	_mul_add_multi_packed = other._mul_add_multi_packed;
 	_mul_add_multi_packpf = other._mul_add_multi_packpf;
+	_mul_add_multi_packed_first = other._mul_add_multi_packed_first;
+	_mul_add_multi_packpf_first = other._mul_add_multi_packpf_first;
 #ifdef PARPAR_POW_SUPPORT
 	_pow = other._pow;
 	_pow_add = other._pow_add;

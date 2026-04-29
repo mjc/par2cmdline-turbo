@@ -138,9 +138,13 @@ private:
 	Galois16MulFunc _mul;
 	Galois16MulMultiFunc _mul_add_multi;
 	Galois16MulStridePfFunc _mul_add_multi_stridepf;
+	Galois16MulMultiFunc _mul_add_multi_first;
+	Galois16MulStridePfFunc _mul_add_multi_stridepf_first;
 #endif
 	Galois16MulPackedFunc _mul_add_multi_packed;
 	Galois16MulPackPfFunc _mul_add_multi_packpf;
+	Galois16MulPackedFunc _mul_add_multi_packed_first;
+	Galois16MulPackPfFunc _mul_add_multi_packpf_first;
 	
 	static void _prepare_none(void* dst, const void* src, size_t srcLen) {
 		if(dst != src)
@@ -276,6 +280,12 @@ public:
 		}
 		_mul_add(scratch, dst, src, len, coefficient, mutScratch);
 	}
+	inline void mul_add_first(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) const {
+		assert(isMultipleOfStride(len));
+		assert(len > 0);
+		
+		mul(dst, src, len, coefficient, mutScratch);
+	}
 	
 	inline void mul_add_pf(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch, const void *HEDLEY_RESTRICT prefetch) const {
 		assert(isMultipleOfStride(len));
@@ -354,6 +364,19 @@ public:
 			}
 		}
 	}
+	inline void mul_add_multi_first(unsigned regions, size_t offset, void *HEDLEY_RESTRICT dst, const void* const*HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) const {
+		assert(isMultipleOfStride(len));
+		assert(len > 0);
+		assert(regions > 0);
+		
+		if(_mul_add_multi_first) {
+			_mul_add_multi_first(scratch, regions, offset, dst, src, len, coefficients, mutScratch);
+			return;
+		}
+		
+		memset((uint8_t*)dst + offset, 0, len);
+		mul_add_multi(regions, offset, dst, src, len, coefficients, mutScratch);
+	}
 	
 	inline void mul_add_multi_stridepf(unsigned regions, size_t srcStride, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetch) const {
 		assert(isMultipleOfStride(len));
@@ -393,6 +416,20 @@ public:
 			_mul_add(scratch, dst, (const uint8_t*)src+region*srcStride, len, coefficients[region], mutScratch);
 		}
 	}
+	inline void mul_add_multi_stridepf_first(unsigned regions, size_t srcStride, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetch) const {
+		assert(isMultipleOfStride(len));
+		assert(len > 0);
+		assert(srcStride > 0);
+		assert(regions > 0);
+		
+		if(_mul_add_multi_stridepf_first) {
+			_mul_add_multi_stridepf_first(scratch, regions, srcStride, dst, src, len, coefficients, mutScratch, prefetch);
+			return;
+		}
+		
+		memset(dst, 0, len);
+		mul_add_multi_stridepf(regions, srcStride, dst, src, len, coefficients, mutScratch, prefetch);
+	}
 #endif
 	
 	inline void mul_add_multi_packed(unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) const {
@@ -413,6 +450,19 @@ public:
 				_mul_add(scratch, dst, (uint8_t*)src + region*len, len, coefficients[region], mutScratch);
 			}
 		}
+	}
+	inline void mul_add_multi_packed_first(unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) const {
+		assert(isMultipleOfStride(len));
+		assert(len > 0);
+		assert(regions > 0);
+		
+		if(_mul_add_multi_packed_first) {
+			_mul_add_multi_packed_first(scratch, packedRegions, regions, dst, src, len, coefficients, mutScratch);
+			return;
+		}
+		
+		memset(dst, 0, len);
+		mul_add_multi_packed(packedRegions, regions, dst, src, len, coefficients, mutScratch);
 	}
 	
 	inline void mul_add_multi_packpf(unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetchIn, const void* HEDLEY_RESTRICT prefetchOut) const {
@@ -475,6 +525,19 @@ public:
 				_mul_add(scratch, dst, (uint8_t*)src + region*len, len, coefficients[region], mutScratch);
 			}
 		}
+	}
+	inline void mul_add_multi_packpf_first(unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetchIn, const void* HEDLEY_RESTRICT prefetchOut) const {
+		assert(isMultipleOfStride(len));
+		assert(len > 0);
+		assert(regions > 0);
+		
+		if(_mul_add_multi_packpf_first) {
+			_mul_add_multi_packpf_first(scratch, packedRegions, regions, dst, src, len, coefficients, mutScratch, prefetchIn, prefetchOut);
+			return;
+		}
+		
+		memset(dst, 0, len);
+		mul_add_multi_packpf(packedRegions, regions, dst, src, len, coefficients, mutScratch, prefetchIn, prefetchOut);
 	}
 	
 };
