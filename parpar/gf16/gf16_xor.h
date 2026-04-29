@@ -1,5 +1,11 @@
 
 #include "../src/hedley.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define FUNCS(v) \
 	void* gf16_xor_jit_init_##v(int polynomial, int jitOptStrat); \
@@ -15,6 +21,7 @@
 FUNCS(sse2);
 FUNCS(avx2);
 FUNCS(avx512);
+FUNCS(aarch64);
 
 #undef FUNCS
 
@@ -26,6 +33,7 @@ FUNCS(avx512);
 FUNCS(sse2);
 FUNCS(avx2);
 FUNCS(avx512);
+FUNCS(aarch64);
 #undef FUNCS
 #endif
 
@@ -36,12 +44,17 @@ FUNCS(avx512);
 FUNCS(sse2);
 FUNCS(avx2);
 FUNCS(avx512);
+FUNCS(aarch64);
 #undef FUNCS
 #endif
 
 
 void gf16_xor_jit_muladd_multi_avx512(const void *HEDLEY_RESTRICT scratch, unsigned regions, size_t offset, void *HEDLEY_RESTRICT dst, const void* const*HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch);
 void gf16_xor_jit_muladd_multi_packed_avx512(const void *HEDLEY_RESTRICT scratch, unsigned packRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch);
+void gf16_xor_jit_muladd_multi_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned regions, size_t offset, void *HEDLEY_RESTRICT dst, const void* const*HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch);
+void gf16_xor_jit_muladd_multi_stridepf_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned regions, size_t srcStride, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetch);
+void gf16_xor_jit_muladd_multi_packed_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned packRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch);
+void gf16_xor_jit_muladd_multi_packpf_aarch64(const void *HEDLEY_RESTRICT scratch, unsigned packRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetchIn, const void* HEDLEY_RESTRICT prefetchOut);
 
 void gf16_xor_jit_uninit(void* scratch);
 
@@ -64,4 +77,9 @@ void gf16_xor_muladd_sse2(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_REST
 uint16_t gf16_xor16_replace_word(void* data, size_t index, uint16_t newValue);
 uint16_t gf16_xor32_replace_word(void* data, size_t index, uint16_t newValue);
 uint16_t gf16_xor64_replace_word(void* data, size_t index, uint16_t newValue);
+uint16_t gf16_xor16_replace_word_aarch64(void* data, size_t index, uint16_t newValue);
+#endif
+
+#ifdef __cplusplus
+}
 #endif
