@@ -28,10 +28,22 @@ else
 fi
 extended="${GF16_XOR_256MB_EXTENDED:-}"
 skip_direct="${GF16_XOR_256MB_SKIP_DIRECT:-}"
+skip_cli="${GF16_XOR_256MB_SKIP_CLI:-}"
 direct_chunk_bytes="${GF16_XOR_256MB_DIRECT_CHUNK_BYTES:-}"
+direct_matrix="${GF16_XOR_256MB_DIRECT_MATRIX:-}"
+direct_methods="${GF16_XOR_256MB_DIRECT_METHODS:-}"
+direct_scenarios="${GF16_XOR_256MB_DIRECT_SCENARIOS:-}"
+direct_phases="${GF16_XOR_256MB_DIRECT_PHASES:-}"
+direct_repeat="${GF16_XOR_256MB_DIRECT_REPEAT:-1}"
+counter_methods="${GF16_XOR_256MB_COUNTER_METHODS:-}"
+counter_scenarios="${GF16_XOR_256MB_COUNTER_SCENARIOS:-}"
+counter_phases="${GF16_XOR_256MB_COUNTER_PHASES:-}"
 memory_limit_mb="${GF16_XOR_256MB_MEMORY_LIMIT_MB:-}"
 system_par2="${GF16_XOR_256MB_SYSTEM_PAR2:-}"
 input_file="${GF16_XOR_256MB_INPUT_FILE:-input.bin}"
+if [ -z "$direct_matrix" ] && { [ -n "$direct_methods" ] || [ -n "$direct_scenarios" ] || [ -n "$direct_phases" ]; }; then
+  direct_matrix=1
+fi
 if { [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; } && [ -n "${GF16_XOR_256MB_COMPARE_SYSTEM:-}" ] && [ -z "$system_par2" ]; then
   system_store="$(nix build --no-link --print-out-paths nixpkgs#par2cmdline-turbo 2>/dev/null || true)"
   if [ -n "$system_store" ] && [ -x "$system_store/bin/par2" ]; then
@@ -57,7 +69,12 @@ if [ -z "$workdir" ]; then
   workdir="$(mktemp -d "${TMPDIR:-/tmp}/gf16-xor-bench.XXXXXX")"
 fi
 if { [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; } && [ -z "$reportdir" ]; then
-  reportdir="$execdir/perf-results/gf16-xor-aarch64/$(date -u +%Y%m%dT%H%M%SZ)"
+  report_base="$execdir/perf-results/gf16-xor-aarch64"
+  if [ -n "$direct_matrix" ]; then
+    reportdir="$report_base/direct-phases/$(date -u +%Y%m%dT%H%M%SZ)"
+  else
+    reportdir="$report_base/$(date -u +%Y%m%dT%H%M%SZ)"
+  fi
 fi
 if [ -n "$reportdir" ]; then
   mkdir -p "$reportdir"
@@ -88,6 +105,49 @@ run_timed() {
   else
     time "$@"
   fi
+}
+
+direct_case_needs_aarch64_xor_jit() {
+  case "${1:-}" in
+    ""|GF16_XOR_JIT_AARCH64|XOR_JIT_AARCH64)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+run_direct_case() {
+  label="$1"
+  shift
+  if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
+    hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/$label.hyperfine.json" \
+      "$execdir/tests/gf16_xor_perf_smoke $*"
+    "$execdir/tests/gf16_xor_perf_smoke" "$@" >"$workdir/$label.jsonl"
+    cat "$workdir/$label.jsonl"
+  else
+    run_timed "$label" "$execdir/tests/gf16_xor_perf_smoke" "$@" >"$workdir/$label.jsonl"
+    cat "$workdir/$label.jsonl"
+  fi
+  if [ "$mode" = "perf" ] || [ "$mode" = "cache" ]; then
+    run_counters "$label" "$execdir/tests/gf16_xor_perf_smoke" "$@"
+  fi
+}
+
+run_direct_case_with_common_args() {
+  label="$1"
+  require_xor_jit="$2"
+  shift 2
+  set -- --bytes "$bytes" --smoke "$@"
+  if [ "$require_xor_jit" = 1 ]; then
+    set -- "$@" --require-aarch64-xor-jit
+  fi
+  if [ -n "$direct_chunk_bytes" ]; then
+    set -- "$@" --chunk-bytes "$direct_chunk_bytes"
+  fi
+  if [ -n "$extended" ] || [ -n "$direct_matrix" ]; then
+    set -- "$@" --extended
+  fi
+  run_direct_case "$label" "$@"
 }
 
 xctrace_export_cpu_bottlenecks() {
@@ -280,9 +340,18 @@ if [ -n "$reportdir" ]; then
     echo "expected_method=$expected_method"
     echo "extended=$extended"
     echo "skip_direct=$skip_direct"
+    echo "skip_cli=$skip_cli"
     echo "direct_chunk_bytes=$direct_chunk_bytes"
+    echo "direct_matrix=$direct_matrix"
+    echo "direct_methods=$direct_methods"
+    echo "direct_scenarios=$direct_scenarios"
+    echo "direct_phases=$direct_phases"
+    echo "direct_repeat=$direct_repeat"
     echo "memory_limit_mb=$memory_limit_mb"
     echo "counter_repeat=$counter_repeat"
+    echo "counter_methods=$counter_methods"
+    echo "counter_scenarios=$counter_scenarios"
+    echo "counter_phases=$counter_phases"
     echo "xctrace_time_limit=$xctrace_time_limit"
     echo "xctrace_timeout_seconds=$xctrace_timeout_seconds"
     echo "counter_events=cycles,instructions,L1-dcache-loads,L1-dcache-load-misses,LLC-loads,LLC-load-misses,cache-references,cache-misses"
@@ -297,40 +366,57 @@ if [ -n "$reportdir" ]; then
 fi
 
 if [ -z "$skip_direct" ]; then
-  direct_args="--bytes $bytes --smoke --require-aarch64-xor-jit"
-  if [ -n "$direct_chunk_bytes" ]; then
-    direct_args="$direct_args --chunk-bytes $direct_chunk_bytes"
-  fi
-  if [ -n "$extended" ]; then
-    direct_args="$direct_args --extended"
-  fi
-
-  if [ "$mode" = "perf" ] && command -v hyperfine >/dev/null 2>&1; then
-    hyperfine --warmup 1 --runs "$runs" --export-json "$workdir/gf16-direct.hyperfine.json" \
-      "$execdir/tests/gf16_xor_perf_smoke $direct_args"
-  else
-    run_timed gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
-    cat "$workdir/gf16-direct.jsonl"
-  fi
-  if [ "$mode" = "perf" ]; then
-    "$execdir/tests/gf16_xor_perf_smoke" $direct_args >"$workdir/gf16-direct.jsonl"
-  fi
-  run_counters gf16-direct "$execdir/tests/gf16_xor_perf_smoke" $direct_args
-
-  if [ "$mode" = "cache" ]; then
-    direct_methods="${GF16_XOR_256MB_COUNTER_METHODS:-GF16_XOR_JIT_AARCH64 GF16_SHUFFLE_NEON GF16_CLMUL_SHA3 GF16_AUTO}"
-    direct_scenarios="${GF16_XOR_256MB_COUNTER_SCENARIOS:-mul mul_add multi2 multi8 multi9 multi16 multi18 stride8 packed8 packpf8}"
-    direct_phases="${GF16_XOR_256MB_COUNTER_PHASES:-prepare kernel finish total}"
+  if [ -n "$direct_matrix" ]; then
+    if [ -z "$direct_methods" ]; then
+      direct_methods="${counter_methods:-GF16_XOR_JIT_AARCH64 GF16_SHUFFLE_NEON GF16_CLMUL_SHA3 GF16_AUTO}"
+    fi
+    if [ -z "$direct_scenarios" ]; then
+      direct_scenarios="${counter_scenarios:-mul mul_add multi2 multi8 multi9 multi16 multi18 stride8 packed8 packpf8}"
+    fi
+    if [ -z "$direct_phases" ]; then
+      direct_phases="${counter_phases:-prepare kernel finish total}"
+    fi
     for direct_method in $direct_methods; do
       for direct_scenario in $direct_scenarios; do
         for direct_phase in $direct_phases; do
-          run_counters "direct-$direct_method-$direct_scenario-$direct_phase" \
-            "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --extended \
-            --scenario "$direct_scenario" --method "$direct_method" --phase "$direct_phase" --repeat "$counter_repeat"
+          direct_require_xor_jit=0
+          if direct_case_needs_aarch64_xor_jit "$direct_method"; then
+            direct_require_xor_jit=1
+          fi
+          run_direct_case_with_common_args "direct-$direct_method-$direct_scenario-$direct_phase" "$direct_require_xor_jit" \
+            --scenario "$direct_scenario" --method "$direct_method" --phase "$direct_phase" --repeat "$direct_repeat"
         done
       done
     done
+  else
+    run_direct_case_with_common_args gf16-direct 1
+    if [ "$mode" = "cache" ]; then
+      counter_methods="${counter_methods:-GF16_XOR_JIT_AARCH64 GF16_SHUFFLE_NEON GF16_CLMUL_SHA3 GF16_AUTO}"
+      counter_scenarios="${counter_scenarios:-mul mul_add multi2 multi8 multi9 multi16 multi18 stride8 packed8 packpf8}"
+      counter_phases="${counter_phases:-prepare kernel finish total}"
+      for direct_method in $counter_methods; do
+        for direct_scenario in $counter_scenarios; do
+          for direct_phase in $counter_phases; do
+            run_counters "direct-$direct_method-$direct_scenario-$direct_phase" \
+              "$execdir/tests/gf16_xor_perf_smoke" --bytes "$bytes" --smoke --extended \
+              --scenario "$direct_scenario" --method "$direct_method" --phase "$direct_phase" --repeat "$counter_repeat"
+          done
+        done
+      done
+    fi
   fi
+fi
+
+if [ -n "$skip_cli" ]; then
+  if [ -n "$reportdir" ]; then
+    cp "$workdir"/metadata.txt "$reportdir"/ 2>/dev/null || true
+    cp "$workdir"/*.json "$reportdir"/ 2>/dev/null || true
+    cp "$workdir"/*.jsonl "$reportdir"/ 2>/dev/null || true
+    cp "$workdir"/*.txt "$reportdir"/ 2>/dev/null || true
+    echo "performance report: $reportdir"
+  fi
+  echo "SUCCESS: ${bytes}-byte direct ${mode} complete."
+  exit 0
 fi
 
 mkdir -p "$workdir/cli"

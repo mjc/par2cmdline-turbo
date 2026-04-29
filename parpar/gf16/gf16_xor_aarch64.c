@@ -426,16 +426,60 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_execute_masks_multi_apply(
 	gf16_xor_aarch64_store_regs(dst, regs);
 }
 
-static HEDLEY_ALWAYS_INLINE uint16_t gf16_xor_aarch64_pack_byte_bitmask(uint8x16_t bytes, unsigned bit) {
-	const uint8x16_t weights = vmakeq_u8(
-		1, 2, 4, 8, 16, 32, 64, 128,
-		1, 2, 4, 8, 16, 32, 64, 128
-	);
-	uint8x16_t selected = vandq_u8(vtstq_u8(bytes, vdupq_n_u8((uint8_t)(1u << bit))), weights);
-	return (uint16_t)(
-		(uint16_t)vaddv_u8(vget_low_u8(selected)) |
-		((uint16_t)vaddv_u8(vget_high_u8(selected)) << 8)
-	);
+static HEDLEY_ALWAYS_INLINE uint64_t gf16_xor_aarch64_transpose8x8(uint64_t values) {
+	values = (values & UINT64_C(0xAA55AA55AA55AA55))
+		| ((values & UINT64_C(0x00AA00AA00AA00AA)) << 7)
+		| ((values >> 7) & UINT64_C(0x00AA00AA00AA00AA));
+	values = (values & UINT64_C(0xCCCC3333CCCC3333))
+		| ((values & UINT64_C(0x0000CCCC0000CCCC)) << 14)
+		| ((values >> 14) & UINT64_C(0x0000CCCC0000CCCC));
+	values = (values & UINT64_C(0xF0F0F0F00F0F0F0F))
+		| ((values & UINT64_C(0x00000000F0F0F0F0)) << 28)
+		| ((values >> 28) & UINT64_C(0x00000000F0F0F0F0));
+	return values;
+}
+
+static HEDLEY_ALWAYS_INLINE uint16x8_t gf16_xor_aarch64_pack_byte_bitmasks(uint8x16_t bytes) {
+	uint64x2_t halves = vreinterpretq_u64_u8(bytes);
+	uint8x8_t lo = vrev64_u8(vreinterpret_u8_u64(vcreate_u64(gf16_xor_aarch64_transpose8x8(vgetq_lane_u64(halves, 0)))));
+	uint8x8_t hi = vrev64_u8(vreinterpret_u8_u64(vcreate_u64(gf16_xor_aarch64_transpose8x8(vgetq_lane_u64(halves, 1)))));
+	return vorrq_u16(vmovl_u8(lo), vshlq_n_u16(vmovl_u8(hi), 8));
+}
+
+static HEDLEY_ALWAYS_INLINE uint64x2x2_t gf16_xor_aarch64_trnq_u64(uint64x2_t a, uint64x2_t b) {
+	uint64x2x2_t result;
+	result.val[0] = vcombine_u64(vget_low_u64(a), vget_low_u64(b));
+	result.val[1] = vcombine_u64(vget_high_u64(a), vget_high_u64(b));
+	return result;
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_transpose8x8_u16(uint16x8_t rows[8]) {
+	uint16x8x2_t stage0_01 = vtrnq_u16(rows[0], rows[1]);
+	uint16x8x2_t stage0_23 = vtrnq_u16(rows[2], rows[3]);
+	uint16x8x2_t stage0_45 = vtrnq_u16(rows[4], rows[5]);
+	uint16x8x2_t stage0_67 = vtrnq_u16(rows[6], rows[7]);
+	uint32x4x2_t stage1_0123_even = vtrnq_u32(vreinterpretq_u32_u16(stage0_01.val[0]), vreinterpretq_u32_u16(stage0_23.val[0]));
+	uint32x4x2_t stage1_0123_odd = vtrnq_u32(vreinterpretq_u32_u16(stage0_01.val[1]), vreinterpretq_u32_u16(stage0_23.val[1]));
+	uint32x4x2_t stage1_4567_even = vtrnq_u32(vreinterpretq_u32_u16(stage0_45.val[0]), vreinterpretq_u32_u16(stage0_67.val[0]));
+	uint32x4x2_t stage1_4567_odd = vtrnq_u32(vreinterpretq_u32_u16(stage0_45.val[1]), vreinterpretq_u32_u16(stage0_67.val[1]));
+	uint64x2x2_t stage2_04 = gf16_xor_aarch64_trnq_u64(vreinterpretq_u64_u32(stage1_0123_even.val[0]), vreinterpretq_u64_u32(stage1_4567_even.val[0]));
+	uint64x2x2_t stage2_26 = gf16_xor_aarch64_trnq_u64(vreinterpretq_u64_u32(stage1_0123_even.val[1]), vreinterpretq_u64_u32(stage1_4567_even.val[1]));
+	uint64x2x2_t stage2_15 = gf16_xor_aarch64_trnq_u64(vreinterpretq_u64_u32(stage1_0123_odd.val[0]), vreinterpretq_u64_u32(stage1_4567_odd.val[0]));
+	uint64x2x2_t stage2_37 = gf16_xor_aarch64_trnq_u64(vreinterpretq_u64_u32(stage1_0123_odd.val[1]), vreinterpretq_u64_u32(stage1_4567_odd.val[1]));
+	rows[0] = vreinterpretq_u16_u64(stage2_04.val[0]);
+	rows[1] = vreinterpretq_u16_u64(stage2_15.val[0]);
+	rows[2] = vreinterpretq_u16_u64(stage2_26.val[0]);
+	rows[3] = vreinterpretq_u16_u64(stage2_37.val[0]);
+	rows[4] = vreinterpretq_u16_u64(stage2_04.val[1]);
+	rows[5] = vreinterpretq_u16_u64(stage2_15.val[1]);
+	rows[6] = vreinterpretq_u16_u64(stage2_26.val[1]);
+	rows[7] = vreinterpretq_u16_u64(stage2_37.val[1]);
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_prepare_split(const uint8_t* in, uint8x16_t* lo, uint8x16_t* hi) {
+	uint8x16x2_t bytes = vld2q_u8(in);
+	*lo = bytes.val[0];
+	*hi = bytes.val[1];
 }
 
 static HEDLEY_ALWAYS_INLINE uint8x16_t gf16_xor_aarch64_expand_bitmask(uint16_t mask, unsigned bit) {
@@ -683,27 +727,6 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	return 1;
 }
 
-static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_prepare_block_scalar(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
-	uint16_t* out = (uint16_t*)dst;
-	const uint16_t* in = (const uint16_t*)src;
-	memset(out, 0, GF16_XOR_AARCH64_STRIDE);
-	
-	for(unsigned group=0; group<8; group++) {
-		for(unsigned word=0; word<16; word++) {
-			uint16_t value = in[group*16 + word];
-			uint16_t bitMask = (uint16_t)(1u << word);
-			for(unsigned lane=0; lane<8; lane++) {
-				if(value & (uint16_t)(1u << (15 - lane)))
-					out[lane*8 + group] |= bitMask;
-			}
-			for(unsigned lane=0; lane<8; lane++) {
-				if(value & (uint16_t)(1u << (7 - lane)))
-					out[64 + lane*8 + group] |= bitMask;
-			}
-		}
-	}
-}
-
 HEDLEY_DIAGNOSTIC_PUSH
 HEDLEY_DIAGNOSTIC_DISABLE_UNUSED_FUNCTION
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_finish_block_scalar(void *HEDLEY_RESTRICT dst) {
@@ -731,25 +754,45 @@ HEDLEY_DIAGNOSTIC_POP
 static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_block_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
 	uint16_t* out = (uint16_t*)dst;
 	const uint8_t* in = (const uint8_t*)src;
+	uint16x8_t hiRows[8];
+	uint16x8_t loRows[8];
 	for(unsigned group=0; group<8; group++) {
-		uint8x16x2_t bytes = vld2q_u8(in + group * 32);
-		for(unsigned lane=0; lane<8; lane++)
-			out[lane*8 + group] = gf16_xor_aarch64_pack_byte_bitmask(bytes.val[1], 7 - lane);
-		for(unsigned lane=0; lane<8; lane++)
-			out[(8 + lane)*8 + group] = gf16_xor_aarch64_pack_byte_bitmask(bytes.val[0], 7 - lane);
+		uint8x16_t lo, hi;
+		gf16_xor_aarch64_prepare_split(in + group * 32, &lo, &hi);
+		hiRows[group] = gf16_xor_aarch64_pack_byte_bitmasks(hi);
+		loRows[group] = gf16_xor_aarch64_pack_byte_bitmasks(lo);
+	}
+	gf16_xor_aarch64_transpose8x8_u16(hiRows);
+	gf16_xor_aarch64_transpose8x8_u16(loRows);
+	for(unsigned row=0; row<8; row++) {
+		vst1q_u16(out + row*8, hiRows[row]);
+		vst1q_u16(out + 64 + row*8, loRows[row]);
 	}
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_block_insitu_aarch64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
-	uint8_t tmp[GF16_XOR_AARCH64_STRIDE];
-	gf16_xor_aarch64_prepare_block_scalar(tmp, src);
-	memcpy(dst, tmp, sizeof(tmp));
+	uint16_t* out = (uint16_t*)dst;
+	const uint8_t* in = (const uint8_t*)src;
+	uint16x8_t hiRows[8];
+	uint16x8_t loRows[8];
+	for(unsigned group=0; group<8; group++) {
+		uint8x16_t lo, hi;
+		gf16_xor_aarch64_prepare_split(in + group * 32, &lo, &hi);
+		hiRows[group] = gf16_xor_aarch64_pack_byte_bitmasks(hi);
+		loRows[group] = gf16_xor_aarch64_pack_byte_bitmasks(lo);
+	}
+	gf16_xor_aarch64_transpose8x8_u16(hiRows);
+	gf16_xor_aarch64_transpose8x8_u16(loRows);
+	for(unsigned row=0; row<8; row++) {
+		vst1q_u16(out + row*8, hiRows[row]);
+		vst1q_u16(out + 64 + row*8, loRows[row]);
+	}
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_blocku_aarch64(void* dst, const void* src, size_t remaining) {
 	uint8_t tmp[GF16_XOR_AARCH64_STRIDE] = {0};
 	memcpy(tmp, src, remaining);
-	gf16_xor_aarch64_prepare_block_scalar(dst, tmp);
+	gf16_xor_prepare_block_aarch64(dst, tmp);
 }
 
 void gf16_xor_finish_block_aarch64(void *HEDLEY_RESTRICT dst);
