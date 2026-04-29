@@ -6,6 +6,7 @@
 #include "parpar/gf16/gf16_xor.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -57,6 +58,27 @@ std::vector<uint8_t> make_bytes(size_t size) {
 size_t align_to_block(size_t value) {
   return (value + kBlockBytes - 1) & ~(kBlockBytes - 1);
 }
+
+#if defined(__aarch64__)
+bool aarch64_xor_jit_runtime_available() {
+  return gf16_xor_available_aarch64 != 0;
+}
+
+bool aarch64_xor_jit_method_available() {
+  auto methods = Galois16Mul::availableMethods(false);
+  return std::find(methods.begin(), methods.end(), GF16_XOR_JIT_AARCH64) != methods.end();
+}
+
+Galois16Methods aarch64_clmul_control_method() {
+  auto methods = Galois16Mul::availableMethods(false);
+  const Galois16Methods candidates[] = {GF16_CLMUL_SHA3, GF16_CLMUL_NEON, GF16_CLMUL_SVE2};
+  for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+    if (std::find(methods.begin(), methods.end(), candidates[i]) != methods.end())
+      return candidates[i];
+  }
+  return GF16_AUTO;
+}
+#endif
 
 void ref_xor_prepare_block(uint8_t* dst, const uint8_t* src) {
   std::memset(dst, 0, kBlockBytes);
@@ -329,11 +351,10 @@ bool test_muladd_coefficient_one_matches_xor() {
   gf16_xor_prepare_aarch64(preparedDst.data(), dstBytes.data(), preparedDst.size());
   gf16_xor_prepare_aarch64(preparedPfDst.data(), dstBytes.data(), preparedPfDst.size());
 
-  Galois16Mul gf(GF16_XOR_JIT_AARCH64);
-  gf.mul_add(preparedDst.data(), preparedSrc.data(), preparedDst.size(), 1, nullptr);
-  gf.mul_add_pf(preparedPfDst.data(), preparedSrc.data(), preparedPfDst.size(), 1, nullptr, preparedSrc.data());
-  gf.finish(preparedDst.data(), preparedDst.size());
-  gf.finish(preparedPfDst.data(), preparedPfDst.size());
+  gf16_xor_jit_muladd_aarch64(nullptr, preparedDst.data(), preparedSrc.data(), preparedDst.size(), 1, nullptr);
+  gf16_xor_jit_muladd_prefetch_aarch64(nullptr, preparedPfDst.data(), preparedSrc.data(), preparedPfDst.size(), 1, nullptr, preparedSrc.data());
+  gf16_xor_finish_aarch64(preparedDst.data(), preparedDst.size());
+  gf16_xor_finish_aarch64(preparedPfDst.data(), preparedPfDst.size());
 
   auto* outWords = reinterpret_cast<const uint16_t*>(preparedDst.data());
   auto* outPfWords = reinterpret_cast<const uint16_t*>(preparedPfDst.data());
@@ -349,7 +370,8 @@ bool test_muladd_coefficient_one_matches_xor() {
 }
 
 bool test_mul_coefficient_one_matches_copy() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   auto srcBytes = make_bytes(2 * kBlockBytes);
   auto preparedSrc = srcBytes;
   auto direct = srcBytes;
@@ -539,7 +561,8 @@ bool test_runtime_scratch_matches_direct_path() {
 }
 
 bool test_single_region_mutscratch_matches_direct_path() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   auto srcBytes = make_bytes(kBlockBytes * 3);
   auto dstBytes = make_bytes(kBlockBytes * 3);
   std::rotate(dstBytes.begin(), dstBytes.begin() + 23, dstBytes.end());
@@ -602,7 +625,8 @@ bool test_single_region_mutscratch_matches_direct_path() {
 }
 
 bool test_single_region_jit_reuse_after_multi() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   void* mutScratch = gf16_xor_jit_init_mut_aarch64();
   if (!require(mutScratch != nullptr, "single-region JIT reuse mutScratch should allocate")) return false;
 
@@ -947,7 +971,8 @@ bool test_muladd_multi_chunked_matches_reference() {
 }
 
 bool test_muladd_multi_chunked_surface_variants_match_reference() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   constexpr unsigned kRegions = 10;
   auto dst = make_bytes(2 * kBlockBytes);
   std::vector<std::vector<uint8_t>> srcBytes(kRegions);
@@ -1003,7 +1028,8 @@ bool test_muladd_multi_chunked_surface_variants_match_reference() {
 }
 
 bool test_multi_region_mutscratch_matches_direct_path() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   auto src0 = make_bytes(3 * kBlockBytes);
   auto src1 = make_bytes(3 * kBlockBytes);
   std::rotate(src1.begin(), src1.begin() + 31, src1.end());
@@ -1080,7 +1106,8 @@ bool test_multi_region_mutscratch_matches_direct_path() {
 }
 
 bool test_multi_region_jit_reuse_after_single() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_runtime_available()) return true;
   void* mutScratch = gf16_xor_jit_init_mut_aarch64();
   if (!require(mutScratch != nullptr, "multi-region JIT reuse mutScratch should allocate")) return false;
 
@@ -1138,12 +1165,8 @@ bool test_multi_region_jit_reuse_after_single() {
 }
 
 bool test_galois16mul_aarch64_method() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
-  auto methods = Galois16Mul::availableMethods(false);
-  if (!require(std::find(methods.begin(), methods.end(), GF16_XOR_JIT_AARCH64) != methods.end(),
-               "GF16_XOR_JIT_AARCH64 should be listed as available on Apple arm64")) {
-    return false;
-  }
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+  if (!aarch64_xor_jit_method_available()) return true;
 
   void* rawMutScratch = gf16_xor_jit_init_mut_aarch64();
   if (!require(rawMutScratch != nullptr, "raw AArch64 XOR-JIT mutScratch allocation should succeed")) return false;
@@ -1188,9 +1211,10 @@ bool test_galois16mul_aarch64_method() {
 }
 
 bool test_galois16mul_aarch64_default_selection() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
   Galois16Methods selected = Galois16Mul::default_method(512 * 1024, 2, 1, false);
-  if (!require(selected == GF16_XOR_JIT_AARCH64, "AArch64 XOR-JIT should be the default for large low-input Apple arm64 create paths")) return false;
+  if (!require(selected == GF16_XOR_JIT_AARCH64, "AArch64 XOR-JIT should be the default for large low-input create paths when runtime JIT setup succeeds")) return false;
 
   Galois16Methods invertSelected = Galois16Mul::default_method(512 * 1024, 2, 1, true);
   if (!require(invertSelected != GF16_XOR_JIT_AARCH64, "AArch64 XOR-JIT should not be the default for invert paths")) return false;
@@ -1207,7 +1231,7 @@ bool test_galois16mul_aarch64_default_selection() {
 }
 
 bool test_aarch64_jit_unavailable_fallback() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
+#if defined(__aarch64__) && defined(PARPAR_INVERT_SUPPORT)
   int savedAvailable = gf16_xor_available_aarch64;
   gf16_xor_available_aarch64 = 0;
 
@@ -1257,7 +1281,7 @@ bool test_aarch64_jit_unavailable_fallback() {
 }
 
 bool test_aarch64_transform_xor_layout() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
   std::vector<uint16_t> words(kWords, 0);
   std::vector<uint8_t> prepared(kBlockBytes, 0);
 
@@ -1292,7 +1316,8 @@ bool test_aarch64_transform_xor_layout() {
 }
 
 bool test_galois16mul_aarch64_partial_packsum() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
   Galois16Mul gf(GF16_XOR_JIT_AARCH64);
 
   constexpr size_t kSliceLen = kBlockBytes * 2;
@@ -1319,7 +1344,8 @@ bool test_galois16mul_aarch64_partial_packsum() {
 }
 
 bool test_controller_cpu_aarch64_xorjit_roundtrip() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
   auto src = make_block();
   auto srcWords = load_words(src);
   std::vector<uint8_t> out(kBlockBytes, 0);
@@ -1355,12 +1381,13 @@ bool test_controller_cpu_aarch64_xorjit_roundtrip() {
 }
 
 bool test_controller_cpu_auto_aarch64_selection() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
   PAR2ProcCPU largeProc(2);
   largeProc.setSliceSize(512 * 1024);
   if (!require(largeProc.init(GF16_AUTO, 2), "PAR2ProcCPU auto init should succeed")) return false;
   if (!require(std::string(largeProc.getMethodName()) == Galois16Mul::methodToText(GF16_XOR_JIT_AARCH64),
-               "PAR2ProcCPU auto init should pick AArch64 XOR-JIT for large low-input Apple arm64 create paths")) return false;
+               "PAR2ProcCPU auto init should pick AArch64 XOR-JIT for large low-input create paths when runtime JIT setup succeeds")) return false;
 
   PAR2ProcCPU manyInputsProc(2);
   manyInputsProc.setSliceSize(512 * 1024);
@@ -1379,8 +1406,336 @@ bool test_controller_cpu_auto_aarch64_selection() {
 #endif
 }
 
+bool test_controller_cpu_xorjit_matches_clmul_for_first_batch() {
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
+  Galois16Methods controlMethod = aarch64_clmul_control_method();
+  if (controlMethod == GF16_AUTO) return true;
+
+  auto src0 = make_block();
+  auto src1 = make_block();
+  std::rotate(src1.begin(), src1.begin() + 37, src1.end());
+  auto src0Words = load_words(src0);
+  auto src1Words = load_words(src1);
+  std::vector<uint8_t> xorjitOut(kBlockBytes, 0);
+  std::vector<uint8_t> controlOut(kBlockBytes, 0);
+  const uint16_t coeffs[1] = {1u};
+
+  auto run = [&](Galois16Methods method, std::vector<uint8_t>& out) -> bool {
+    PAR2ProcCPU proc(2);
+    proc.setSliceSize(kBlockBytes);
+    if (!require(proc.init(method, 2, 0), "controller differential test init should succeed")) return false;
+    proc.setNumThreads(1);
+    if (!require(proc.setCurrentSliceSize(kBlockBytes), "controller differential test should accept slice size")) return false;
+    if (!require(proc.setRecoverySlices(1), "controller differential test should allocate one recovery slice")) return false;
+    auto add0 = proc.addInput(src0.data(), src0.size(), coeffs, false);
+    add0.get();
+    auto add1 = proc.addInput(src1.data(), src1.size(), coeffs, true);
+    add1.get();
+    auto endFuture = proc.endInput();
+    endFuture.get();
+    auto outFuture = proc.getOutput(0, out.data());
+    return outFuture.get();
+  };
+
+  bool xorjitValid = run(GF16_XOR_JIT_AARCH64, xorjitOut);
+  bool controlValid = run(controlMethod, controlOut);
+  if (!(xorjitValid && controlValid)) {
+    size_t diff = 0;
+    while (diff < xorjitOut.size() && xorjitOut[diff] == controlOut[diff]) diff++;
+    std::cerr << "controller differential valid flags: xorjit=" << xorjitValid
+              << " control=" << controlValid
+              << " data_equal=" << (xorjitOut == controlOut)
+              << " first_diff=" << diff << std::endl;
+    return false;
+  }
+  if (!require(xorjitOut == controlOut, "Xor-Jit controller first batch should match CLMul control")) return false;
+
+  auto* outWords = reinterpret_cast<const uint16_t*>(xorjitOut.data());
+  for (size_t i = 0; i < kWords; i++) {
+    uint16_t expected = static_cast<uint16_t>(src0Words[i] ^ src1Words[i]);
+    if (!require(outWords[i] == expected, "controller first batch identity output should equal source XOR")) return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_controller_cpu_xorjit_matches_clmul_for_multi_output_batch() {
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
+  Galois16Methods controlMethod = aarch64_clmul_control_method();
+  if (controlMethod == GF16_AUTO) return true;
+
+  constexpr size_t kControllerSliceBytes = 256 * 1024;
+  const uint16_t exponents[2] = {0u, 1u};
+  std::vector<uint8_t> src0(kControllerSliceBytes);
+  std::vector<uint8_t> src1(kControllerSliceBytes);
+  for (size_t i = 0; i < src0.size(); i++) {
+    src0[i] = static_cast<uint8_t>((i * 17 + 3) & 0xff);
+    src1[i] = static_cast<uint8_t>((i * 29 + 11) & 0xff);
+  }
+
+  auto run = [&](Galois16Methods method, std::array<std::vector<uint8_t>, 2>& out, std::array<bool, 2>& valid) -> bool {
+    PAR2ProcCPU proc(2);
+    proc.setSliceSize(kControllerSliceBytes);
+    if (!require(proc.init(method, 2, 0), "multi-output controller differential init should succeed")) return false;
+    proc.setNumThreads(1);
+    if (!require(proc.setCurrentSliceSize(kControllerSliceBytes), "multi-output controller differential should accept slice size")) return false;
+    if (!require(proc.setRecoverySlices(2, exponents), "multi-output controller differential should allocate two recovery slices")) return false;
+    auto add0 = proc.addInput(src0.data(), src0.size(), static_cast<uint16_t>(0), false);
+    add0.get();
+    auto add1 = proc.addInput(src1.data(), src1.size(), static_cast<uint16_t>(1), true);
+    add1.get();
+    auto endFuture = proc.endInput();
+    endFuture.get();
+    auto outFuture0 = proc.getOutput(0, out[0].data());
+    auto outFuture1 = proc.getOutput(1, out[1].data());
+    valid[0] = outFuture0.get();
+    valid[1] = outFuture1.get();
+    return true;
+  };
+
+  std::array<std::vector<uint8_t>, 2> xorjitOut = {
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+  };
+  std::array<std::vector<uint8_t>, 2> controlOut = {
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+  };
+  std::array<bool, 2> xorjitValid = {false, false};
+  std::array<bool, 2> controlValid = {false, false};
+
+  if (!run(GF16_XOR_JIT_AARCH64, xorjitOut, xorjitValid)) return false;
+  if (!run(controlMethod, controlOut, controlValid)) return false;
+
+  for (unsigned output = 0; output < 2; output++) {
+    if (!(xorjitValid[output] && controlValid[output])) {
+      size_t diff = 0;
+      while (diff < xorjitOut[output].size() && xorjitOut[output][diff] == controlOut[output][diff]) diff++;
+      std::cerr << "multi-output controller differential output=" << output
+                << " xorjit=" << xorjitValid[output]
+                << " control=" << controlValid[output]
+                << " data_equal=" << (xorjitOut[output] == controlOut[output])
+                << " first_diff=" << diff << std::endl;
+      return false;
+    }
+    if (!require(xorjitOut[output] == controlOut[output], "Xor-Jit multi-output controller batch should match CLMul control")) return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_controller_cpu_xorjit_matches_clmul_for_multi_output_batch_threaded() {
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
+  Galois16Methods controlMethod = aarch64_clmul_control_method();
+  if (controlMethod == GF16_AUTO) return true;
+
+  constexpr size_t kControllerSliceBytes = 256 * 1024;
+  const uint16_t exponents[2] = {0u, 1u};
+  std::vector<uint8_t> src0(kControllerSliceBytes);
+  std::vector<uint8_t> src1(kControllerSliceBytes);
+  for (size_t i = 0; i < src0.size(); i++) {
+    src0[i] = static_cast<uint8_t>((i * 17 + 3) & 0xff);
+    src1[i] = static_cast<uint8_t>((i * 29 + 11) & 0xff);
+  }
+
+  auto run = [&](Galois16Methods method, std::array<std::vector<uint8_t>, 2>& out, std::array<bool, 2>& valid) -> bool {
+    PAR2ProcCPU proc(2);
+    proc.setSliceSize(kControllerSliceBytes);
+    if (!require(proc.init(method, 2, 0), "threaded multi-output controller differential init should succeed")) return false;
+    proc.setNumThreads(4);
+    if (!require(proc.setCurrentSliceSize(kControllerSliceBytes), "threaded multi-output controller differential should accept slice size")) return false;
+    if (!require(proc.setRecoverySlices(2, exponents), "threaded multi-output controller differential should allocate two recovery slices")) return false;
+    auto add0 = proc.addInput(src0.data(), src0.size(), static_cast<uint16_t>(0), false);
+    add0.get();
+    auto add1 = proc.addInput(src1.data(), src1.size(), static_cast<uint16_t>(1), true);
+    add1.get();
+    auto endFuture = proc.endInput();
+    endFuture.get();
+    auto outFuture0 = proc.getOutput(0, out[0].data());
+    auto outFuture1 = proc.getOutput(1, out[1].data());
+    valid[0] = outFuture0.get();
+    valid[1] = outFuture1.get();
+    return true;
+  };
+
+  std::array<std::vector<uint8_t>, 2> xorjitOut = {
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+  };
+  std::array<std::vector<uint8_t>, 2> controlOut = {
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+  };
+  std::array<bool, 2> xorjitValid = {false, false};
+  std::array<bool, 2> controlValid = {false, false};
+
+  if (!run(GF16_XOR_JIT_AARCH64, xorjitOut, xorjitValid)) return false;
+  if (!run(controlMethod, controlOut, controlValid)) return false;
+
+  for (unsigned output = 0; output < 2; output++) {
+    if (!(xorjitValid[output] && controlValid[output])) {
+      size_t diff = 0;
+      while (diff < xorjitOut[output].size() && xorjitOut[output][diff] == controlOut[output][diff]) diff++;
+      std::cerr << "threaded multi-output controller differential output=" << output
+                << " xorjit=" << xorjitValid[output]
+                << " control=" << controlValid[output]
+                << " data_equal=" << (xorjitOut[output] == controlOut[output])
+                << " first_diff=" << diff << std::endl;
+      return false;
+    }
+    if (!require(xorjitOut[output] == controlOut[output], "Threaded Xor-Jit multi-output controller batch should match CLMul control")) return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_controller_cpu_xorjit_matches_clmul_for_creator_style_batches() {
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
+  Galois16Methods controlMethod = aarch64_clmul_control_method();
+  if (controlMethod == GF16_AUTO) return true;
+
+  constexpr size_t kControllerSliceBytes = 256 * 1024;
+  const uint16_t exponents[2] = {0u, 1u};
+  std::vector<uint8_t> src0(kControllerSliceBytes);
+  std::vector<uint8_t> src1(kControllerSliceBytes);
+  for (size_t i = 0; i < src0.size(); i++) {
+    src0[i] = static_cast<uint8_t>((i * 17 + 3) & 0xff);
+    src1[i] = static_cast<uint8_t>((i * 29 + 11) & 0xff);
+  }
+
+  auto run = [&](Galois16Methods method, std::array<std::vector<uint8_t>, 2>& out, std::array<bool, 2>& valid) -> bool {
+    PAR2ProcCPU proc(2);
+    proc.setSliceSize(kControllerSliceBytes);
+    if (!require(proc.init(method, 1, 0), "creator-style controller differential init should succeed")) return false;
+    if (!require(proc.setCurrentSliceSize(kControllerSliceBytes), "creator-style controller differential should accept slice size")) return false;
+    if (!require(proc.setRecoverySlices(2, exponents), "creator-style controller differential should allocate two recovery slices")) return false;
+    auto add0 = proc.addInput(src0.data(), src0.size(), static_cast<uint16_t>(0), false);
+    add0.get();
+    auto add1 = proc.addInput(src1.data(), src1.size(), static_cast<uint16_t>(1), false);
+    add1.get();
+    auto endFuture = proc.endInput();
+    endFuture.get();
+    auto outFuture0 = proc.getOutput(0, out[0].data());
+    auto outFuture1 = proc.getOutput(1, out[1].data());
+    valid[0] = outFuture0.get();
+    valid[1] = outFuture1.get();
+    return true;
+  };
+
+  std::array<std::vector<uint8_t>, 2> xorjitOut = {
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+  };
+  std::array<std::vector<uint8_t>, 2> controlOut = {
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+  };
+  std::array<bool, 2> xorjitValid = {false, false};
+  std::array<bool, 2> controlValid = {false, false};
+
+  if (!run(GF16_XOR_JIT_AARCH64, xorjitOut, xorjitValid)) return false;
+  if (!run(controlMethod, controlOut, controlValid)) return false;
+
+  for (unsigned output = 0; output < 2; output++) {
+    if (!(xorjitValid[output] && controlValid[output])) {
+      size_t diff = 0;
+      while (diff < xorjitOut[output].size() && xorjitOut[output][diff] == controlOut[output][diff]) diff++;
+      std::cerr << "creator-style controller differential output=" << output
+                << " xorjit=" << xorjitValid[output]
+                << " control=" << controlValid[output]
+                << " data_equal=" << (xorjitOut[output] == controlOut[output])
+                << " first_diff=" << diff << std::endl;
+      return false;
+    }
+    if (!require(xorjitOut[output] == controlOut[output], "Creator-style Xor-Jit controller batches should match CLMul control")) return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_par2proc_xorjit_matches_clmul_for_creator_style_batches() {
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
+  Galois16Methods controlMethod = aarch64_clmul_control_method();
+  if (controlMethod == GF16_AUTO) return true;
+
+  constexpr size_t kControllerSliceBytes = 256 * 1024;
+  const uint16_t exponents[2] = {0u, 1u};
+  std::vector<uint8_t> src0(kControllerSliceBytes);
+  std::vector<uint8_t> src1(kControllerSliceBytes);
+  for (size_t i = 0; i < src0.size(); i++) {
+    src0[i] = static_cast<uint8_t>((i * 17 + 3) & 0xff);
+    src1[i] = static_cast<uint8_t>((i * 29 + 11) & 0xff);
+  }
+
+  auto run = [&](Galois16Methods method, std::array<std::vector<uint8_t>, 2>& out, std::array<bool, 2>& valid) -> bool {
+    PAR2ProcCPU cpu(2);
+    PAR2Proc parpar;
+    if (!require(parpar.init(kControllerSliceBytes, {{&cpu, 0, kControllerSliceBytes}}), "creator-style PAR2Proc init should succeed")) return false;
+    if (!require(cpu.init(method, 1, 0), "creator-style PAR2Proc CPU init should succeed")) return false;
+    if (!require(parpar.setRecoverySlices(2, exponents), "creator-style PAR2Proc should allocate two recovery slices")) return false;
+    parpar.discardOutput();
+    auto add0 = parpar.addInput(src0.data(), src0.size(), static_cast<uint16_t>(0), false);
+    add0.get();
+    auto add1 = parpar.addInput(src1.data(), src1.size(), static_cast<uint16_t>(1), false);
+    add1.get();
+    auto endFuture = parpar.endInput();
+    endFuture.get();
+    auto outFuture0 = parpar.getOutput(0, out[0].data());
+    auto outFuture1 = parpar.getOutput(1, out[1].data());
+    valid[0] = outFuture0.get();
+    valid[1] = outFuture1.get();
+    return true;
+  };
+
+  std::array<std::vector<uint8_t>, 2> xorjitOut = {
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+  };
+  std::array<std::vector<uint8_t>, 2> controlOut = {
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+      std::vector<uint8_t>(kControllerSliceBytes, 0),
+  };
+  std::array<bool, 2> xorjitValid = {false, false};
+  std::array<bool, 2> controlValid = {false, false};
+
+  if (!run(GF16_XOR_JIT_AARCH64, xorjitOut, xorjitValid)) return false;
+  if (!run(controlMethod, controlOut, controlValid)) return false;
+
+  for (unsigned output = 0; output < 2; output++) {
+    if (!(xorjitValid[output] && controlValid[output])) {
+      size_t diff = 0;
+      while (diff < xorjitOut[output].size() && xorjitOut[output][diff] == controlOut[output][diff]) diff++;
+      std::cerr << "creator-style PAR2Proc differential output=" << output
+                << " xorjit=" << xorjitValid[output]
+                << " control=" << controlValid[output]
+                << " data_equal=" << (xorjitOut[output] == controlOut[output])
+                << " first_diff=" << diff << std::endl;
+      return false;
+    }
+    if (!require(xorjitOut[output] == controlOut[output], "Creator-style PAR2Proc Xor-Jit batches should match CLMul control")) return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_direct_packed_aarch64_xorjit_roundtrip() {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
   auto src = make_block();
   auto srcWords = load_words(src);
   std::vector<uint8_t> packed(kBlockBytes * 2, 0);
@@ -1430,6 +1785,158 @@ bool test_direct_packed_aarch64_xorjit_roundtrip() {
 #endif
 }
 
+bool test_prepare_packed_cksum_aarch64_interleaves_inputs() {
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
+
+  auto src0 = make_block();
+  auto src1 = make_block();
+  std::rotate(src1.begin(), src1.begin() + 37, src1.end());
+
+  Galois16Mul gf(GF16_XOR_JIT_AARCH64);
+  std::vector<uint8_t> packed(4 * kBlockBytes, 0);
+  std::vector<uint8_t> single0(2 * kBlockBytes, 0);
+  std::vector<uint8_t> single1(2 * kBlockBytes, 0);
+  std::vector<uint8_t> expected(4 * kBlockBytes, 0);
+  std::vector<uint8_t> processed(2 * kBlockBytes, 0);
+  std::vector<uint8_t> expectedProcessed(2 * kBlockBytes, 0);
+  const uint16_t coeffs[2] = {1u, 1u};
+  void* mutScratch = gf.mutScratch_alloc();
+  if (!require(mutScratch != nullptr, "packed checksum interleave test should allocate mutable scratch")) return false;
+
+  gf.prepare_packed_cksum(packed.data(), src0.data(), src0.size(), kBlockBytes, 2, 0, 2 * kBlockBytes);
+  gf.prepare_packed_cksum(packed.data(), src1.data(), src1.size(), kBlockBytes, 2, 1, 2 * kBlockBytes);
+  gf.prepare_packed_cksum(single0.data(), src0.data(), src0.size(), kBlockBytes, 1, 0, 2 * kBlockBytes);
+  gf.prepare_packed_cksum(single1.data(), src1.data(), src1.size(), kBlockBytes, 1, 0, 2 * kBlockBytes);
+
+  std::memcpy(expected.data(), single0.data(), kBlockBytes);
+  std::memcpy(expected.data() + kBlockBytes, single1.data(), kBlockBytes);
+  std::memcpy(expected.data() + 2 * kBlockBytes, single0.data() + kBlockBytes, kBlockBytes);
+  std::memcpy(expected.data() + 3 * kBlockBytes, single1.data() + kBlockBytes, kBlockBytes);
+
+  if (!require(packed == expected, "packed checksum prepare should interleave input data and checksum blocks")) {
+    gf.mutScratch_free(mutScratch);
+    return false;
+  }
+
+  for (size_t i = 0; i < expectedProcessed.size(); i++)
+    expectedProcessed[i] = static_cast<uint8_t>(single0[i] ^ single1[i]);
+
+  gf.mul_add_multi_packed_first(2, 2, processed.data(), packed.data(), processed.size(), coeffs, mutScratch);
+  gf.mutScratch_free(mutScratch);
+  bool dataOk = std::memcmp(processed.data(), expectedProcessed.data(), kBlockBytes) == 0;
+  bool checksumOk = std::memcmp(processed.data() + kBlockBytes, expectedProcessed.data() + kBlockBytes, kBlockBytes) == 0;
+  if (!(dataOk && checksumOk)) {
+    size_t dataDiff = 0;
+    while (dataDiff < kBlockBytes && processed[dataDiff] == expectedProcessed[dataDiff]) dataDiff++;
+    size_t checksumDiff = 0;
+    while (checksumDiff < kBlockBytes &&
+           processed[kBlockBytes + checksumDiff] == expectedProcessed[kBlockBytes + checksumDiff]) checksumDiff++;
+    std::cerr << "packed checksum mul_add diff: data_ok=" << dataOk
+              << " checksum_ok=" << checksumOk
+              << " data_first_diff=" << dataDiff
+              << " checksum_first_diff=" << checksumDiff << std::endl;
+    return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_packed_cksum_first_op_xorjit_vs_clmul() {
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
+  Galois16Methods controlMethod = aarch64_clmul_control_method();
+  if (controlMethod == GF16_AUTO) return true;
+
+  auto src0 = make_block();
+  auto src1 = make_block();
+  std::rotate(src1.begin(), src1.begin() + 37, src1.end());
+  auto src0Words = load_words(src0);
+  auto src1Words = load_words(src1);
+  const uint16_t coeffs[2] = {1u, 1u};
+
+  auto run = [&](Galois16Methods method, std::vector<uint8_t>& out, bool& valid) {
+    Galois16Mul gf(method);
+    void* mutScratch = gf.mutScratch_alloc();
+    if (method == GF16_XOR_JIT_AARCH64 &&
+        !require(mutScratch != nullptr, "packed cksum differential should allocate XOR-JIT mutable scratch")) return false;
+
+    std::vector<uint8_t> packed(4 * kBlockBytes, 0);
+    std::vector<uint8_t> processed(2 * kBlockBytes, 0);
+    gf.prepare_packed_cksum(packed.data(), src0.data(), src0.size(), kBlockBytes, 2, 0, 2 * kBlockBytes);
+    gf.prepare_packed_cksum(packed.data(), src1.data(), src1.size(), kBlockBytes, 2, 1, 2 * kBlockBytes);
+    gf.mul_add_multi_packed_first(2, 2, processed.data(), packed.data(), processed.size(), coeffs, mutScratch);
+    valid = gf.finish_packed_cksum(out.data(), processed.data(), kBlockBytes, 1, 0, 2 * kBlockBytes) == 1;
+    gf.mutScratch_free(mutScratch);
+    return true;
+  };
+
+  std::vector<uint8_t> xorjitOut(kBlockBytes, 0);
+  std::vector<uint8_t> controlOut(kBlockBytes, 0);
+  bool xorjitValid = false;
+  bool controlValid = false;
+  if (!run(GF16_XOR_JIT_AARCH64, xorjitOut, xorjitValid)) return false;
+  if (!run(controlMethod, controlOut, controlValid)) return false;
+
+  if (!(xorjitValid && controlValid)) {
+    size_t diff = 0;
+    while (diff < xorjitOut.size() && xorjitOut[diff] == controlOut[diff]) diff++;
+    std::cerr << "packed cksum differential valid flags: xorjit=" << xorjitValid
+              << " control=" << controlValid
+              << " data_equal=" << (xorjitOut == controlOut)
+              << " first_diff=" << diff << std::endl;
+    return false;
+  }
+  if (!require(xorjitOut == controlOut, "Xor-Jit packed first-op should match CLMul control")) return false;
+
+  auto* outWords = reinterpret_cast<const uint16_t*>(xorjitOut.data());
+  for (size_t i = 0; i < kWords; i++) {
+    uint16_t expected = static_cast<uint16_t>(src0Words[i] ^ src1Words[i]);
+    if (!require(outWords[i] == expected, "packed cksum identity output should equal source XOR")) return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
+bool test_muladd_multi_packed_first_matches_zeroed_reference() {
+#if defined(__aarch64__)
+  if (!aarch64_xor_jit_method_available()) return true;
+  auto src0 = make_bytes(2 * kBlockBytes);
+  auto src1 = make_block();
+  src1.resize(2 * kBlockBytes);
+  for (size_t i = kBlockBytes; i < src1.size(); i++)
+    src1[i] ^= static_cast<uint8_t>(0x5au + i);
+  std::vector<uint8_t> preparedPacked(2 * src0.size(), 0);
+  for (size_t block = 0; block < src0.size(); block += kBlockBytes) {
+    size_t packedOffset = (block / kBlockBytes) * 2 * kBlockBytes;
+    gf16_xor_prepare_aarch64(preparedPacked.data() + packedOffset, src0.data() + block, kBlockBytes);
+    gf16_xor_prepare_aarch64(preparedPacked.data() + packedOffset + kBlockBytes, src1.data() + block, kBlockBytes);
+  }
+  Galois16Mul gf(GF16_XOR_JIT_AARCH64);
+  void* mutScratch = gf.mutScratch_alloc();
+  if (!require(mutScratch != nullptr, "packed first-op test should allocate mutable scratch")) return false;
+  const uint16_t coeffs[2] = {1u, 0x2345u};
+  std::vector<uint8_t> reference(src0.size(), 0);
+  std::vector<uint8_t> firstPacked(src0.size(), 0xa5);
+  std::vector<uint8_t> referencePf(src0.size(), 0);
+  std::vector<uint8_t> firstPackpf(src0.size(), 0x3c);
+  gf.mul_add_multi_packed(2, 2, reference.data(), preparedPacked.data(), reference.size(), coeffs, mutScratch);
+  gf.mul_add_multi_packed_first(2, 2, firstPacked.data(), preparedPacked.data(), firstPacked.size(), coeffs, mutScratch);
+  gf.mul_add_multi_packpf(2, 2, referencePf.data(), preparedPacked.data(), referencePf.size(), coeffs, mutScratch, preparedPacked.data(), referencePf.data());
+  gf.mul_add_multi_packpf_first(2, 2, firstPackpf.data(), preparedPacked.data(), firstPackpf.size(), coeffs, mutScratch, preparedPacked.data(), firstPackpf.data());
+  gf.mutScratch_free(mutScratch);
+  if (!require(firstPacked == reference, "packed first-op path should match zeroed packed mul_add reference")) return false;
+  if (!require(firstPackpf == referencePf, "packpf first-op path should match zeroed packpf mul_add reference")) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1461,9 +1968,17 @@ int main() {
   if (!test_galois16mul_aarch64_default_selection()) return 1;
   if (!test_aarch64_jit_unavailable_fallback()) return 1;
   if (!test_aarch64_transform_xor_layout()) return 1;
+  if (!test_muladd_multi_packed_first_matches_zeroed_reference()) return 1;
   if (!test_direct_packed_aarch64_xorjit_roundtrip()) return 1;
+  if (!test_prepare_packed_cksum_aarch64_interleaves_inputs()) return 1;
+  if (!test_packed_cksum_first_op_xorjit_vs_clmul()) return 1;
   if (!test_controller_cpu_aarch64_xorjit_roundtrip()) return 1;
   if (!test_controller_cpu_auto_aarch64_selection()) return 1;
+  if (!test_controller_cpu_xorjit_matches_clmul_for_first_batch()) return 1;
+  if (!test_controller_cpu_xorjit_matches_clmul_for_multi_output_batch()) return 1;
+  if (!test_controller_cpu_xorjit_matches_clmul_for_multi_output_batch_threaded()) return 1;
+  if (!test_controller_cpu_xorjit_matches_clmul_for_creator_style_batches()) return 1;
+  if (!test_par2proc_xorjit_matches_clmul_for_creator_style_batches()) return 1;
   if (!test_galois16mul_aarch64_partial_packsum()) return 1;
   std::cout << "SUCCESS: gf16_xor_test complete." << std::endl;
   return 0;

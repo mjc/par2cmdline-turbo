@@ -463,7 +463,6 @@ tests_gf16_xor_test_LDADD = libpar2.a $(LDADD)
 
 tests_utf8_test_SOURCES = src/utf8_test.cpp src/utf8.cpp src/utf8.h
 
-
 # List of all tests.
 # tests/test* are integration tests that use the binary.
 # $(check_PROGRAMS) is the list of compiled unit tests.

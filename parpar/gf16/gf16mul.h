@@ -127,7 +127,7 @@ class Galois16Mul {
 private:
 	void* scratch;
 	Galois16MethodInfo _info;
-	
+
 	Galois16MulRstFunc _mul_add;
 	Galois16MulPfFunc _mul_add_pf;
 #ifdef PARPAR_POW_SUPPORT
@@ -138,10 +138,14 @@ private:
 	Galois16MulFunc _mul;
 	Galois16MulMultiFunc _mul_add_multi;
 	Galois16MulStridePfFunc _mul_add_multi_stridepf;
+	Galois16MulMultiFunc _mul_add_multi_first;
+	Galois16MulStridePfFunc _mul_add_multi_stridepf_first;
 #endif
 	Galois16MulPackedFunc _mul_add_multi_packed;
 	Galois16MulPackPfFunc _mul_add_multi_packpf;
-	
+	Galois16MulPackedFunc _mul_add_multi_packed_first;
+	Galois16MulPackPfFunc _mul_add_multi_packpf_first;
+
 	static void _prepare_none(void* dst, const void* src, size_t srcLen) {
 		if(dst != src)
 			memcpy(dst, src, srcLen);
@@ -163,24 +167,24 @@ private:
 		return oldValue;
 	}
 #endif
-	
-	
+
+
 	Galois16Methods _method;
 	void setupMethod(Galois16Methods method);
-	
+
 	// disable copy constructor
 	Galois16Mul(const Galois16Mul&);
 	Galois16Mul& operator=(const Galois16Mul&);
-	
+
 #ifdef __cpp_rvalue_references
 	void move(Galois16Mul& other);
 #endif
-	
+
 public:
 	static Galois16Methods default_method(size_t regionSizeHint = 1048576, unsigned inputs = 32768, unsigned outputs = 65535, bool forInvert = false);
 	Galois16Mul(Galois16Methods method = GF16_AUTO);
 	~Galois16Mul();
-	
+
 #ifdef __cpp_rvalue_references
 	Galois16Mul(Galois16Mul&& other) noexcept {
 		move(other);
@@ -190,7 +194,7 @@ public:
 		return *this;
 	}
 #endif
-	
+
 #ifdef PARPAR_INVERT_SUPPORT
 	inline bool needPrepare() const {
 		return prepare != &Galois16Mul::_prepare_none;
@@ -207,17 +211,17 @@ public:
 		return _pow_add != NULL;
 	};
 #endif
-	
+
 	static std::vector<Galois16Methods> availableMethods(bool checkCpuid);
 	static inline const char* methodToText(Galois16Methods m) {
 		return Galois16MethodsText[(int)m];
 	}
-	
+
 	inline const Galois16MethodInfo& info() const {
 		return _info;
 	}
 	static Galois16MethodInfo info(Galois16Methods _method);
-	
+
 	inline HEDLEY_CONST bool isMultipleOfStride(size_t len) const {
 		return (len & (_info.stride-1)) == 0;
 	}
@@ -225,7 +229,7 @@ public:
 		size_t alignMask = _info.stride-1;
 		return (len + alignMask) & ~alignMask;
 	}
-	
+
 #ifdef PARPAR_INVERT_SUPPORT
 	Galois16MulTransform prepare;
 	Galois16MulUntransform finish;
@@ -247,15 +251,15 @@ public:
 	Galois16CopyCksumCheck copy_cksum_check;
 	Galois16UngrpCksumCheck finish_grp2_cksum;
 #endif
-	
+
 	HEDLEY_MALLOC void* mutScratch_alloc() const;
 	void mutScratch_free(void* mutScratch) const;
-	
+
 #ifdef PARPAR_INVERT_SUPPORT
 	inline void mul(void* dst, const void* src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) const {
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
-		
+
 		if(HEDLEY_UNLIKELY(!(coefficient & 0xfffe))) {
 			if(coefficient == 0)
 				memset(dst, 0, len);
@@ -268,7 +272,7 @@ public:
 	inline void mul_add(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) const {
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
-		
+
 		if(HEDLEY_UNLIKELY(!(coefficient & 0xfffe))) {
 			if(coefficient == 0) return;
 			_add1(dst, src, len);
@@ -276,11 +280,17 @@ public:
 		}
 		_mul_add(scratch, dst, src, len, coefficient, mutScratch);
 	}
-	
+	inline void mul_add_first(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) const {
+		assert(isMultipleOfStride(len));
+		assert(len > 0);
+
+		mul(dst, src, len, coefficient, mutScratch);
+	}
+
 	inline void mul_add_pf(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch, const void *HEDLEY_RESTRICT prefetch) const {
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
-		
+
 		if(HEDLEY_UNLIKELY(!(coefficient & 0xfffe))) {
 			if(coefficient == 0) return;
 			_add1(dst, src, len);
@@ -292,13 +302,13 @@ public:
 			_mul_add(scratch, dst, src, len, coefficient, mutScratch);
 	}
 #endif
-	
+
 #ifdef PARPAR_POW_SUPPORT
 	inline void pow(unsigned outputs, size_t offset, void **HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch) const {
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
 		assert(outputs > 0);
-		
+
 		if(HEDLEY_UNLIKELY(!(coefficient & 0xfffe))) {
 			if(coefficient == 0) {
 				for(unsigned output = 0; output < outputs; output++)
@@ -328,18 +338,18 @@ public:
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
 		assert(outputs > 0);
-		
+
 		if(HEDLEY_UNLIKELY(coefficient == 0)) return;
 		_pow_add(scratch, outputs, offset, dst, src, len, coefficient, mutScratch);
 	}
 #endif
-	
+
 #ifdef PARPAR_INVERT_SUPPORT
 	inline void mul_add_multi(unsigned regions, size_t offset, void *HEDLEY_RESTRICT dst, const void* const*HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) const {
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
 		assert(regions > 0);
-		
+
 		if(_mul_add_multi)
 			_mul_add_multi(scratch, regions, offset, dst, src, len, coefficients, mutScratch);
 		else {
@@ -354,18 +364,31 @@ public:
 			}
 		}
 	}
-	
+	inline void mul_add_multi_first(unsigned regions, size_t offset, void *HEDLEY_RESTRICT dst, const void* const*HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) const {
+		assert(isMultipleOfStride(len));
+		assert(len > 0);
+		assert(regions > 0);
+
+		if(_mul_add_multi_first) {
+			_mul_add_multi_first(scratch, regions, offset, dst, src, len, coefficients, mutScratch);
+			return;
+		}
+
+		memset((uint8_t*)dst + offset, 0, len);
+		mul_add_multi(regions, offset, dst, src, len, coefficients, mutScratch);
+	}
+
 	inline void mul_add_multi_stridepf(unsigned regions, size_t srcStride, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetch) const {
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
 		assert(srcStride > 0);
 		assert(regions > 0);
-		
+
 		if(_mul_add_multi_stridepf) {
 			_mul_add_multi_stridepf(scratch, regions, srcStride, dst, src, len, coefficients, mutScratch, prefetch);
 			return;
 		}
-		
+
 		// assume _mul_add_multi isn't set (exception: XorJit AVX512)
 		// fallback to using single multiplies
 		unsigned region = 0;
@@ -393,13 +416,27 @@ public:
 			_mul_add(scratch, dst, (const uint8_t*)src+region*srcStride, len, coefficients[region], mutScratch);
 		}
 	}
+	inline void mul_add_multi_stridepf_first(unsigned regions, size_t srcStride, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetch) const {
+		assert(isMultipleOfStride(len));
+		assert(len > 0);
+		assert(srcStride > 0);
+		assert(regions > 0);
+
+		if(_mul_add_multi_stridepf_first) {
+			_mul_add_multi_stridepf_first(scratch, regions, srcStride, dst, src, len, coefficients, mutScratch, prefetch);
+			return;
+		}
+
+		memset(dst, 0, len);
+		mul_add_multi_stridepf(regions, srcStride, dst, src, len, coefficients, mutScratch, prefetch);
+	}
 #endif
-	
+
 	inline void mul_add_multi_packed(unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) const {
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
 		assert(regions > 0);
-		
+
 		if(_mul_add_multi_packed)
 			_mul_add_multi_packed(scratch, packedRegions, regions, dst, src, len, coefficients, mutScratch);
 		else {
@@ -414,14 +451,27 @@ public:
 			}
 		}
 	}
-	
+	inline void mul_add_multi_packed_first(unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch) const {
+		assert(isMultipleOfStride(len));
+		assert(len > 0);
+		assert(regions > 0);
+
+		if(_mul_add_multi_packed_first) {
+			_mul_add_multi_packed_first(scratch, packedRegions, regions, dst, src, len, coefficients, mutScratch);
+			return;
+		}
+
+		memset(dst, 0, len);
+		mul_add_multi_packed(packedRegions, regions, dst, src, len, coefficients, mutScratch);
+	}
+
 	inline void mul_add_multi_packpf(unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetchIn, const void* HEDLEY_RESTRICT prefetchOut) const {
 		assert(isMultipleOfStride(len));
 		assert(len > 0);
 		assert(regions > 0);
-		
+
 		// TODO: mul by 1?
-		
+
 		if(_mul_add_multi_packpf) {
 			_mul_add_multi_packpf(scratch, packedRegions, regions, dst, src, len, coefficients, mutScratch, prefetchIn, prefetchOut);
 			return;
@@ -431,7 +481,7 @@ public:
 			mul_add_multi_packed(packedRegions, regions, dst, src, len, coefficients, mutScratch);
 			return;
 		}
-		
+
 		// do using single multiplies
 		unsigned region = 0;
 		size_t pfLen = len>>_info.prefetchDownscale;
@@ -476,7 +526,20 @@ public:
 			}
 		}
 	}
-	
+	inline void mul_add_multi_packpf_first(unsigned packedRegions, unsigned regions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* HEDLEY_RESTRICT prefetchIn, const void* HEDLEY_RESTRICT prefetchOut) const {
+		assert(isMultipleOfStride(len));
+		assert(len > 0);
+		assert(regions > 0);
+
+		if(_mul_add_multi_packpf_first) {
+			_mul_add_multi_packpf_first(scratch, packedRegions, regions, dst, src, len, coefficients, mutScratch, prefetchIn, prefetchOut);
+			return;
+		}
+
+		memset(dst, 0, len);
+		mul_add_multi_packpf(packedRegions, regions, dst, src, len, coefficients, mutScratch, prefetchIn, prefetchOut);
+	}
+
 };
 
 #endif
