@@ -561,6 +561,7 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	size_t codeBytes = (size_t)((uint8_t*)code - (uint8_t*)codeBuf);
 	ASSUME(codeBytes <= words * sizeof(uint32_t));
 	if(!gf16_xor_aarch64_jit_copy(cache->jitPage, codeBuf, codeBytes)) {
+		cache->singleValid = 0;
 		cache->multiValid = 0;
 		return 0;
 	}
@@ -1104,9 +1105,7 @@ void* gf16_xor_jit_init_mut_aarch64() {
 	if(gf16_xor_available_aarch64) {
 		ret->jitPage = gf16_xor_aarch64_jit_alloc_page(&ret->jitLen);
 		if(!ret->jitPage) {
-			ALIGN_FREE(ret);
 			gf16_xor_available_aarch64 = 0;
-			return NULL;
 		}
 	}
 #endif

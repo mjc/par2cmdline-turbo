@@ -120,11 +120,24 @@ bool test_replace_word() {
   std::vector<uint8_t> prepared(kBlockBytes, 0);
   uint16_t oldValue = gf16_xor16_replace_word_aarch64(prepared.data(), 9, 0xa55au);
   if (!require(oldValue == 0, "replace_word should return previous value")) return false;
+  oldValue = gf16_xor16_replace_word_aarch64(prepared.data(), 9, 0x1234u);
+  if (!require(oldValue == 0xa55au, "replace_word should return overwritten value")) return false;
+  oldValue = gf16_xor16_replace_word_aarch64(prepared.data(), 31, 0xbeefu);
+  if (!require(oldValue == 0, "replace_word should return zero for a previously unset word")) return false;
+
+  std::vector<uint16_t> expectedWords(kWords, 0);
+  expectedWords[9] = 0x1234u;
+  expectedWords[31] = 0xbeefu;
+  std::vector<uint8_t> expectedPrepared(kBlockBytes, 0);
+  gf16_xor_prepare_aarch64(expectedPrepared.data(), expectedWords.data(), expectedPrepared.size());
+  if (!require(prepared == expectedPrepared, "replace_word transform layout should match prepare output")) return false;
+
   gf16_xor_finish_aarch64(prepared.data(), prepared.size());
   auto* words = reinterpret_cast<const uint16_t*>(prepared.data());
-  if (!require(words[9] == 0xa55au, "replace_word should update the requested logical word")) return false;
+  if (!require(words[9] == 0x1234u, "replace_word should update the requested logical word")) return false;
+  if (!require(words[31] == 0xbeefu, "replace_word should update a second logical word")) return false;
   for (size_t i = 0; i < kWords; i++) {
-    if (i == 9) continue;
+    if (i == 9 || i == 31) continue;
     if (!require(words[i] == 0, "replace_word should not disturb other words")) return false;
   }
   return true;
@@ -283,6 +296,9 @@ bool test_coefficient_zero_paths() {
   auto mulAddOut = dstBytes;
   auto mulAddPfOut = dstBytes;
   auto multiOut = dstBytes;
+  auto strideOut = dstBytes;
+  auto packedOut = dstBytes;
+  auto packpfOut = dstBytes;
   auto mixedZeroOut = dstBytes;
   auto mixedNonzeroOut = dstBytes;
 
@@ -291,6 +307,9 @@ bool test_coefficient_zero_paths() {
   gf16_xor_prepare_aarch64(mulAddOut.data(), dstBytes.data(), mulAddOut.size());
   gf16_xor_prepare_aarch64(mulAddPfOut.data(), dstBytes.data(), mulAddPfOut.size());
   gf16_xor_prepare_aarch64(multiOut.data(), dstBytes.data(), multiOut.size());
+  gf16_xor_prepare_aarch64(strideOut.data(), dstBytes.data(), strideOut.size());
+  gf16_xor_prepare_aarch64(packedOut.data(), dstBytes.data(), packedOut.size());
+  gf16_xor_prepare_aarch64(packpfOut.data(), dstBytes.data(), packpfOut.size());
   gf16_xor_prepare_aarch64(mixedZeroOut.data(), dstBytes.data(), mixedZeroOut.size());
   gf16_xor_prepare_aarch64(mixedNonzeroOut.data(), dstBytes.data(), mixedNonzeroOut.size());
 
@@ -324,6 +343,34 @@ bool test_coefficient_zero_paths() {
   expectedNoOp = multiOut;
   gf16_xor_jit_muladd_multi_aarch64(nullptr, 2, 0, multiOut.data(), srcPtrs, multiOut.size(), coeffs, mutScratch);
   if (!require(multiOut == expectedNoOp, "_mul_add_multi zero coefficients should leave transformed destination unchanged")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+
+  std::vector<uint8_t> preparedStride(2 * preparedSrc.size());
+  std::memcpy(preparedStride.data(), preparedSrc.data(), preparedSrc.size());
+  std::memcpy(preparedStride.data() + preparedSrc.size(), preparedSrc.data(), preparedSrc.size());
+  std::vector<uint8_t> preparedPacked(2 * preparedSrc.size());
+  for (size_t block = 0; block < preparedSrc.size(); block += kBlockBytes) {
+    size_t packedOffset = (block / kBlockBytes) * 2 * kBlockBytes;
+    std::memcpy(preparedPacked.data() + packedOffset, preparedSrc.data() + block, kBlockBytes);
+    std::memcpy(preparedPacked.data() + packedOffset + kBlockBytes, preparedSrc.data() + block, kBlockBytes);
+  }
+  expectedNoOp = strideOut;
+  gf16_xor_jit_muladd_multi_stridepf_aarch64(nullptr, 2, preparedSrc.size(), strideOut.data(), preparedStride.data(), strideOut.size(), coeffs, mutScratch, preparedStride.data());
+  if (!require(strideOut == expectedNoOp, "_mul_add_multi_stridepf zero coefficients should leave transformed destination unchanged")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+  expectedNoOp = packedOut;
+  gf16_xor_jit_muladd_multi_packed_aarch64(nullptr, 2, 2, packedOut.data(), preparedPacked.data(), packedOut.size(), coeffs, mutScratch);
+  if (!require(packedOut == expectedNoOp, "_mul_add_multi_packed zero coefficients should leave transformed destination unchanged")) {
+    gf16_xor_jit_uninit_aarch64(mutScratch);
+    return false;
+  }
+  expectedNoOp = packpfOut;
+  gf16_xor_jit_muladd_multi_packpf_aarch64(nullptr, 2, 2, packpfOut.data(), preparedPacked.data(), packpfOut.size(), coeffs, mutScratch, preparedPacked.data(), packpfOut.data());
+  if (!require(packpfOut == expectedNoOp, "_mul_add_multi_packpf zero coefficients should leave transformed destination unchanged")) {
     gf16_xor_jit_uninit_aarch64(mutScratch);
     return false;
   }
