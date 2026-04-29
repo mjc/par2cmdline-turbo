@@ -54,6 +54,94 @@ std::vector<uint8_t> make_bytes(size_t size) {
   return data;
 }
 
+size_t align_to_block(size_t value) {
+  return (value + kBlockBytes - 1) & ~(kBlockBytes - 1);
+}
+
+void ref_xor_prepare_block(uint8_t* dst, const uint8_t* src) {
+  std::memset(dst, 0, kBlockBytes);
+  const uint16_t* in = reinterpret_cast<const uint16_t*>(src);
+  uint16_t* out = reinterpret_cast<uint16_t*>(dst);
+  for (unsigned group = 0; group < 8; group++) {
+    for (unsigned word = 0; word < 16; word++) {
+      uint16_t value = in[group * 16 + word];
+      uint16_t wordMask = static_cast<uint16_t>(1u << word);
+      for (unsigned bit = 0; bit < 16; bit++) {
+        if (value & static_cast<uint16_t>(1u << (15 - bit)))
+          out[bit * 8 + group] |= wordMask;
+      }
+    }
+  }
+}
+
+void ref_xor_prepare(uint8_t* dst, const uint8_t* src, size_t srcLen) {
+  size_t fullLen = srcLen - (srcLen % kBlockBytes);
+  for (size_t offset = 0; offset < fullLen; offset += kBlockBytes)
+    ref_xor_prepare_block(dst + offset, src + offset);
+  if (srcLen != fullLen) {
+    uint8_t block[kBlockBytes] = {0};
+    std::memcpy(block, src + fullLen, srcLen - fullLen);
+    ref_xor_prepare_block(dst + fullLen, block);
+  }
+}
+
+void ref_xor_finish_block(uint8_t* dst, const uint8_t* src) {
+  const uint16_t* in = reinterpret_cast<const uint16_t*>(src);
+  uint16_t* out = reinterpret_cast<uint16_t*>(dst);
+  for (unsigned group = 0; group < 8; group++) {
+    for (unsigned word = 0; word < 16; word++) {
+      uint16_t wordMask = static_cast<uint16_t>(1u << word);
+      uint16_t value = 0;
+      for (unsigned bit = 0; bit < 16; bit++) {
+        value <<= 1;
+        value |= !!(in[bit * 8 + group] & wordMask);
+      }
+      out[group * 16 + word] = value;
+    }
+  }
+}
+
+void ref_xor_finish(uint8_t* dst, const uint8_t* src, size_t len) {
+  for (size_t offset = 0; offset < len; offset += kBlockBytes)
+    ref_xor_finish_block(dst + offset, src + offset);
+}
+
+bool test_prepare_finish_against_scalar_reference() {
+#if defined(__aarch64__)
+  const size_t sizes[] = {1, 31, kBlockBytes, kBlockBytes + 73, 2 * kBlockBytes};
+  for (size_t sizeIndex = 0; sizeIndex < sizeof(sizes) / sizeof(sizes[0]); sizeIndex++) {
+    size_t srcLen = sizes[sizeIndex];
+    size_t preparedLen = align_to_block(srcLen);
+    std::vector<std::vector<uint8_t> > cases;
+    cases.push_back(std::vector<uint8_t>(srcLen, 0));
+    cases.push_back(std::vector<uint8_t>(srcLen, 0xff));
+    cases.push_back(make_bytes(srcLen));
+    for (size_t bit = 0; bit < srcLen * 8 && bit < 64; bit++) {
+      std::vector<uint8_t> walking(srcLen, 0);
+      walking[bit >> 3] = static_cast<uint8_t>(1u << (bit & 7));
+      cases.push_back(walking);
+    }
+
+    for (size_t caseIndex = 0; caseIndex < cases.size(); caseIndex++) {
+      std::vector<uint8_t> expectedPrepared(preparedLen, 0);
+      std::vector<uint8_t> actualPrepared(preparedLen, 0);
+      ref_xor_prepare(expectedPrepared.data(), cases[caseIndex].data(), srcLen);
+      gf16_xor_prepare_aarch64(actualPrepared.data(), cases[caseIndex].data(), srcLen);
+      if (!require(actualPrepared == expectedPrepared, "AArch64 XOR prepare should match scalar transform reference")) return false;
+
+      std::vector<uint8_t> expectedFinished(preparedLen, 0);
+      std::vector<uint8_t> actualFinished = actualPrepared;
+      ref_xor_finish(expectedFinished.data(), expectedPrepared.data(), preparedLen);
+      gf16_xor_finish_aarch64(actualFinished.data(), preparedLen);
+      if (!require(actualFinished == expectedFinished, "AArch64 XOR finish should match scalar transform reference")) return false;
+    }
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
 bool test_prepare_finish_roundtrip() {
 #if defined(__aarch64__)
   auto src = make_block();
@@ -1066,6 +1154,9 @@ bool test_galois16mul_aarch64_method() {
   if (!require(gf.info().alignment == 16, "AArch64 XOR-JIT alignment should be 16")) return false;
   if (!require(gf.info().stride == kBlockBytes, "AArch64 XOR-JIT stride should be 256")) return false;
   if (!require(gf.info().cksumSize == 16, "AArch64 XOR-JIT checksum size should be 16")) return false;
+  if (!require(gf.info().prefetchDownscale == 1, "AArch64 XOR-JIT prefetch downscale should be 1")) return false;
+  if (!require(gf.info().idealInputMultiple == 1, "AArch64 XOR-JIT ideal input multiple should be 1")) return false;
+  if (!require(gf.info().idealChunkSize == 64 * 1024, "AArch64 XOR-JIT ideal chunk size should be 64KiB")) return false;
 
   auto srcBytes = make_block();
   auto dstBytes = make_block();
@@ -1343,6 +1434,7 @@ bool test_direct_packed_aarch64_xorjit_roundtrip() {
 
 int main() {
   gfmat_init();
+  if (!test_prepare_finish_against_scalar_reference()) return 1;
   if (!test_prepare_finish_roundtrip()) return 1;
   if (!test_lane_order()) return 1;
   if (!test_dependency_builder()) return 1;
