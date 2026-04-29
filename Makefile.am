@@ -172,6 +172,7 @@ libparpar_gf16_vpclgfni_a_SOURCES = parpar/gf16/gf16pmul_vpclgfni.c
 libparpar_gf16_vpclgfni_a_CFLAGS = $(CFLAGS_VPCLMUL) $(CFLAGS_GFNI) $(libparpar_gf16_a_CFLAGS)
 
 libparpar_gf16_neon_a_SOURCES = \
+	parpar/gf16/gf16_xor_aarch64.c \
 	parpar/gf16/gf16_shuffle_neon.c \
 	parpar/gf16/gf16_clmul_neon.c \
 	parpar/gf16/gf_add_neon.c \
@@ -331,9 +332,9 @@ AM_CPPFLAGS = -Wall -DNDEBUG -DPARPAR_ENABLE_HASHER_MD5CRC -DPARPAR_INVERT_SUPPO
 AM_CXXFLAGS = -std=c++14 $(PTHREAD_CFLAGS)
 
 EXTRA_DIST = ROADMAP \
-			 man/par2.1 \
-			 automake.sh \
-			 tests/flatdata.tar.gz \
+				 man/par2.1 \
+				 automake.sh \
+				 tests/flatdata.tar.gz \
 			 tests/flatdata-par1files.tar.gz \
 			 tests/flatdata-par2files.tar.gz \
 			 tests/subdirdata.tar.gz \
@@ -428,7 +429,7 @@ EXTRA_DIST = ROADMAP \
 
 # Programs that need to be compiled for the test suite.
 # These are the unit tests.
-check_PROGRAMS = tests/letype_test tests/crc_test tests/md5_test tests/diskfile_test tests/libpar2_test tests/commandline_test tests/descriptionpacket_test tests/criticalpacket_test tests/reedsolomon_test tests/galois_test tests/utf8_test
+check_PROGRAMS = tests/letype_test tests/crc_test tests/md5_test tests/diskfile_test tests/libpar2_test tests/commandline_test tests/descriptionpacket_test tests/criticalpacket_test tests/reedsolomon_test tests/galois_test tests/gf16_xor_test tests/utf8_test
 
 tests_letype_test_SOURCES = src/letype_test.cpp src/letype.h
 
@@ -457,13 +458,16 @@ tests_reedsolomon_test_SOURCES = src/reedsolomon_test.cpp src/reedsolomon.cpp sr
 
 tests_galois_test_SOURCES = src/galois_test.cpp src/galois.cpp src/galois.h
 
-tests_utf8_test_SOURCES = src/utf8_test.cpp src/utf8.cpp src/utf8.h
+tests_gf16_xor_test_SOURCES = src/gf16_xor_test.cpp
+tests_gf16_xor_test_LDADD = libpar2.a $(LDADD)
 
+tests_utf8_test_SOURCES = src/utf8_test.cpp src/utf8.cpp src/utf8.h
 
 # List of all tests.
 # tests/test* are integration tests that use the binary.
 # $(check_PROGRAMS) is the list of compiled unit tests.
 TESTS = tests/test1 \
+		tests/gf16_xor_test \
 		tests/test2 \
 		tests/test3 \
 		tests/test4 \
