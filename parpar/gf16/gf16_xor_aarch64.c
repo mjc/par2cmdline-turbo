@@ -291,10 +291,6 @@ static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_add_imm(unsigned rd, 
 	return 0x91000000u | ((imm12 & 0xfffu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
 }
 
-static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_add_reg(unsigned rd, unsigned rn, unsigned rm) {
-	return 0x8B000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
-}
-
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_sub_imm(unsigned rd, unsigned rn, unsigned imm12) {
 	return 0xD1000000u | ((imm12 & 0xfffu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
 }
@@ -307,12 +303,12 @@ static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_ldr64(unsigned rt, un
 	return 0xF9400000u | (((offsetBytes >> 3) & 0xfffu) << 10) | ((rn & 31u) << 5) | (rt & 31u);
 }
 
-static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_ldrq(unsigned vt, unsigned rn, unsigned offsetBytes) {
-	return 0x3DC00000u | (((offsetBytes >> 4) & 0xfffu) << 10) | ((rn & 31u) << 5) | (vt & 31u);
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_ldpq(unsigned vt, unsigned vt2, unsigned rn, unsigned offsetBytes) {
+	return 0xAD400000u | (((offsetBytes >> 4) & 0x7fu) << 15) | ((vt2 & 31u) << 10) | ((rn & 31u) << 5) | (vt & 31u);
 }
 
-static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_strq(unsigned vt, unsigned rn, unsigned offsetBytes) {
-	return 0x3D800000u | (((offsetBytes >> 4) & 0xfffu) << 10) | ((rn & 31u) << 5) | (vt & 31u);
+static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_stpq(unsigned vt, unsigned vt2, unsigned rn, unsigned offsetBytes) {
+	return 0xAD000000u | (((offsetBytes >> 4) & 0x7fu) << 15) | ((vt2 & 31u) << 10) | ((rn & 31u) << 5) | (vt & 31u);
 }
 
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_eor16b(unsigned vd, unsigned vn, unsigned vm) {
@@ -327,23 +323,19 @@ static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_mov16b(unsigned vd, u
 	return 0x4EA01C00u | ((vn & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u);
 }
 
-static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_movz(unsigned rd, uint16_t imm16, unsigned shift) {
-	return 0xD2800000u | ((shift & 3u) << 21) | ((uint32_t)imm16 << 5) | (rd & 31u);
-}
-
 static HEDLEY_ALWAYS_INLINE uint32_t gf16_xor_aarch64_emit_b_cond(int32_t wordOffset, unsigned cond) {
 	return 0x54000000u | ((((uint32_t)wordOffset) & 0x7ffffu) << 5) | (cond & 0xfu);
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_save_preserved(uint32_t** code) {
 	write32((*code)++, gf16_xor_aarch64_emit_sub_imm(31, 31, 128));
-	for(unsigned lane=8; lane<16; lane++)
-		write32((*code)++, gf16_xor_aarch64_emit_strq(lane, 31, (lane - 8) * GF16_XOR_AARCH64_WIDTH));
+	for(unsigned lane=8; lane<16; lane += 2)
+		write32((*code)++, gf16_xor_aarch64_emit_stpq(lane, lane+1, 31, (lane - 8) * GF16_XOR_AARCH64_WIDTH));
 }
 
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_emit_restore_preserved(uint32_t** code) {
-	for(unsigned lane=8; lane<16; lane++)
-		write32((*code)++, gf16_xor_aarch64_emit_ldrq(lane, 31, (lane - 8) * GF16_XOR_AARCH64_WIDTH));
+	for(unsigned lane=8; lane<16; lane += 2)
+		write32((*code)++, gf16_xor_aarch64_emit_ldpq(lane, lane+1, 31, (lane - 8) * GF16_XOR_AARCH64_WIDTH));
 	write32((*code)++, gf16_xor_aarch64_emit_add_imm(31, 31, 128));
 }
 
@@ -620,6 +612,11 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_stride_scale(unsigned srcScale,
 	return 1;
 }
 
+static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_aarch64_multi_src_reg(unsigned srcIndex) {
+	ASSUME(srcIndex < GF16_XOR_AARCH64_MULTI_REGIONS);
+	return 9 + srcIndex;
+}
+
 static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	const struct gf16_xor_aarch64_scratch* scratch, struct gf16_xor_aarch64_mutscratch* cache, uint16_t coefficient, uint8_t mode
 ) {
@@ -643,19 +640,19 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_aarch64_write_jit(
 	uint32_t* code = codeBuf;
 	gf16_xor_aarch64_emit_save_preserved(&code);
 	uint32_t* loop = code;
-	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
-		write32(code++, gf16_xor_aarch64_emit_ldrq(16 + lane, 1, lane*GF16_XOR_AARCH64_WIDTH));
+	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane += 2)
+		write32(code++, gf16_xor_aarch64_emit_ldpq(16 + lane, 16 + lane + 1, 1, lane*GF16_XOR_AARCH64_WIDTH));
 	if(mode == GF16_XOR_AARCH64_MODE_APPLY) {
-		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
-			write32(code++, gf16_xor_aarch64_emit_ldrq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
+		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane += 2)
+			write32(code++, gf16_xor_aarch64_emit_ldpq(lane, lane+1, 0, lane*GF16_XOR_AARCH64_WIDTH));
 	} else {
 		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 			write32(code++, gf16_xor_aarch64_emit_eor16b(lane, lane, lane));
 	}
 	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 		gf16_xor_aarch64_emit_xor_mask(&code, lane, masks[lane], mode == GF16_XOR_AARCH64_MODE_APPLY);
-	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
-		write32(code++, gf16_xor_aarch64_emit_strq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
+	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane += 2)
+		write32(code++, gf16_xor_aarch64_emit_stpq(lane, lane+1, 0, lane*GF16_XOR_AARCH64_WIDTH));
 	write32(code++, gf16_xor_aarch64_emit_add_imm(0, 0, GF16_XOR_AARCH64_STRIDE));
 	write32(code++, gf16_xor_aarch64_emit_add_imm(1, 1, GF16_XOR_AARCH64_STRIDE));
 	write32(code++, gf16_xor_aarch64_emit_subs_imm(2, 2, GF16_XOR_AARCH64_STRIDE));
@@ -692,40 +689,43 @@ static HEDLEY_ALWAYS_INLINE int gf16_xor_aarch64_write_multi_jit(
 	unsigned scaledStride;
 	if(!gf16_xor_aarch64_stride_scale(srcScale, &scaledStride))
 		return 0;
-	size_t words = GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + 1 + 16 + 16 + 4 + 1;
+	unsigned srcStepWords = (scaledStride + 4094) / 4095;
+	size_t words = GF16_XOR_AARCH64_SAVE_RESTORE_WORDS + GF16_XOR_AARCH64_MULTI_REGIONS + 16 + 16 + 4 + 1;
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
 		gf16_xor_aarch64_build_masks_with_scratch(scratch, coefficients[srcIndex], masks[srcIndex]);
-		words += 2 + GF16_XOR_AARCH64_LANES;
+		words += 1 + GF16_XOR_AARCH64_LANES + srcStepWords;
 		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 			words += gf16_xor_aarch64_mask_emit_words(masks[srcIndex][lane], 1);
 	}
-	words += ((scaledStride + 4094) / 4095);
 	if(words * sizeof(uint32_t) > cache->jitLen)
 		return 0;
 	uint32_t codeBuf[words];
 	uint32_t* code = codeBuf;
 	gf16_xor_aarch64_emit_save_preserved(&code);
-	write32(code++, gf16_xor_aarch64_emit_movz(3, 0, 0));
+	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++)
+		write32(code++, gf16_xor_aarch64_emit_ldr64(gf16_xor_aarch64_multi_src_reg(srcIndex), 1, srcIndex * sizeof(void*)));
 	uint32_t* loop = code;
 	if(mode == GF16_XOR_AARCH64_MODE_APPLY) {
-		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
-			write32(code++, gf16_xor_aarch64_emit_ldrq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
+		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane += 2)
+			write32(code++, gf16_xor_aarch64_emit_ldpq(lane, lane+1, 0, lane*GF16_XOR_AARCH64_WIDTH));
 	} else {
 		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 			write32(code++, gf16_xor_aarch64_emit_eor16b(lane, lane, lane));
 	}
 	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
-		write32(code++, gf16_xor_aarch64_emit_ldr64(9, 1, srcIndex * sizeof(void*)));
-		write32(code++, gf16_xor_aarch64_emit_add_reg(9, 9, 3));
-		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
-			write32(code++, gf16_xor_aarch64_emit_ldrq(16 + lane, 9, lane * GF16_XOR_AARCH64_WIDTH));
+		unsigned srcReg = gf16_xor_aarch64_multi_src_reg(srcIndex);
+		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane += 2)
+			write32(code++, gf16_xor_aarch64_emit_ldpq(16 + lane, 16 + lane + 1, srcReg, lane * GF16_XOR_AARCH64_WIDTH));
 		for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
 			gf16_xor_aarch64_emit_xor_mask(&code, lane, masks[srcIndex][lane], 1);
 	}
-	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane++)
-		write32(code++, gf16_xor_aarch64_emit_strq(lane, 0, lane*GF16_XOR_AARCH64_WIDTH));
+	for(unsigned lane=0; lane<GF16_XOR_AARCH64_LANES; lane += 2)
+		write32(code++, gf16_xor_aarch64_emit_stpq(lane, lane+1, 0, lane*GF16_XOR_AARCH64_WIDTH));
 	write32(code++, gf16_xor_aarch64_emit_add_imm(0, 0, GF16_XOR_AARCH64_STRIDE));
-	gf16_xor_aarch64_emit_add_scaled_imm(&code, 3, 3, scaledStride);
+	for(unsigned srcIndex=0; srcIndex<srcCount; srcIndex++) {
+		unsigned srcReg = gf16_xor_aarch64_multi_src_reg(srcIndex);
+		gf16_xor_aarch64_emit_add_scaled_imm(&code, srcReg, srcReg, scaledStride);
+	}
 	write32(code++, gf16_xor_aarch64_emit_subs_imm(2, 2, GF16_XOR_AARCH64_STRIDE));
 	int32_t branchOffset = (int32_t)(loop - code);
 	write32(code++, gf16_xor_aarch64_emit_b_cond(branchOffset, 1));

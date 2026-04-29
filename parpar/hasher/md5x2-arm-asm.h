@@ -15,7 +15,21 @@
 // GCC refuses to allow >9 registers in Thumb mode; Clang has no qualms, as long as it's Thumb2
 # define _MD5x2_UPDATEFN_ATTRIB  __attribute__((target("arm")))
 #endif
-static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, const uint8_t* const* HEDLEY_RESTRICT data, size_t offset) {
+#ifndef MD5X2_ARM_ASM_FN
+# define MD5X2_ARM_ASM_FN md5_process_block_x2_scalar
+#endif
+#if defined(MD5X2_FUSED_CRC_STATE) && defined(__aarch64__)
+# define MD5X2_CRC_DECL uint32_t crc = *MD5X2_FUSED_CRC_STATE;
+# define MD5X2_CRC_OUT , [CRC]"+&r"(crc)
+# define MD5X2_CRC_UPDATE "crc32w %w[CRC], %w[CRC], " REG(TMP1) "\n"
+# define MD5X2_CRC_STORE *MD5X2_FUSED_CRC_STATE = crc;
+#else
+# define MD5X2_CRC_DECL
+# define MD5X2_CRC_OUT
+# define MD5X2_CRC_UPDATE
+# define MD5X2_CRC_STORE
+#endif
+static HEDLEY_ALWAYS_INLINE void MD5X2_ARM_ASM_FN(uint32_t* state, const uint8_t* const* HEDLEY_RESTRICT data, size_t offset) {
 	UNUSED(offset);
 	uint32_t A1 = state[0];
 	uint32_t B1 = state[1];
@@ -27,6 +41,7 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 	uint32_t D2 = state[7];
 	
 	uint32_t tmp1, tmp2;
+	MD5X2_CRC_DECL
 	
 #ifdef __aarch64__
 # define SETI_L(dst, x) "mov %w[" dst "], #" STR(x) "\n"
@@ -55,14 +70,16 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 #if __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
 # define LD2(NEXT_IN1, NEXT_IN2) \
 	"ldr " REG(TMP1) ", " NEXT_IN1 "\n" \
-	"ldr " REG(TMP2) ", " NEXT_IN2 "\n"
+	"ldr " REG(TMP2) ", " NEXT_IN2 "\n" \
+	MD5X2_CRC_UPDATE
 #else
 // REV requires ARMv6
 # define LD2(NEXT_IN1, NEXT_IN2) \
 	"ldr " REG(TMP1) ", " NEXT_IN1 "\n" \
 	"ldr " REG(TMP2) ", " NEXT_IN2 "\n" \
 	"rev " REG(TMP1) ", " REG(TMP1) "\n" \
-	"rev " REG(TMP2) ", " REG(TMP2) "\n"
+	"rev " REG(TMP2) ", " REG(TMP2) "\n" \
+	MD5X2_CRC_UPDATE
 #endif
 
 #define ROUND_F(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN1, NEXT_IN2, KL, KH, R) \
@@ -176,6 +193,7 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 		"rev " REG(TMP1) ", " REG(TMP1) "\n"
 		"rev " REG(TMP2) ", " REG(TMP2) "\n"
 #endif
+		MD5X2_CRC_UPDATE
 		RF4( 4,  8, 12, 16,  0xa478, 0xd76a, 0xb756, 0xe8c7, 0x70db, 0x2420, 0xceee, 0xc1bd)
 		RF4(20, 24, 28, 32,  0x0faf, 0xf57c, 0xc62a, 0x4787, 0x4613, 0xa830, 0x9501, 0xfd46)
 		RF4(36, 40, 44, 48,  0x98d8, 0x6980, 0xf7af, 0x8b44, 0x5bb1, 0xffff, 0xd7be, 0x895c)
@@ -201,7 +219,7 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 		ROUND_I_LAST(B1, C1, D1, A1, B2, C2, D2, A2, 0xd390, 0xeb86, 11)
 	: [A1]"+&r"(A1), [B1]"+&r"(B1), [C1]"+&r"(C1), [D1]"+&r"(D1),
 	  [A2]"+&r"(A2), [B2]"+&r"(B2), [C2]"+&r"(C2), [D2]"+&r"(D2),
-	  [TMP1]"=&r"(tmp1), [TMP2]"=&r"(tmp2)
+	  [TMP1]"=&r"(tmp1), [TMP2]"=&r"(tmp2) MD5X2_CRC_OUT
 	: [i0]"r"(data[0]), [i1]"r"(data[1])
 	:
 	);
@@ -213,6 +231,7 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 	state[5] += B2;
 	state[6] += C2;
 	state[7] += D2;
+	MD5X2_CRC_STORE
 #undef ROUND_F
 #undef ROUND_G
 #undef ROUND_H
@@ -227,4 +246,8 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 #undef SETI_H
 #undef ROR_ADD
 #undef REG
+#undef MD5X2_CRC_STORE
+#undef MD5X2_CRC_UPDATE
+#undef MD5X2_CRC_OUT
+#undef MD5X2_CRC_DECL
 }

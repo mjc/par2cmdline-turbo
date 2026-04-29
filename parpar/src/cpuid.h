@@ -137,17 +137,22 @@ static unsigned long getauxval(unsigned long cap) {
 #   define CPU_HAS_ARMCRC (IsProcessorFeaturePresent(PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE))
 #  elif defined(__APPLE__)
 #   undef CPU_HAS_NEON
-#   define CPU_HAS_NEON (cpuHasFeature("hw.optional.neon"))
 #   undef CPU_HAS_ARMCRC
-#   define CPU_HAS_ARMCRC (cpuHasFeature("hw.optional.armv8_crc32"))
+#   ifdef __aarch64__
+#    define CPU_HAS_NEON (cpuHasFeature("hw.optional.neon", true))
+#    define CPU_HAS_ARMCRC (cpuHasFeature("hw.optional.armv8_crc32", true))
+#   else
+#    define CPU_HAS_NEON (cpuHasFeature("hw.optional.neon", false))
+#    define CPU_HAS_ARMCRC (cpuHasFeature("hw.optional.armv8_crc32", false))
+#   endif
 #   undef CPU_HAS_NEON_SHA3
-#   define CPU_HAS_NEON_SHA3 (cpuHasFeature("hw.optional.armv8_2_sha3") || cpuHasFeature("hw.optional.arm.FEAT_SHA3"))
-	static inline bool cpuHasFeature(const char* feature) {
+#   define CPU_HAS_NEON_SHA3 (cpuHasFeature("hw.optional.armv8_2_sha3", false) || cpuHasFeature("hw.optional.arm.FEAT_SHA3", false))
+	static inline bool cpuHasFeature(const char* feature, bool fallback) {
 		int supported = 0;
 		size_t len = sizeof(supported);
 		if(sysctlbyname(feature, &supported, &len, NULL, 0) == 0)
 			return (bool)supported;
-		return false;
+		return fallback;
 	}
 #  endif
 # endif
