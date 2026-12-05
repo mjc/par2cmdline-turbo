@@ -128,3 +128,25 @@ bool RecoveryPacket::Load(DiskFile      *_diskfile,
   // Read the rest of the packet header
   return diskfile->Read(offset + sizeof(packet.header), &packet.exponent, sizeof(packet)-sizeof(packet.header));
 }
+
+bool RecoveryPacket::Load(DiskFile      *_diskfile,
+                          u64            _offset,
+                          PACKET_HEADER &_header,
+                          const leu32   &_exponent)
+{
+  diskfile = _diskfile;
+  offset = _offset;
+
+  if (_header.length <= sizeof(packet))
+  {
+    return false;
+  }
+
+  packet.header = _header;
+  packet.exponent = _exponent;
+
+  datablock.SetLocation(diskfile, offset + sizeof(packet));
+  datablock.SetLength(packet.header.length - sizeof(packet));
+
+  return true;
+}

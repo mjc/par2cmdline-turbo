@@ -392,6 +392,12 @@ bool Par2Repairer::LoadPacketsFromFile(std::string filename)
     size_t buffersize = (size_t)std::min((u64)1048576, filesize);
     u8 *buffer = new u8[buffersize];
 
+#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
+    std::vector<u8> batchbuf;
+    std::unique_ptr<MD5Multi> batch_md5;
+    size_t batch_md5_count = 0;
+#endif
+
     // Progress indicator
     ProgressMeter<u64> progress(sout, "Loading: ", filesize);
 
@@ -463,6 +469,101 @@ bool Par2Repairer::LoadPacketsFromFile(std::string filename)
         offset++;
         continue;
       }
+
+#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
+      // Fast path: batch consecutive same-length recovery packets and verify
+      // their MD5 hashes in parallel with SIMD multi-buffer MD5.
+      if (recoveryblockpacket_type == header.type &&
+          header.length >= 4096 &&
+          header.length <= 2 * 1024 * 1024 &&
+          offset + 2 * (u64)header.length <= filesize)
+      {
+        const size_t pktlen = (size_t)header.length;
+        const size_t max_by_mem = (8 * 1024 * 1024) / pktlen;
+        const size_t max_by_eof = (size_t)((filesize - offset) / pktlen);
+        const size_t max_batch = std::min<size_t>(32, std::min(max_by_mem, max_by_eof));
+
+        if (max_batch >= 2)
+        {
+          const size_t want_bytes = max_batch * pktlen;
+          if (batchbuf.size() < want_bytes)
+            batchbuf.resize(want_bytes);
+
+          if (diskfile->Read(offset, batchbuf.data(), want_bytes))
+          {
+            PACKET_HEADER hdrs[32];
+            const void *ptrs[32];
+            size_t batch_count = 0;
+
+            for (size_t i = 0; i < max_batch; ++i)
+            {
+              const u8 *pkt = batchbuf.data() + i * pktlen;
+              PACKET_HEADER h;
+              memcpy(&h, pkt, sizeof(PACKET_HEADER));
+              if (h.magic != packet_magic ||
+                  (u64)h.length != (u64)pktlen ||
+                  h.type != recoveryblockpacket_type)
+                break;
+              hdrs[batch_count] = h;
+              ptrs[batch_count] = pkt + offsetof(PACKET_HEADER, setid);
+              ++batch_count;
+            }
+
+            if (batch_count >= 2)
+            {
+              if (!batch_md5 || batch_md5_count != batch_count)
+              {
+                batch_md5.reset(new MD5Multi((int)batch_count));
+                batch_md5_count = batch_count;
+              }
+              else
+              {
+                batch_md5->reset();
+              }
+
+              batch_md5->update(ptrs, pktlen - offsetof(PACKET_HEADER, setid));
+              batch_md5->end();
+
+              MD5Hash hashes[32];
+              batch_md5->get(hashes);
+
+              const u64 batch_start = offset;
+              for (size_t i = 0; i < batch_count; ++i)
+              {
+                const u64 pkt_off = batch_start + (u64)i * pktlen;
+                if (hashes[i] != hdrs[i].hash)
+                {
+                  // Corrupt packet: fall back to exact byte-by-byte magic scan.
+                  offset = pkt_off + 1;
+                  break;
+                }
+
+                if (firstpacket)
+                {
+                  setid = hdrs[i].setid;
+                  firstpacket = false;
+                }
+
+                if (setid == hdrs[i].setid)
+                {
+                  leu32 raw_exp;
+                  memcpy(&raw_exp, batchbuf.data() + i * pktlen + sizeof(PACKET_HEADER), sizeof(raw_exp));
+                  if (LoadRecoveryPacket(diskfile, pkt_off, hdrs[i], raw_exp))
+                  {
+                    recoverypackets++;
+                    packets++;
+                  }
+                }
+
+                offset = pkt_off + pktlen;
+              }
+
+              continue;
+            }
+          }
+        }
+      }
+#endif
 
       // Compute the MD5 Hash of the packet
       MD5Context context;
@@ -606,6 +707,27 @@ bool Par2Repairer::LoadRecoveryPacket(DiskFile *diskfile, u64 offset, PACKET_HEA
   if (!location.second)
   {
     // The packet must be a duplicate of one we already have
+    delete packet;
+    return false;
+  }
+
+  return true;
+}
+
+bool Par2Repairer::LoadRecoveryPacket(DiskFile *diskfile, u64 offset, PACKET_HEADER &header, const leu32 &raw_exponent)
+{
+  RecoveryPacket *packet = new RecoveryPacket;
+
+  if (!packet->Load(diskfile, offset, header, raw_exponent))
+  {
+    delete packet;
+    return false;
+  }
+
+  u32 exponent = packet->Exponent();
+  std::pair<std::map<u32,RecoveryPacket*>::const_iterator, bool> location = recoverypacketmap.insert(std::pair<u32,RecoveryPacket*>(exponent, packet));
+  if (!location.second)
+  {
     delete packet;
     return false;
   }

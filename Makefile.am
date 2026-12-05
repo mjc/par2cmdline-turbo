@@ -226,6 +226,7 @@ libparpar_hasher_a_SOURCES = \
 	parpar/hasher/hasher_scalar.cpp \
 	parpar/hasher/hasher_input.cpp \
 	parpar/hasher/hasher_md5crc.cpp \
+	parpar/hasher/hasher_md5mb.cpp \
 	parpar/hasher/tables.cpp \
 	parpar/hasher/md5-final.c \
 	parpar/hasher/crc_arm.h \
@@ -327,7 +328,7 @@ par2_SOURCES = src/par2cmdline.cpp \
 par2_LDADD = libpar2.a -lstdc++ $(PTHREAD_LIBS) $(LDFLAGS_LIBATOMIC)
 
 LDADD = -lstdc++ $(PTHREAD_LIBS) $(LDFLAGS_LIBATOMIC)
-AM_CPPFLAGS = -Wall -DNDEBUG -DPARPAR_ENABLE_HASHER_MD5CRC -DPARPAR_INVERT_SUPPORT -DPARPAR_SLIM_GF16
+AM_CPPFLAGS = -Wall -DNDEBUG -DPARPAR_ENABLE_HASHER_MD5CRC -DPARPAR_ENABLE_HASHER_MULTIMD5 -DPARPAR_INVERT_SUPPORT -DPARPAR_SLIM_GF16
 AM_CXXFLAGS = -std=c++14 $(PTHREAD_CFLAGS)
 
 if MINGW
