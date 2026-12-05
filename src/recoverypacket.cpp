@@ -31,6 +31,7 @@ static char THIS_FILE[]=__FILE__;
 RecoveryPacket::RecoveryPacket(void)
 : packet()
 , datablock()
+, headerwritten(false)
 {
   diskfile = NULL;
   offset = 0;
@@ -91,11 +92,22 @@ bool RecoveryPacket::WriteData(u64 position,
 // Write the header of the packet to disk
 bool RecoveryPacket::WriteHeader(void)
 {
+  if (headerwritten)
+    return true;
+
   // Finish computing the packet hash
   packetcontext->Final(packet.header.hash);
 
   // Write the header to disk
-  return diskfile->Write(offset, &packet, sizeof(packet));
+  headerwritten = diskfile->Write(offset, &packet, sizeof(packet));
+  return headerwritten;
+}
+
+bool RecoveryPacket::WritePacketWithHash(const MD5Hash &hash, const void *packet_and_data, size_t total_size)
+{
+  packet.header.hash = hash;
+  headerwritten = diskfile->Write(offset, packet_and_data, total_size);
+  return headerwritten;
 }
 
 // Load the recovery packet from disk.

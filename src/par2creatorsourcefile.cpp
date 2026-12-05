@@ -20,6 +20,8 @@
 
 #include "libpar2internal.h"
 #include "hasher.h"
+#include <condition_variable>
+#include <thread>
 
 #ifdef _MSC_VER
 #ifdef _DEBUG
@@ -39,6 +41,7 @@ Par2CreatorSourceFile::Par2CreatorSourceFile(void)
   //parfilename;
   blockcount = 0;
   hasher = HasherInput_Create();
+  hashes_finished = false;
 }
 
 Par2CreatorSourceFile::~Par2CreatorSourceFile(void)
@@ -297,6 +300,8 @@ void Par2CreatorSourceFile::UpdateHashes(u32 blocknumber, const void *buffer, si
 void Par2CreatorSourceFile::FinishHashes(void)
 {
   // Requires: deferhashcomputation must've been true
+  if (hashes_finished)
+    return;
 
   // Finish computation of the full file hash
   MD5Hash hash;
@@ -304,4 +309,281 @@ void Par2CreatorSourceFile::FinishHashes(void)
 
   // Store it in the description packet
   descriptionpacket->HashFull(hash);
+  hashes_finished = true;
+}
+
+bool Par2CreatorSourceFile::ComputeDeferredHashes(u64 blocksize,
+                                                  std::ostream &sout,
+                                                  std::ostream &serr,
+                                                  std::mutex &output_lock,
+                                                  bool allow_helper_thread,
+                                                  const std::function<bool(u64)> &wait_for_bytes)
+{
+  if (filesize == 0)
+  {
+    MD5Single file_md5;
+    MD5Hash hash;
+    file_md5.end(hash.hash);
+    descriptionpacket->HashFull(hash);
+    hashes_finished = true;
+    return true;
+  }
+
+  DiskFile reader(sout, serr, output_lock);
+  if (!reader.Open(diskfilename, filesize))
+    return false;
+
+#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
+  if (blocksize <= 4 * 1024 * 1024 && blockcount > 0)
+  {
+    const size_t target_batch_mem = allow_helper_thread ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
+    const u32 batch_blocks = std::min<u32>(32, std::max<u32>(1, (u32)(target_batch_mem / blocksize)));
+    const size_t batch_bytes = (size_t)std::min<u64>((u64)batch_blocks * blocksize, filesize);
+
+    auto hash_block_batch = [this, blocksize](const u8 *data, size_t data_len, u32 start_block, u32 num_blocks,
+                                              std::unique_ptr<MD5Multi> &mb, u32 &mb_lanes) {
+      u32 full_blocks = (u32)(data_len / blocksize);
+      if (full_blocks > num_blocks)
+        full_blocks = num_blocks;
+
+      if (full_blocks >= 2)
+      {
+        if (!mb || mb_lanes != full_blocks)
+        {
+          mb.reset(new MD5Multi((int)full_blocks));
+          mb_lanes = full_blocks;
+        }
+        else
+        {
+          mb->reset();
+        }
+
+        const void *ptrs[32];
+        for (u32 i = 0; i < full_blocks; ++i)
+          ptrs[i] = data + (size_t)i * (size_t)blocksize;
+
+        mb->update(ptrs, (size_t)blocksize);
+        mb->end();
+
+        MD5Hash hashes[32];
+        mb->get(hashes);
+
+        for (u32 i = 0; i < full_blocks; ++i)
+        {
+          u32 crc = CRCCompute((size_t)blocksize, ptrs[i]);
+          verificationpacket->SetBlockHashAndCRC(start_block + i, hashes[i], crc);
+        }
+      }
+      else if (full_blocks == 1)
+      {
+        MD5Hash h;
+        u32 crc = MD5CRC_Calc(data, (size_t)blocksize, 0, h.hash);
+        verificationpacket->SetBlockHashAndCRC(start_block, h, crc);
+      }
+
+      if (full_blocks < num_blocks)
+      {
+        size_t rem_off = (size_t)full_blocks * (size_t)blocksize;
+        size_t rem_len = data_len - rem_off;
+        size_t zeropad = (size_t)blocksize - rem_len;
+        MD5Hash h;
+        u32 crc = MD5CRC_Calc(data + rem_off, rem_len, zeropad, h.hash);
+        verificationpacket->SetBlockHashAndCRC(start_block + full_blocks, h, crc);
+      }
+    };
+
+    MD5Single file_md5;
+
+    if (allow_helper_thread && blockcount >= 32 && filesize >= 4 * 1024 * 1024)
+    {
+      std::vector<u8> bufs[2];
+      bufs[0].resize(batch_bytes);
+      bufs[1].resize(batch_bytes);
+
+      std::mutex h_mu;
+      std::condition_variable h_cv;
+      bool h_has_work = false;
+      bool h_stop = false;
+      int h_buf_idx = 0;
+      size_t h_data_len = 0;
+      u32 h_start_block = 0;
+      u32 h_num_blocks = 0;
+
+      std::thread helper([&]() {
+        std::unique_ptr<MD5Multi> mb;
+        u32 mb_lanes = 0;
+        for (;;)
+        {
+          int bi = 0;
+          size_t dlen = 0;
+          u32 sblk = 0;
+          u32 nblk = 0;
+          {
+            std::unique_lock<std::mutex> lk(h_mu);
+            h_cv.wait(lk, [&]() { return h_has_work || h_stop; });
+            if (!h_has_work && h_stop)
+              break;
+            bi = h_buf_idx;
+            dlen = h_data_len;
+            sblk = h_start_block;
+            nblk = h_num_blocks;
+          }
+
+          hash_block_batch(bufs[bi].data(), dlen, sblk, nblk, mb, mb_lanes);
+
+          {
+            std::lock_guard<std::mutex> lk(h_mu);
+            h_has_work = false;
+          }
+          h_cv.notify_one();
+        }
+      });
+
+      bool ok = true;
+      u64 offset = 0;
+      u32 block_idx = 0;
+      int cur = 0;
+
+      while (offset < filesize)
+      {
+        size_t want = (size_t)std::min<u64>(batch_bytes, filesize - offset);
+        if (wait_for_bytes && !wait_for_bytes(offset + want))
+        {
+          ok = false;
+          break;
+        }
+        if (!reader.Read(offset, bufs[cur].data(), want))
+        {
+          ok = false;
+          break;
+        }
+
+        u32 cnt = std::min<u32>(batch_blocks, blockcount - block_idx);
+
+        // Wait for previous helper job (reading bufs[cur ^ 1]) before submitting bufs[cur].
+        {
+          std::unique_lock<std::mutex> lk(h_mu);
+          h_cv.wait(lk, [&]() { return !h_has_work; });
+          h_buf_idx = cur;
+          h_data_len = want;
+          h_start_block = block_idx;
+          h_num_blocks = cnt;
+          h_has_work = true;
+        }
+        h_cv.notify_one();
+
+        // Both file_md5 and helper read bufs[cur] concurrently without mutation.
+        file_md5.update(bufs[cur].data(), want);
+
+        offset += want;
+        block_idx += cnt;
+        cur ^= 1;
+      }
+
+      {
+        std::unique_lock<std::mutex> lk(h_mu);
+        h_cv.wait(lk, [&]() { return !h_has_work; });
+        h_stop = true;
+      }
+      h_cv.notify_one();
+      helper.join();
+      reader.Close();
+
+      if (!ok)
+        return false;
+    }
+    else
+    {
+      std::vector<u8> buf(batch_bytes);
+      std::unique_ptr<MD5Multi> mb;
+      u32 mb_lanes = 0;
+      u64 offset = 0;
+      u32 block_idx = 0;
+
+      while (offset < filesize)
+      {
+        size_t want = (size_t)std::min<u64>(batch_bytes, filesize - offset);
+        if (wait_for_bytes && !wait_for_bytes(offset + want))
+        {
+          reader.Close();
+          return false;
+        }
+        if (!reader.Read(offset, buf.data(), want))
+        {
+          reader.Close();
+          return false;
+        }
+
+        u32 cnt = std::min<u32>(batch_blocks, blockcount - block_idx);
+        file_md5.update(buf.data(), want);
+        hash_block_batch(buf.data(), want, block_idx, cnt, mb, mb_lanes);
+
+        offset += want;
+        block_idx += cnt;
+      }
+      reader.Close();
+    }
+
+    MD5Hash hash;
+    file_md5.end(hash.hash);
+    descriptionpacket->HashFull(hash);
+    hashes_finished = true;
+    return true;
+  }
+#endif
+
+  // Fallback for very large blocks (> 4 MiB) or builds without MD5Multi
+  size_t buffersize = (size_t)std::min<u64>(1024 * 1024, std::min<u64>(blocksize, filesize));
+  std::vector<u8> buffer(buffersize);
+  u64 offset = 0;
+  u32 blocknumber = 0;
+  u64 need = blocksize;
+
+  while (offset < filesize)
+  {
+    size_t want = (size_t)std::min<u64>(filesize - offset, buffersize);
+    if (wait_for_bytes && !wait_for_bytes(offset + want))
+    {
+      reader.Close();
+      return false;
+    }
+    if (!reader.Read(offset, buffer.data(), want))
+    {
+      reader.Close();
+      return false;
+    }
+
+    size_t used = 0;
+    while (used < want)
+    {
+      size_t use = (size_t)std::min<u64>(need, want - used);
+      hasher->update(buffer.data() + used, use);
+      used += use;
+      need -= use;
+      if (need == 0)
+      {
+        MD5Hash blockhash;
+        u32 blockcrc = HasherGetBlock(hasher, blockhash);
+        verificationpacket->SetBlockHashAndCRC(blocknumber, blockhash, blockcrc);
+        blocknumber++;
+        if (blocknumber < blockcount)
+          need = blocksize;
+      }
+    }
+    offset += want;
+  }
+
+  if (need > 0 && blocknumber < blockcount)
+  {
+    MD5Hash blockhash;
+    u32 blockcrc = HasherGetBlock(hasher, blockhash, need);
+    verificationpacket->SetBlockHashAndCRC(blocknumber, blockhash, blockcrc);
+  }
+
+  MD5Hash hash;
+  hasher->end(hash.hash);
+  descriptionpacket->HashFull(hash);
+  hashes_finished = true;
+  reader.Close();
+  return true;
 }

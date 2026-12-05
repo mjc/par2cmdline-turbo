@@ -20,6 +20,7 @@
 
 #include "libpar2internal.h"
 #include "foreach_parallel.h"
+#include <condition_variable>
 
 #ifdef _MSC_VER
 #ifdef _DEBUG
@@ -62,6 +63,7 @@ Par2Creator::Par2Creator(std::ostream &sout, std::ostream &serr, const NoiseLeve
 , criticalpacketentries()
 
 , deferhashcomputation(false)
+, effective_nthreads(1)
 {
   setup_hasher();
 }
@@ -97,6 +99,7 @@ Result Par2Creator::Process(
 			    const u32 _recoveryblockcount)
 {
   filethreads = _filethreads;
+  effective_nthreads = nthreads ? nthreads : std::max<u32>(1, std::thread::hardware_concurrency());
 
   if (!CheckBasepath(parfilename))
     return eFileIOError;
@@ -769,6 +772,107 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
 
   DiskFile *lastopenfile = NULL;
 
+  // Decouple deferred source-file hashing from the GF16 submission loop when
+  // multiple threads are available and the workload is large enough to amortize
+  // background thread startup. Workers are paced by bytes already read by the
+  // main thread so disk I/O remains a single sequential stream.
+  const bool use_async_hash = deferhashcomputation &&
+                              blockoffset == 0 &&
+                              blocklength == blocksize &&
+                              effective_nthreads > 1 &&
+                              sourceblockcount >= 8 &&
+                              blocklength >= 4096;
+
+  struct AsyncHashCoordinator {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<u64> bytes_read;
+    bool all_read_done = false;
+    bool aborted = false;
+    std::atomic<bool> failed{false};
+    std::atomic<size_t> next_file{0};
+    std::vector<std::thread> workers;
+    bool joined = false;
+
+    void abort_and_join() {
+      if (joined) return;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        aborted = true;
+      }
+      cv.notify_all();
+      for (auto &w : workers) {
+        if (w.joinable()) w.join();
+      }
+      joined = true;
+    }
+
+    void finish_and_join() {
+      if (joined) return;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        all_read_done = true;
+      }
+      cv.notify_all();
+      for (auto &w : workers) {
+        if (w.joinable()) w.join();
+      }
+      joined = true;
+    }
+
+    ~AsyncHashCoordinator() {
+      abort_and_join();
+    }
+  } async_hash;
+
+  if (use_async_hash)
+  {
+    async_hash.bytes_read.assign(sourcefiles.size(), 0);
+    const u32 hash_workers = std::min<u32>(effective_nthreads, (u32)sourcefiles.size());
+    const bool allow_helper = (sourcefiles.size() == 1 && effective_nthreads >= 3);
+
+    async_hash.workers.reserve(hash_workers);
+    for (u32 w = 0; w < hash_workers; ++w)
+    {
+      async_hash.workers.emplace_back([&, allow_helper]() {
+        for (;;)
+        {
+          size_t idx = async_hash.next_file.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= sourcefiles.size())
+            break;
+          if (async_hash.failed.load(std::memory_order_relaxed))
+            break;
+
+          Par2CreatorSourceFile *sf = sourcefiles[idx];
+          auto wait_for_bytes = [&async_hash, idx](u64 needed) -> bool {
+            std::unique_lock<std::mutex> lk(async_hash.mu);
+            async_hash.cv.wait(lk, [&]() {
+              return async_hash.aborted ||
+                     async_hash.all_read_done ||
+                     async_hash.bytes_read[idx] >= needed;
+            });
+            return !async_hash.aborted;
+          };
+
+          if (!sf->ComputeDeferredHashes(blocksize, sout, serr, output_lock, allow_helper, wait_for_bytes))
+          {
+            async_hash.failed.store(true, std::memory_order_relaxed);
+            break;
+          }
+        }
+      });
+    }
+  }
+
+  // Advance past any empty files so sourcefile/cur_file_idx track sourceblocks
+  size_t cur_file_idx = 0;
+  u64 cur_file_bytes = 0;
+  while (sourcefile != sourcefiles.end() && (*sourcefile)->BlockCount() == 0)
+  {
+    ++sourcefile;
+    ++cur_file_idx;
+  }
+
   // For tracking input buffer availability
   std::future<void> bufferavail[NUM_TRANSFER_BUFFERS];
   u32 bufferindex = NUM_TRANSFER_BUFFERS - 1;
@@ -819,7 +923,20 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
     // Send block to backend
     bufferavail[bufferindex] = parpar.addInput(inputbuffer, blocklength, inputblock);
 
-    if (deferhashcomputation)
+    if (use_async_hash)
+    {
+      cur_file_bytes += sourceblock->GetLength();
+      const bool file_finished = (sourceindex + 1 >= (*sourcefile)->BlockCount());
+      if (file_finished || ((sourceindex + 1) & 15) == 0)
+      {
+        {
+          std::lock_guard<std::mutex> lk(async_hash.mu);
+          async_hash.bytes_read[cur_file_idx] = cur_file_bytes;
+        }
+        async_hash.cv.notify_all();
+      }
+    }
+    else if (deferhashcomputation)
     {
       assert(blockoffset == 0 && blocklength == blocksize);
       assert(sourcefile != sourcefiles.end());
@@ -834,8 +951,24 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
     if (++sourceindex >= (*sourcefile)->BlockCount())
     {
       sourceindex = 0;
+      cur_file_bytes = 0;
       ++sourcefile;
+      ++cur_file_idx;
+      while (sourcefile != sourcefiles.end() && (*sourcefile)->BlockCount() == 0)
+      {
+        ++sourcefile;
+        ++cur_file_idx;
+      }
     }
+  }
+
+  if (use_async_hash)
+  {
+    {
+      std::lock_guard<std::mutex> lk(async_hash.mu);
+      async_hash.all_read_done = true;
+    }
+    async_hash.cv.notify_all();
   }
 
   // Flush backend
@@ -852,34 +985,124 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
 
   if (recoveryblockcount > 0)
   {
-    // For output, we only need two transfer buffers
-    std::future<bool> outbufavail[2];
-    // Prepare first output
-    outbufavail[0] = parpar.getOutput(0, transferbuffer);
-
-    // For each output block
-    for (u32 outputblock=0; outputblock<recoveryblockcount;outputblock++)
+#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
+    // In single-pass mode, batch recovery outputs, compute packet MD5s with
+    // SIMD multi-buffer MD5, and write header + payload contiguously in one write.
+    const bool use_batched_out = (blockoffset == 0 &&
+                                  blocklength == blocksize &&
+                                  recoveryblockcount >= 2 &&
+                                  blocklength <= 4 * 1024 * 1024);
+    if (use_batched_out)
     {
-      // Prepare next output
-      u32 nextoutputblock = outputblock + 1;
-      if (nextoutputblock < recoveryblockcount)
-      {
-        void *nextoutputbuffer = (char*)transferbuffer + chunksize * (nextoutputblock & 1);
-        outbufavail[nextoutputblock & 1] = parpar.getOutput(nextoutputblock, nextoutputbuffer);
-      }
+      const size_t pkt_hdr_size = sizeof(RECOVERYBLOCKPACKET);
+      const size_t data_offset = 128; // >= pkt_hdr_size (68), 64-byte aligned for AVX-512
+      const size_t hdr_offset = data_offset - pkt_hdr_size; // 60; header+data contiguous
+      const size_t slot_stride = (data_offset + blocklength + 63) & ~size_t(63);
+      const u32 max_by_mem = std::max<u32>(2, (u32)((8 * 1024 * 1024) / slot_stride));
+      const u32 out_batch = std::min<u32>(32, std::min<u32>(recoveryblockcount, max_by_mem));
 
-      // Wait for current buffer to be available
-      if (!outbufavail[outputblock & 1].get())
+      std::vector<u8> raw_stage((size_t)out_batch * slot_stride + 64);
+      u8 *stage_base = (u8*)(((uintptr_t)raw_stage.data() + 63) & ~uintptr_t(63));
+
+      std::vector<std::future<bool>> out_futs(out_batch);
+      std::unique_ptr<MD5Multi> out_md5;
+      u32 out_md5_lanes = 0;
+
+      for (u32 start = 0; start < recoveryblockcount; start += out_batch)
       {
-        serr << "Internal checksum failure in recovery packet " << recoverypackets[outputblock].Exponent() << std::endl;
-        return false;
+        const u32 cnt = std::min<u32>(out_batch, recoveryblockcount - start);
+
+        for (u32 i = 0; i < cnt; ++i)
+        {
+          u8 *slot = stage_base + (size_t)i * slot_stride;
+          out_futs[i] = parpar.getOutput(start + i, slot + data_offset);
+        }
+
+        const void *ptrs[32];
+        for (u32 i = 0; i < cnt; ++i)
+        {
+          if (!out_futs[i].get())
+          {
+            serr << "Internal checksum failure in recovery packet " << recoverypackets[start + i].Exponent() << std::endl;
+            return false;
+          }
+          u8 *slot = stage_base + (size_t)i * slot_stride;
+          memcpy(slot + hdr_offset, &recoverypackets[start + i].Header(), pkt_hdr_size);
+          ptrs[i] = slot + hdr_offset + offsetof(PACKET_HEADER, setid);
+        }
+
+        MD5Hash hashes[32];
+        const size_t hash_len = pkt_hdr_size - offsetof(PACKET_HEADER, setid) + blocklength;
+        if (cnt >= 2)
+        {
+          if (!out_md5 || out_md5_lanes != cnt)
+          {
+            out_md5.reset(new MD5Multi((int)cnt));
+            out_md5_lanes = cnt;
+          }
+          else
+          {
+            out_md5->reset();
+          }
+          out_md5->update(ptrs, hash_len);
+          out_md5->end();
+          out_md5->get(hashes);
+        }
+        else
+        {
+          MD5Single s;
+          s.update(ptrs[0], hash_len);
+          s.end(hashes[0].hash);
+        }
+
+        for (u32 i = 0; i < cnt; ++i)
+        {
+          u8 *slot = stage_base + (size_t)i * slot_stride;
+          memcpy(slot + hdr_offset + offsetof(PACKET_HEADER, hash), &hashes[i], sizeof(MD5Hash));
+          if (!recoverypackets[start + i].WritePacketWithHash(hashes[i], slot + hdr_offset, pkt_hdr_size + blocklength))
+            return false;
+        }
       }
-      
-      // Write the data to the recovery packet
-      void *outputbuffer = (char*)transferbuffer + chunksize * (outputblock & 1);
-      if (!recoverypackets[outputblock].WriteData(blockoffset, blocklength, outputbuffer))
-        return false;
     }
+    else
+#endif
+    {
+      // For output, we only need two transfer buffers
+      std::future<bool> outbufavail[2];
+      // Prepare first output
+      outbufavail[0] = parpar.getOutput(0, transferbuffer);
+
+      // For each output block
+      for (u32 outputblock=0; outputblock<recoveryblockcount;outputblock++)
+      {
+        // Prepare next output
+        u32 nextoutputblock = outputblock + 1;
+        if (nextoutputblock < recoveryblockcount)
+        {
+          void *nextoutputbuffer = (char*)transferbuffer + chunksize * (nextoutputblock & 1);
+          outbufavail[nextoutputblock & 1] = parpar.getOutput(nextoutputblock, nextoutputbuffer);
+        }
+
+        // Wait for current buffer to be available
+        if (!outbufavail[outputblock & 1].get())
+        {
+          serr << "Internal checksum failure in recovery packet " << recoverypackets[outputblock].Exponent() << std::endl;
+          return false;
+        }
+        
+        // Write the data to the recovery packet
+        void *outputbuffer = (char*)transferbuffer + chunksize * (outputblock & 1);
+        if (!recoverypackets[outputblock].WriteData(blockoffset, blocklength, outputbuffer))
+          return false;
+      }
+    }
+  }
+
+  if (use_async_hash)
+  {
+    async_hash.finish_and_join();
+    if (async_hash.failed.load(std::memory_order_relaxed))
+      return false;
   }
 
   if (noiselevel > nlQuiet)
