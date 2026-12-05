@@ -159,7 +159,7 @@ bool Par2CreatorSourceFile::Open(const std::string &extrafile, u64 blocksize, bo
     u32 blocknumber = 0;
     u64 need = blocksize;
 
-    FileHasher                 filehasher(backends);
+    FileHasher                 filehasher(backends, filesize > 16384);
     std::unique_ptr<MD5Stream> blockmd5 = NewMD5Stream(backends);
     u32                        blockcrc = 0;
 

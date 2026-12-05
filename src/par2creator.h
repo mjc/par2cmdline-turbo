@@ -173,6 +173,7 @@ protected:
 
   u32 totalthreads;            // Number of threads the whole create may use
   u32 filethreads;             // Number of threads for file processing
+  bool autofilethreads;        // Whether filethreads scales automatically
 
   u64 blocksize;      // The size of each block.
   size_t chunksize;   // How much of each block will be processed at a

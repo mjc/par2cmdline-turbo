@@ -408,7 +408,8 @@ protected:
 
   // Make the buffers the files being scanned read into, or give them up when
   // no file will have its blocks checked where they are expected to be
-  void ResetScanBuffers(const size_t filecount, const u64 filesize = 0);
+  void ResetScanBuffers(const size_t filecount, const u64 filesize = 0,
+                        const u64 totalbytes = 0, const u64 maxfilesize = 0);
 
   // The pool that checks blocks and packets, made on first use, or null when
   // there are fewer than two threads to run it with
@@ -416,8 +417,9 @@ protected:
 
   // The number of files to read at once, which is what limits how many are
   // open at a time rather than how much of the work they get
-  u32                                 FileThreads(size_t filecount) const
-    {return (u32)std::max<size_t>(1, std::min<size_t>(filethreads, filecount));}
+  u32                                 FileThreads(size_t filecount, u64 totalbytes = 0, u64 maxfilesize = 0) const
+    {return resolve_file_threads(autofilethreads ? 0 : filethreads,
+                                 totalthreads, filecount, totalbytes, maxfilesize);}
 
 protected:
   ErrorLog errorlog;  // Why the last operation failed
@@ -446,6 +448,7 @@ protected:
 
   u32 totalthreads;            // Number of threads the whole repair may use
   u32 filethreads;             // Number of files to read at once
+  bool autofilethreads;        // Whether filethreads scales automatically
   size_t scanmemorylimit;      // Memory the buffers a scan reads into may use
 
   // The threads which check the blocks of every file being read, the buffers

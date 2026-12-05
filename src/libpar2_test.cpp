@@ -3070,6 +3070,106 @@ int test33() {
   return failed;
 }
 
+// Non-deferred creation with <= 16 KiB files reuses hash16k as hashfull, and
+// switching SetThreadCounts between explicit and auto (0) verifies cleanly.
+int test34() {
+  const std::string name = "test34_filethreads";
+  const std::string small_file = name + "_small.bin";
+  const std::string exact_file = name + "_exact16k.bin";
+  const std::string large_file = name + "_large.bin";
+  const std::vector<std::string> inputs = {small_file, exact_file, large_file};
+  const std::vector<std::string> leftovers = {
+    small_file, exact_file, large_file, name + ".par2", name + "_rec.par2"};
+
+  auto write_pattern = [](const std::string &path, size_t len, unsigned seed) {
+    std::vector<char> data(len);
+    for (size_t i = 0; i < len; ++i)
+      data[i] = (char)((i * 37 + seed) & 0xff);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(data.data(), data.size());
+  };
+
+  write_pattern(small_file, 1024, 1);
+  write_pattern(exact_file, 16384, 2);
+  write_pattern(large_file, 20000, 3);
+
+  int failed = 0;
+
+  // Non-deferred path (recoveryblockcount = 0) with auto filethreads (0)
+  {
+    Par2Creator creator("");
+    creator.SetSourceFiles(inputs);
+    creator.SetBlockSize(4096);
+    creator.SetRecoveryBlockCount(0);
+    creator.SetThreadCounts(4, 0);
+    if (creator.Create(name) != eSuccess) {
+      std::cerr << "test34: non-deferred create failed" << std::endl;
+      failed = 1;
+    }
+  }
+
+  if (!failed) {
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(4, 1);
+    Result result = verifier.AddPar2File(name + ".par2", true);
+    if (result == eSuccess) {
+      verifier.SetThreadCounts(4, 0);
+      result = verifier.Verify();
+    }
+    std::vector<Par2FileInfo> files;
+    if (result != eSuccess || !verifier.GetFileInfo(&files) || files.size() != 3) {
+      std::cerr << "test34: verify failed with " << result << std::endl;
+      failed = 1;
+    } else {
+      for (const auto &info : files) {
+        const bool expect_same = (info.filesize <= 16384);
+        const bool is_same = (info.hash16k == info.hashfull);
+        if (is_same != expect_same) {
+          std::cerr << "test34: hash mismatch expectation for " << info.filename
+                    << " (size " << info.filesize << ")" << std::endl;
+          failed = 1;
+        }
+      }
+    }
+  }
+
+  // Create with recovery blocks and switch from explicit to auto filethreads
+  if (!failed) {
+    Par2Creator creator("");
+    creator.SetSourceFiles(inputs);
+    creator.SetBlockSize(4096);
+    creator.SetRecoveryBlockCount(2);
+    creator.SetThreadCounts(4, 2);
+    if (creator.Create(name + "_rec") != eSuccess) {
+      std::cerr << "test34: recovery create failed" << std::endl;
+      failed = 1;
+    } else {
+      Par2Verifier verifier("");
+      verifier.SetThreadCounts(4, 2);
+      Result result = verifier.AddPar2File(name + "_rec.par2", true);
+      if (result == eSuccess) {
+        verifier.SetThreadCounts(4, 0);
+        result = verifier.Verify();
+      }
+      if (result != eSuccess) {
+        std::cerr << "test34: recovery verify failed with " << result << std::endl;
+        failed = 1;
+      }
+    }
+  }
+
+  for (const auto &leftover : leftovers)
+    remove(leftover.c_str());
+
+  // Clean up any generated volume files for name_rec
+  if (auto files = DiskFile::FindFiles(".", name + "_rec.*.par2", false)) {
+    for (const auto &f : *files)
+      remove(f.c_str());
+  }
+
+  return failed;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3213,6 +3313,10 @@ int main() {
 
   if (test33()) {
     std::cerr << "FAILED: test33" << std::endl;
+    return 1;
+  }
+  if (test34()) {
+    std::cerr << "FAILED: test34" << std::endl;
     return 1;
   }
 

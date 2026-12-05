@@ -38,7 +38,8 @@ Par2SetCreator::Par2SetCreator(Backends backends)
 , verbosity(vbNone)
 , cancelled(false)
 , totalthreads(default_threads())
-, filethreads(_FILE_THREADS)
+, filethreads(default_threads())
+, autofilethreads(_FILE_THREADS == 0)
 , blocksize(0)
 , chunksize(0)
 , transferbuffer(0)
@@ -158,10 +159,11 @@ Result Par2SetCreator::Process(
 void Par2SetCreator::ApplyThreadCounts(const u32 nthreads, const u32 _filethreads)
 {
   totalthreads = resolve_threads(nthreads);
+  autofilethreads = (_filethreads == 0);
 
   // No more files are read at once than there are threads to hash them with,
   // and never none whatever the caller asked for
-  filethreads = std::max(1u, std::min(_filethreads != 0 ? _filethreads : filethreads, totalthreads));
+  filethreads = resolve_file_threads(_filethreads, totalthreads, totalthreads);
 }
 
 // Work out the shape of the set, and check that it can be written
@@ -508,15 +510,46 @@ bool Par2SetCreator::OpenSourceFiles(void)
 {
   std::atomic<bool> openfailed(false);
 
-  //Total size of files for mt-progress line
+  //Total size of files for mt-progress line and auto file-thread sizing
   u64 mttotalsize = 0;
+  u64 maxfilesize = 0;
+  std::vector<std::pair<u64, std::string> > sizedfiles;
+  sizedfiles.reserve(extrafiles.size());
   for (size_t i=0; i<extrafiles.size(); ++i)
-    mttotalsize += DiskFile::GetFileSize(extrafiles[i]);
+  {
+    const u64 sz = DiskFile::GetFileSize(extrafiles[i]);
+    mttotalsize += sz;
+    if (sz > maxfilesize)
+      maxfilesize = sz;
+    sizedfiles.emplace_back(sz, extrafiles[i]);
+  }
+
+  const u32 large_cap = deferhashcomputation ? AUTO_FILE_THREADS_LARGE_CAP : AUTO_FILE_THREADS_LARGE_CAP_HASH;
+  const u32 open_filethreads = resolve_file_threads(autofilethreads ? 0 : filethreads,
+                                                    totalthreads,
+                                                    sizedfiles.size(),
+                                                    mttotalsize,
+                                                    maxfilesize,
+                                                    large_cap);
+
+  if (!deferhashcomputation && open_filethreads > 1 && sizedfiles.size() > 1)
+  {
+    const u64 sort_threshold = std::max<u64>(blocksize, FILE_SORT_MIN_THRESHOLD);
+    std::stable_sort(sizedfiles.begin(), sizedfiles.end(),
+      [sort_threshold](const std::pair<u64, std::string> &a, const std::pair<u64, std::string> &b) {
+        const bool a_big = a.first >= sort_threshold;
+        const bool b_big = b.first >= sort_threshold;
+        if (a_big != b_big)
+          return a_big;
+        return a_big && (a.first > b.first);
+      });
+  }
 
   ProgressMeter<u64> progress(mttotalsize, phHashing, observer);
 
-  foreach_parallel(extrafiles, GetFileThreads(), [&](const std::string &extrafile)
+  foreach_parallel(sizedfiles, open_filethreads, [&](const std::pair<u64, std::string> &entry)
   {
+    const std::string &extrafile = entry.second;
     if (openfailed || IsCancelled())
       return;
 

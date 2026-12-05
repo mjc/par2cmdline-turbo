@@ -288,6 +288,55 @@ int test9() {
 }
 
 
+// resolve_file_threads scales up when requested is 0, caps large datasets and
+// large files when auto, and honors explicit positive requests up to totalthreads
+// and filecount without applying the large-dataset cap.
+int test10() {
+  const u64 GiB = 1024ULL * 1024 * 1024;
+  const u64 MiB = 1024ULL * 1024;
+
+  struct Case {
+    const char *name;
+    u32 requested;
+    u32 totalthreads;
+    size_t filecount;
+    u64 totalbytes;
+    u64 maxfilesize;
+    u32 large_cap;
+    u32 expected;
+  };
+
+  const Case cases[] = {
+    {"auto small scales to threads",          0, 12,  20, 320 * MiB,      16 * MiB,  6, 12},
+    {"auto small bounded by filecount",       0, 32,  20, 320 * MiB,      16 * MiB,  6, 20},
+    {"auto empty filecount",                  0, 12,   0, 0,              0,         6,  1},
+    {"auto zero totalthreads",                0,  0,   4, 0,              0,         6,  1},
+    {"auto just below thresholds",            0, 12, 100, 2 * GiB - 1,   512 * MiB - 1, 6, 12},
+    {"auto large dataset caps at 6",          0, 12, 100, 2 * GiB,        32 * MiB,  6,  6},
+    {"auto large file caps at 6",             0, 12, 100, 1 * GiB,       512 * MiB,  6,  6},
+    {"auto large dataset caps at 4",          0, 12, 100, 2 * GiB,        32 * MiB,  4,  4},
+    {"auto large dataset bounded by files",   0, 12,   2, 2 * GiB,         1 * GiB,  6,  2},
+    {"auto large dataset bounded by threads", 0,  2, 100, 2 * GiB,       512 * MiB,  6,  2},
+    {"explicit bypasses large cap",           8, 12, 100, 2 * GiB,         1 * GiB,  6,  8},
+    {"explicit 1 honored",                    1, 12, 100, 320 * MiB,      16 * MiB,  6,  1},
+    {"explicit bounded by totalthreads",     20, 12, 100, 2 * GiB,         1 * GiB,  6, 12},
+    {"explicit bounded by filecount",        10, 12,   3, 2 * GiB,         1 * GiB,  6,  3},
+  };
+
+  for (const auto &c : cases) {
+    const u32 actual = resolve_file_threads(
+      c.requested, c.totalthreads, c.filecount, c.totalbytes, c.maxfilesize, c.large_cap);
+    if (actual != c.expected) {
+      std::cerr << "test10 (" << c.name << "): got " << actual
+                << ", expected " << c.expected << std::endl;
+      return 1;
+    }
+  }
+
+  return 0;
+}
+
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -323,6 +372,10 @@ int main() {
   }
   if (test9()) {
     std::cerr << "FAILED: test9" << std::endl;
+    return 1;
+  }
+  if (test10()) {
+    std::cerr << "FAILED: test10" << std::endl;
     return 1;
   }
 

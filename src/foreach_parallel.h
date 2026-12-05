@@ -54,6 +54,35 @@ inline u32 resolve_threads(const u32 requested)
   return requested != 0 ? std::min<u32>(requested, MAX_THREAD_COUNT) : default_threads();
 }
 
+// Thresholds for capping auto-selected parallel file readers on large sets
+// so concurrent file reads do not thrash disk I/O or page cache.
+static constexpr u64 AUTO_FILE_THREADS_LARGE_DATASET = 2048ULL * 1024 * 1024;
+static constexpr u64 AUTO_FILE_THREADS_LARGE_FILE    = 512ULL * 1024 * 1024;
+static constexpr u32 AUTO_FILE_THREADS_LARGE_CAP_HASH = 4;
+static constexpr u32 AUTO_FILE_THREADS_LARGE_CAP      = 6;
+static constexpr u64 FILE_SORT_MIN_THRESHOLD          = 16ULL * 1024 * 1024;
+
+// The number of files to process in parallel. Zero asks to scale automatically
+// with totalthreads (bounded by filecount), capping at large_cap on large
+// datasets (>= 2 GiB) or large files (>= 512 MiB). Explicit values (> 0) are
+// honored up to totalthreads and filecount without applying the large-dataset cap.
+inline u32 resolve_file_threads(const u32 requested,
+                                const u32 totalthreads,
+                                const size_t filecount,
+                                const u64 totalbytes = 0,
+                                const u64 maxfilesize = 0,
+                                const u32 large_cap = AUTO_FILE_THREADS_LARGE_CAP)
+{
+  const u32 max_threads = std::max(1u, totalthreads);
+  u32 threads = requested != 0 ? std::min(requested, max_threads) : max_threads;
+  if (requested == 0 &&
+      (totalbytes >= AUTO_FILE_THREADS_LARGE_DATASET || maxfilesize >= AUTO_FILE_THREADS_LARGE_FILE))
+  {
+    threads = std::min(threads, std::max(1u, large_cap));
+  }
+  return (u32)std::max<size_t>(1, std::min<size_t>(threads, filecount));
+}
+
 // Runs a loop across a fixed set of threads which stay alive from one call to
 // the next, so that a loop entered many times pays for its threads once.
 class ParallelRunner
