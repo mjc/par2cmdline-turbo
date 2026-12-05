@@ -163,6 +163,7 @@ protected:
   std::string               basepath;
 
   static u32 filethreads;      // Number of threads for file processing
+  u32 effective_nthreads;      // Effective thread budget for verification and repair
 
   bool                      skipdata;                // Should we skip data whilst scanning
   u64                       skipleaway;              // The leaway +/- we should allow whilst scanning
