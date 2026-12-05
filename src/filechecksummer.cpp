@@ -49,6 +49,7 @@ FileCheckSummer::FileCheckSummer(DiskFile   *_diskfile,
 , contextfull()
 , context16k()
 , hasher(NULL)
+, skipfilehashes(false)
 {
   buffer = new char[(size_t)blocksize*2];
 }
@@ -79,11 +80,18 @@ void FileCheckSummer::StopHasher(void)
 // Start reading the file at the beginning
 bool FileCheckSummer::Start(void)
 {
+  skipfilehashes = false;
+  filesize = diskfile->FileSize();
   currentoffset = readoffset = 0;
 
   tailpointer = outpointer = buffer;
   inpointer = &buffer[blocksize];
 
+  if (hasher)
+  {
+    hasher->destroy();
+    hasher = NULL;
+  }
   hasher = HasherInput_Create();
 
   // Fill the buffer with new data
@@ -92,6 +100,39 @@ bool FileCheckSummer::Start(void)
 
   // Compute the checksum + hash for the initial block
   ComputeCurrentChecksum(true);
+
+  return true;
+}
+
+// Start scanning a sub-range [startoffset, limitoffset) without recomputing file hashes
+bool FileCheckSummer::StartAt(u64 startoffset, u64 limitoffset, bool _skipfilehashes)
+{
+  skipfilehashes = _skipfilehashes;
+  filesize = std::min(limitoffset, diskfile->FileSize());
+  currentoffset = readoffset = startoffset;
+
+  tailpointer = outpointer = buffer;
+  inpointer = &buffer[blocksize];
+  hasblockhash = false;
+
+  if (hasher)
+  {
+    hasher->destroy();
+    hasher = NULL;
+  }
+
+  if (currentoffset >= filesize)
+  {
+    currentoffset = filesize;
+    memset(buffer, 0, (size_t)blocksize);
+    checksum = 0;
+    return true;
+  }
+
+  if (!Fill())
+    return false;
+
+  ComputeCurrentChecksum(false);
 
   return true;
 }
@@ -232,6 +273,9 @@ bool FileCheckSummer::Fill(bool longfill)
 // Update the full file hash and the 16k hash using the new data
 void FileCheckSummer::UpdateHashes(u64 offset, const void *buffer, size_t length)
 {
+  if (skipfilehashes)
+    return;
+
   // Are we already beyond the first 16k
   if (offset >= 16384)
   {
