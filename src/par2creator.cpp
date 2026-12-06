@@ -1040,17 +1040,37 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
   // Clear existing output data in backend
   parpar.discardOutput();
 
+  // In multi-pass mode past offset 0, skip blocks whose valid data ended in
+  // an earlier pass (all-zero slices contribute 0 * coeff = 0 to RS outputs).
+  std::vector<u32> active_indices;
+  const bool filter_nonzero_slices = (!deferhashcomputation && blockoffset > 0);
+  if (filter_nonzero_slices)
+  {
+    active_indices.reserve(sourceblockcount);
+    for (u32 idx = 0; idx < sourceblockcount; ++idx)
+    {
+      if (sourceblocks[idx].GetLength() > blockoffset)
+        active_indices.push_back(idx);
+    }
+    const u32 skipped = sourceblockcount - (u32)active_indices.size();
+    if (noiselevel > nlQuiet && skipped > 0)
+      progress.Add((u64)skipped * blocklength);
+  }
+  const u32 work_blockcount = filter_nonzero_slices ? (u32)active_indices.size() : sourceblockcount;
+
   // Overlap large sequential source-block reads (>= 2 MiB) with ParPar input
   // submission and GF16 compute across the existing NUM_TRANSFER_BUFFERS ring.
   const bool use_input_prefetch = enableprefetch &&
                                   (blocklength >= 2 * 1024 * 1024) &&
-                                  (sourceblockcount >= 4) &&
+                                  (work_blockcount >= 4) &&
                                   (effective_nthreads >= 2);
-  auto get_source_block = [this](u32 idx) -> DataBlock* { return &sourceblocks[idx]; };
+  auto get_source_block = [this, filter_nonzero_slices, &active_indices](u32 k) -> DataBlock* {
+    return &sourceblocks[filter_nonzero_slices ? active_indices[k] : k];
+  };
   SequentialBlockPrefetch<decltype(get_source_block)> in_prefetch;
   if (use_input_prefetch)
   {
-    in_prefetch.start(sourceblockcount, ring_size, blockoffset, blocklength,
+    in_prefetch.start(work_blockcount, ring_size, blockoffset, blocklength,
                       transferbuffer, chunksize, get_source_block);
   }
 
@@ -1170,54 +1190,66 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
     direct_hasher.start(dworkers);
   }
 
-  // For each input block
-  for ((sourceblock=sourceblocks.begin()),(inputblock=0);
-       sourceblock != sourceblocks.end();
-       ++sourceblock, ++inputblock)
+  // For each active input block
+  bool submitted_any = false;
+  for (u32 k = 0; k < work_blockcount; ++k)
   {
+    inputblock = filter_nonzero_slices ? active_indices[k] : k;
+    sourceblock = sourceblocks.begin() + inputblock;
+
     void *inputbuffer = NULL;
+    size_t read_len = 0;
     if (use_input_prefetch)
     {
-      if (!in_prefetch.wait_ready(inputblock))
+      if (!in_prefetch.wait_ready(k))
         return false;
-      bufferindex = inputblock % ring_size;
+      bufferindex = k % ring_size;
       inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
+      read_len = in_prefetch.slot_len(k);
     }
     else
     {
-      // Are we reading from a new file?
-      if (lastopenfile != (*sourceblock).GetDiskFile())
-      {
-        // Close the last file
-        if (lastopenfile != NULL)
-        {
-          lastopenfile->Close();
-        }
-
-        // Open the new file
-        lastopenfile = (*sourceblock).GetDiskFile();
-        if (!lastopenfile->Open())
-        {
-          return false;
-        }
-      }
-
       // Wait for next input buffer to become available
       bufferindex = (bufferindex + 1) % ring_size;
       inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
-      bufferavail[bufferindex].get();
+      if (bufferavail[bufferindex].valid())
+        bufferavail[bufferindex].get();
       if (use_direct_transfer_hash)
         direct_hasher.wait_slot(bufferindex);
 
-      // Read data from the current input block
-      if (!sourceblock->ReadData(blockoffset, blocklength, inputbuffer))
-        return false;
+      if (sourceblock->GetLength() > blockoffset)
+      {
+        // Are we reading from a new file?
+        if (lastopenfile != (*sourceblock).GetDiskFile())
+        {
+          // Close the last file
+          if (lastopenfile != NULL)
+          {
+            lastopenfile->Close();
+          }
+
+          // Open the new file
+          lastopenfile = (*sourceblock).GetDiskFile();
+          if (!lastopenfile->Open())
+          {
+            return false;
+          }
+        }
+
+        // Read valid bytes without zero-padding the tail; ParPar zero-pads on prepare.
+        if (!sourceblock->ReadDataNoPad(blockoffset, blocklength, inputbuffer, read_len))
+          return false;
+      }
     }
 
-    // Wait for ParPar backend to be ready, if busy
-    parpar.waitForAdd();
-    // Send block to backend
-    bufferavail[bufferindex] = parpar.addInput(inputbuffer, blocklength, inputblock);
+    if (read_len > 0)
+    {
+      // Wait for ParPar backend to be ready, if busy
+      parpar.waitForAdd();
+      // Send only valid bytes; ParPar zero-pads the rest in staging.
+      bufferavail[bufferindex] = parpar.addInput(inputbuffer, read_len, inputblock);
+      submitted_any = true;
+    }
 
     if (use_direct_transfer_hash)
     {
@@ -1271,29 +1303,42 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
     if (noiselevel > nlQuiet)
       progress.Add(blocklength);
 
-    if (use_input_prefetch && inputblock >= (u32)(ring_size - 2))
+    if (use_input_prefetch && k >= (u32)(ring_size - 2))
     {
-      const u32 retire_blk = inputblock - (u32)(ring_size - 2);
-      const u32 retire_slot = retire_blk % ring_size;
-      bufferavail[retire_slot].get();
+      const u32 retire_k = k - (u32)(ring_size - 2);
+      const u32 retire_slot = retire_k % ring_size;
+      if (bufferavail[retire_slot].valid())
+        bufferavail[retire_slot].get();
       if (use_direct_transfer_hash)
         direct_hasher.wait_slot(retire_slot);
-      in_prefetch.mark_retired(retire_blk + 1);
+      in_prefetch.mark_retired(retire_k + 1);
     }
 
-    // Work out which source file the next block belongs to
-    if (++sourceindex >= (*sourcefile)->BlockCount())
+    if (!filter_nonzero_slices)
     {
-      sourceindex = 0;
-      cur_file_bytes = 0;
-      ++sourcefile;
-      ++cur_file_idx;
-      while (sourcefile != sourcefiles.end() && (*sourcefile)->BlockCount() == 0)
+      // Work out which source file the next block belongs to
+      if (++sourceindex >= (*sourcefile)->BlockCount())
       {
+        sourceindex = 0;
+        cur_file_bytes = 0;
         ++sourcefile;
         ++cur_file_idx;
+        while (sourcefile != sourcefiles.end() && (*sourcefile)->BlockCount() == 0)
+        {
+          ++sourcefile;
+          ++cur_file_idx;
+        }
       }
     }
+  }
+
+  if (!submitted_any)
+  {
+    // Ensure ParPar initializes output buffers and checksums to zero even when
+    // every block in this pass was past the end of its source file.
+    u32 zero_word = 0;
+    parpar.waitForAdd();
+    parpar.addInput(&zero_word, std::min<size_t>(blocklength, sizeof(zero_word)), static_cast<uint16_t>(0)).get();
   }
 
   if (use_async_hash)

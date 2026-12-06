@@ -3693,96 +3693,143 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
     // Temporary storage for factors
     std::vector<u16> factors(missingblockcount);
 
-    // Overlap large sequential input reads (>= 2 MiB) with copy/ParPar work across NUM_TRANSFER_BUFFERS.
+    // Pre-filter active blocks in multi-pass passes past offset 0: skip blocks
+    // whose valid data ended earlier (all-zero slices contribute 0 to RS and
+    // copy nothing past file length).
+    std::vector<u32> active_indices;
+    const bool filter_nonzero = (blockoffset > 0);
+    if (filter_nonzero)
+    {
+      active_indices.reserve(inputblocks.size());
+      for (u32 idx = 0; idx < (u32)inputblocks.size(); ++idx)
+      {
+        const bool has_in = (inputblocks[idx]->GetLength() > blockoffset);
+        const bool has_cp = (idx < (u32)copyblocks.size() &&
+                             copyblocks[idx]->IsSet() &&
+                             copyblocks[idx]->GetLength() > blockoffset);
+        if (has_in || has_cp)
+          active_indices.push_back(idx);
+      }
+      const u32 skipped = (u32)inputblocks.size() - (u32)active_indices.size();
+      if (noiselevel > nlQuiet && skipped > 0)
+        progress.Add((u64)skipped * blocklength);
+    }
+    const u32 work_blockcount = filter_nonzero ? (u32)active_indices.size() : (u32)inputblocks.size();
+
+    // Overlap large sequential input reads (>= 2 MiB) with copy/ParPar work across transfer_buffers.
     const bool use_input_prefetch = enableprefetch &&
                                     (blocklength >= 2 * 1024 * 1024) &&
-                                    (sourceblockcount >= 4) &&
+                                    (work_blockcount >= 4) &&
                                     (effective_nthreads >= 2);
-    auto get_input_block = [this](u32 idx) -> DataBlock* { return inputblocks[idx]; };
+    auto get_input_block = [this, filter_nonzero, &active_indices](u32 k) -> DataBlock* {
+      return inputblocks[filter_nonzero ? active_indices[k] : k];
+    };
     SequentialBlockPrefetch<decltype(get_input_block)> in_prefetch;
     if (use_input_prefetch)
     {
-      in_prefetch.start(sourceblockcount, ring_size, blockoffset, blocklength,
+      in_prefetch.start(work_blockcount, ring_size, blockoffset, blocklength,
                         transferbuffer, chunksize, get_input_block);
     }
 
-    // For each input block
-    while (inputblock != inputblocks.end())
+    bool submitted_any = false;
+
+    // For each active input block
+    for (u32 k = 0; k < work_blockcount; ++k)
     {
+      inputindex = filter_nonzero ? active_indices[k] : k;
+      inputblock = inputblocks.begin() + inputindex;
+
       void *inputbuffer = NULL;
+      size_t read_len = 0;
       if (use_input_prefetch)
       {
-        if (!in_prefetch.wait_ready(inputindex))
+        if (!in_prefetch.wait_ready(k))
           return false;
-        bufferindex = inputindex % ring_size;
+        bufferindex = k % ring_size;
         inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
+        read_len = in_prefetch.slot_len(k);
       }
       else
       {
-        // Are we reading from a new file?
-        if (lastopenfile != (*inputblock)->GetDiskFile())
-        {
-          // Close the last file
-          if (lastopenfile != NULL)
-          {
-            lastopenfile->Close();
-          }
-
-          // Open the new file
-          lastopenfile = (*inputblock)->GetDiskFile();
-          if (!lastopenfile->Open())
-          {
-            return false;
-          }
-        }
-
         // Wait for next input buffer to become available
         bufferindex = (bufferindex + 1) % ring_size;
         inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
-        bufferavail[bufferindex].get();
+        if (bufferavail[bufferindex].valid())
+          bufferavail[bufferindex].get();
 
-        // Read data from the current input block
-        if (!(*inputblock)->ReadData(blockoffset, blocklength, inputbuffer))
-          return false;
+        if ((*inputblock)->GetLength() > blockoffset)
+        {
+          // Are we reading from a new file?
+          if (lastopenfile != (*inputblock)->GetDiskFile())
+          {
+            // Close the last file
+            if (lastopenfile != NULL)
+            {
+              lastopenfile->Close();
+            }
+
+            // Open the new file
+            lastopenfile = (*inputblock)->GetDiskFile();
+            if (!lastopenfile->Open())
+            {
+              return false;
+            }
+          }
+
+          // Read valid bytes without zero-padding the tail; ParPar zero-pads on prepare.
+          if (!(*inputblock)->ReadDataNoPad(blockoffset, blocklength, inputbuffer, read_len))
+            return false;
+        }
       }
 
       // Have we reached the last source data block
-      if (copyblock != copyblocks.end())
+      if (inputindex < (u32)copyblocks.size())
       {
+        DataBlock *cb = copyblocks[inputindex];
         // Does this block need to be copied to the target file
-        if ((*copyblock)->IsSet())
+        if (cb->IsSet())
         {
           size_t wrote;
 
           // Write the block back to disk in the new target file
-          if (!(*copyblock)->WriteData(blockoffset, blocklength, inputbuffer, wrote))
+          if (!cb->WriteData(blockoffset, blocklength, inputbuffer, wrote))
             return false;
 
           totalwritten += wrote;
         }
-        ++copyblock;
       }
 
-      // Copy RS matrix column to send to backend
-      for (u32 outputindex=0; outputindex<missingblockcount; outputindex++)
-        factors[outputindex] = rs.GetFactor(inputindex, outputindex);
-      // Wait for ParPar backend to be ready, if busy
-      parpar.waitForAdd();
-      // Send block to backend
-      bufferavail[bufferindex] = parpar.addInput(inputbuffer, blocklength, factors.data());
+      if (read_len > 0)
+      {
+        // Copy RS matrix column to send to backend
+        for (u32 outputindex=0; outputindex<missingblockcount; outputindex++)
+          factors[outputindex] = rs.GetFactor(inputindex, outputindex);
+        // Wait for ParPar backend to be ready, if busy
+        parpar.waitForAdd();
+        // Send only valid bytes; ParPar zero-pads the rest in staging.
+        bufferavail[bufferindex] = parpar.addInput(inputbuffer, read_len, factors.data());
+        submitted_any = true;
+      }
 
       if (noiselevel > nlQuiet)
         progress.Add(blocklength);
 
-      if (use_input_prefetch && inputindex >= (u32)(ring_size - 2))
+      if (use_input_prefetch && k >= (u32)(ring_size - 2))
       {
-        const u32 retire_blk = inputindex - (u32)(ring_size - 2);
-        bufferavail[retire_blk % ring_size].get();
-        in_prefetch.mark_retired(retire_blk + 1);
+        const u32 retire_k = k - (u32)(ring_size - 2);
+        const u32 retire_slot = retire_k % ring_size;
+        if (bufferavail[retire_slot].valid())
+          bufferavail[retire_slot].get();
+        in_prefetch.mark_retired(retire_k + 1);
       }
+    }
 
-      ++inputblock;
-      ++inputindex;
+    if (!submitted_any)
+    {
+      u32 zero_word = 0;
+      std::fill(factors.begin(), factors.end(), 0);
+      parpar.waitForAdd();
+      parpar.addInput(&zero_word, std::min<size_t>(blocklength, sizeof(zero_word)), factors.data()).get();
     }
 
     // Flush backend

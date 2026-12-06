@@ -250,8 +250,10 @@ struct SequentialBlockPrefetch {
   std::condition_variable cv;
   u32 loaded = 0;
   u32 retired = 0;
+  u32 ring_cap = 0;
   bool read_ok = true;
   bool stop = false;
+  std::vector<size_t> read_lens;
   std::thread reader;
 
   ~SequentialBlockPrefetch() {
@@ -267,7 +269,10 @@ struct SequentialBlockPrefetch {
   void start(u32 blockcount, u32 ring_size, u64 blockoffset, size_t blocklength,
              void *transferbuffer, size_t chunksize, BlockAccessor get_block)
   {
-    reader = std::thread([=]() {
+    ring_cap = ring_size;
+    read_lens.assign(ring_size, 0);
+    reader = std::thread([this, blockcount, ring_size, blockoffset, blocklength,
+                          transferbuffer, chunksize, get_block]() {
       DiskFile *reader_lastopenfile = NULL;
       for (u32 rb = 0; rb < blockcount; ++rb) {
         {
@@ -278,12 +283,32 @@ struct SequentialBlockPrefetch {
         }
 
         DataBlock *sb = get_block(rb);
-        if (reader_lastopenfile != sb->GetDiskFile()) {
-          if (reader_lastopenfile != NULL)
-            reader_lastopenfile->Close();
-          reader_lastopenfile = sb->GetDiskFile();
-          if (!reader_lastopenfile->Open()) {
-            reader_lastopenfile = NULL;
+        const u32 slot = rb % ring_size;
+        if (sb->GetLength() <= blockoffset) {
+          read_lens[slot] = 0;
+        } else {
+          if (reader_lastopenfile != sb->GetDiskFile()) {
+            if (reader_lastopenfile != NULL)
+              reader_lastopenfile->Close();
+            reader_lastopenfile = sb->GetDiskFile();
+            if (!reader_lastopenfile->Open()) {
+              reader_lastopenfile = NULL;
+              {
+                std::lock_guard<std::mutex> lk(mtx);
+                read_ok = false;
+              }
+              cv.notify_all();
+              return;
+            }
+          }
+
+          void *dst = (char*)transferbuffer + chunksize * slot;
+          size_t rlen = 0;
+          if (!sb->ReadDataNoPad(blockoffset, blocklength, dst, rlen)) {
+            if (reader_lastopenfile != NULL) {
+              reader_lastopenfile->Close();
+              reader_lastopenfile = NULL;
+            }
             {
               std::lock_guard<std::mutex> lk(mtx);
               read_ok = false;
@@ -291,21 +316,7 @@ struct SequentialBlockPrefetch {
             cv.notify_all();
             return;
           }
-        }
-
-        const u32 slot = rb % ring_size;
-        void *dst = (char*)transferbuffer + chunksize * slot;
-        if (!sb->ReadData(blockoffset, blocklength, dst)) {
-          if (reader_lastopenfile != NULL) {
-            reader_lastopenfile->Close();
-            reader_lastopenfile = NULL;
-          }
-          {
-            std::lock_guard<std::mutex> lk(mtx);
-            read_ok = false;
-          }
-          cv.notify_all();
-          return;
+          read_lens[slot] = rlen;
         }
 
         {
@@ -323,6 +334,10 @@ struct SequentialBlockPrefetch {
     std::unique_lock<std::mutex> lk(mtx);
     cv.wait(lk, [&]() { return !read_ok || loaded > idx; });
     return loaded > idx;
+  }
+
+  size_t slot_len(u32 idx) const {
+    return read_lens[idx % ring_cap];
   }
 
   void mark_retired(u32 count) {

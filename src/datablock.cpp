@@ -79,6 +79,34 @@ bool DataBlock::ReadData(u64    position, // Position within the block
   return true;
 }
 
+bool DataBlock::ReadDataNoPad(u64    position,
+                              size_t size,
+                              void  *buffer,
+                              size_t &read_len)
+{
+  assert(diskfile != 0);
+
+  if (length > position)
+  {
+    u64    fileoffset = offset + position;
+    size_t want       = (size_t)std::min(
+        std::min((u64)size, length - position),
+        diskfile->FileSize() - fileoffset
+    );
+
+    if (want > 0 && !diskfile->Read(fileoffset, buffer, want))
+      return false;
+
+    read_len = want;
+  }
+  else
+  {
+    read_len = 0;
+  }
+
+  return true;
+}
+
 // Write some data at a specified position within a datablock
 // from memory to disk
 
