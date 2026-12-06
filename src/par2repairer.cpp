@@ -1813,7 +1813,7 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
 
       const size_t kSliceSize = 65536;
       alignas(64) static const unsigned char zero_slice[kSliceSize] = {};
-      std::vector<char> slice_buf(lanes.size() * kSliceSize);
+      std::unique_ptr<char[]> slice_buf(new char[lanes.size() * kSliceSize]);
       std::vector<const void*> ptrs(lanes.size());
       MD5Multi md5multi((int)lanes.size());
 
@@ -2333,9 +2333,9 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
       const size_t batch_blocks = (size_t)std::min<u64>(
         num_blocks, std::max<u64>(8, std::min<u64>(32, (8 * 1024 * 1024) / blocksize)));
       const size_t buf_bytes = batch_blocks * (size_t)blocksize;
-      std::vector<char> bufs[2];
-      bufs[0].resize(buf_bytes);
-      bufs[1].resize(buf_bytes);
+      std::unique_ptr<char[]> bufs[2];
+      bufs[0].reset(new char[buf_bytes]);
+      bufs[1].reset(new char[buf_bytes]);
 
       std::vector<u32> batch_crcs(batch_blocks);
       std::vector<MD5Hash> batch_hashes(batch_blocks);
@@ -2388,7 +2388,7 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
             next_slot = job_next_slot;
           }
 
-          const char *base = bufs[cur_slot].data();
+          const char *base = bufs[cur_slot].get();
           for (size_t i = 0; i < cur_cnt; ++i)
           {
             const char *p = base + i * (size_t)blocksize;
@@ -2426,7 +2426,7 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
           u64 nvalid = 0;
           bool nread_ok = true;
           if (has_next)
-            nread_ok = read_batch(next_start_blk, bufs[next_slot].data(), ncnt, nvalid);
+            nread_ok = read_batch(next_start_blk, bufs[next_slot].get(), ncnt, nvalid);
 
           {
             std::lock_guard<std::mutex> lk(job_mtx);
@@ -2460,7 +2460,7 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
 
       size_t cur_cnt = 0;
       u64 cur_valid_bytes = 0;
-      if (!read_batch(0, bufs[0].data(), cur_cnt, cur_valid_bytes))
+      if (!read_batch(0, bufs[0].get(), cur_cnt, cur_valid_bytes))
         return false;
 
       int cur_slot = 0;
@@ -2484,7 +2484,7 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
         }
         job_cv.notify_one();
 
-        const char *cur_ptr = bufs[cur_slot].data();
+        const char *cur_ptr = bufs[cur_slot].get();
         if (hashed16k < 16384)
         {
           size_t take16k = (size_t)std::min<u64>(16384 - hashed16k, cur_valid_bytes);
@@ -2537,10 +2537,11 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
     else
 #endif
     {
-      // Single-threaded streaming Phase 1 using a bounded 4 MiB read buffer and
-      // HasherInput (md5x2 + crc32) across all aligned blocks without desyncing.
-      const size_t readbuf_size = (size_t)std::min<u64>(4 * 1024 * 1024, filesize);
-      std::vector<char> readbuf(readbuf_size);
+      // Single-threaded streaming Phase 1 using an L2-sized 256 KiB read buffer
+      // (uninitialized to avoid page faults and mmap/munmap churn across parallel
+      // file workers) and HasherInput (md5x2 + crc32) across all aligned blocks.
+      const size_t readbuf_size = (size_t)std::min<u64>(256 * 1024, filesize);
+      std::unique_ptr<char[]> readbuf(new char[readbuf_size]);
 
       struct HasherGuard
       {
@@ -2558,13 +2559,13 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
       while (read_off < filesize)
       {
         size_t chunk = (size_t)std::min<u64>(readbuf_size, filesize - read_off);
-        if (!diskfile->Read(read_off, readbuf.data(), chunk))
+        if (!diskfile->Read(read_off, readbuf.get(), chunk))
           return false;
 
         if (hashed16k < 16384)
         {
           size_t take16k = (size_t)std::min<u64>(16384 - hashed16k, chunk);
-          ctx16k.update(readbuf.data(), take16k);
+          ctx16k.update(readbuf.get(), take16k);
           hashed16k += take16k;
         }
 
@@ -2574,7 +2575,7 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
           u64 cur_blk_off = cur_blk * blocksize;
           u64 cur_blk_len = std::min<u64>(blocksize, filesize - cur_blk_off);
           size_t take = (size_t)std::min<u64>(chunk - pos, cur_blk_len - in_blk_pos);
-          hasher->update(readbuf.data() + pos, take);
+          hasher->update(readbuf.get() + pos, take);
           pos += take;
           in_blk_pos += take;
 
