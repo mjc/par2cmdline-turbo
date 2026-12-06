@@ -1005,6 +1005,17 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
       u8 *stage_base = (u8*)(((uintptr_t)raw_stage.data() + 63) & ~uintptr_t(63));
 
       std::vector<std::future<bool>> out_futs(out_batch);
+      // Wait for all queued batch outputs before raw_stage unwinds on early exit.
+      struct OutFutsGuard {
+        std::vector<std::future<bool>> &futs;
+        ~OutFutsGuard() {
+          for (auto &f : futs) {
+            if (f.valid()) {
+              f.wait();
+            }
+          }
+        }
+      } out_futs_guard{out_futs};
       std::unique_ptr<MD5Multi> out_md5;
       u32 out_md5_lanes = 0;
 
