@@ -86,6 +86,7 @@ Par2Repairer::Par2Repairer(std::ostream &sout, std::ostream &serr, const NoiseLe
   missingfilecount = 0;
 
   transferbuffer = 0;
+  transfer_buffers = NUM_TRANSFER_BUFFERS;
   effective_nthreads = 1;
   auto_filethreads = false;
   iomode = ioAuto;
@@ -273,9 +274,14 @@ Result Par2Repairer::Process(
         if (nthreads != 0)
           parparcpu.setNumThreads(nthreads);
 
-        // If there aren't many input blocks, restrict the submission batch size
-        u32 inputbatch = 0;
-        if (sourceblockcount < NUM_PARPAR_BUFFERS*2)
+        // Use 6-input ParPar batches only when repairing few blocks (<= 4) with
+        // large chunks (>= 8 MiB): staging RAM dominates when outputs are few,
+        // while keeping default 12-input batches avoids extra output-buffer DRAM
+        // passes when many blocks are reconstructed.
+        const bool use_small_parpar_batch = (chunksize >= 8 * 1024 * 1024 && missingblockcount <= 4);
+        const u32 max_parpar_batch = use_small_parpar_batch ? 6 : NUM_PARPAR_BUFFERS;
+        u32 inputbatch = use_small_parpar_batch ? max_parpar_batch : 0;
+        if (sourceblockcount < max_parpar_batch * 2)
           inputbatch = (sourceblockcount + 1) / 2;
 
         if (!parparcpu.init(GF16_AUTO, inputbatch) || !parpar.setRecoverySlices(missingblockcount))
@@ -3613,14 +3619,24 @@ bool Par2Repairer::ComputeRSmatrix(void)
 // Allocate memory buffers for reading and writing data to disk.
 bool Par2Repairer::AllocateBuffers(size_t memorylimit)
 {
-  // We use intermediary buffers to transfer data with, so include those in the limit calculation
-  u32 blockoverhead = NUM_TRANSFER_BUFFERS + std::min((u32)NUM_PARPAR_BUFFERS*2, sourceblockcount+1);
+  // For large chunks (>= 8 MiB), use 4 transfer slots (and 6-input ParPar
+  // batches when repairing <= 4 blocks) to cut repair RAM without extra DRAM
+  // passes over large output matrices.
+  transfer_buffers = (blocksize >= 8 * 1024 * 1024) ? 4 : NUM_TRANSFER_BUFFERS;
+  const u32 parpar_buffers = (blocksize >= 8 * 1024 * 1024 && missingblockcount <= 4) ? 6 : NUM_PARPAR_BUFFERS;
+  u32 blockoverhead = transfer_buffers + std::min<u32>(parpar_buffers * 2, sourceblockcount + 1);
 
   // Would single pass processing use too much memory
   if (blocksize * (missingblockcount + blockoverhead) > memorylimit)
   {
     // Pick a size that is small enough
     chunksize = ~3 & (memorylimit / (missingblockcount + blockoverhead));
+    if (chunksize < 8 * 1024 * 1024 && (transfer_buffers < NUM_TRANSFER_BUFFERS || parpar_buffers < NUM_PARPAR_BUFFERS))
+    {
+      transfer_buffers = NUM_TRANSFER_BUFFERS;
+      blockoverhead = transfer_buffers + std::min<u32>((u32)NUM_PARPAR_BUFFERS * 2, sourceblockcount + 1);
+      chunksize = ~3 & (memorylimit / (missingblockcount + blockoverhead));
+    }
   }
   else
   {
@@ -3634,7 +3650,7 @@ bool Par2Repairer::AllocateBuffers(size_t memorylimit)
     sout << "[DEBUG] Process chunk size: " << chunksize << std::endl;
 
   // Allocate buffer
-  transferbuffer = new u8[(size_t)chunksize * NUM_TRANSFER_BUFFERS];
+  transferbuffer = new u8[(size_t)chunksize * transfer_buffers];
 
   if (transferbuffer == NULL)
   {
@@ -3661,9 +3677,10 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
   {
     // For tracking input buffer availability
     std::future<void> bufferavail[NUM_TRANSFER_BUFFERS];
-    u32 bufferindex = NUM_TRANSFER_BUFFERS - 1;
-    // Set all input buffers to available
-    for (i32 i = 0; i < NUM_TRANSFER_BUFFERS; i++)
+    const u32 ring_size = transfer_buffers;
+    u32 bufferindex = ring_size - 1;
+    // Set active input buffers to available
+    for (u32 i = 0; i < ring_size; i++)
     {
       std::promise<void> stub;
       bufferavail[i] = stub.get_future();
@@ -3685,7 +3702,7 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
     SequentialBlockPrefetch<decltype(get_input_block)> in_prefetch;
     if (use_input_prefetch)
     {
-      in_prefetch.start(sourceblockcount, NUM_TRANSFER_BUFFERS, blockoffset, blocklength,
+      in_prefetch.start(sourceblockcount, ring_size, blockoffset, blocklength,
                         transferbuffer, chunksize, get_input_block);
     }
 
@@ -3697,7 +3714,7 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
       {
         if (!in_prefetch.wait_ready(inputindex))
           return false;
-        bufferindex = inputindex % NUM_TRANSFER_BUFFERS;
+        bufferindex = inputindex % ring_size;
         inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
       }
       else
@@ -3720,7 +3737,7 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
         }
 
         // Wait for next input buffer to become available
-        bufferindex = (bufferindex + 1) % NUM_TRANSFER_BUFFERS;
+        bufferindex = (bufferindex + 1) % ring_size;
         inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
         bufferavail[bufferindex].get();
 
@@ -3757,10 +3774,10 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
       if (noiselevel > nlQuiet)
         progress.Add(blocklength);
 
-      if (use_input_prefetch && inputindex >= (u32)(NUM_TRANSFER_BUFFERS - 2))
+      if (use_input_prefetch && inputindex >= (u32)(ring_size - 2))
       {
-        const u32 retire_blk = inputindex - (u32)(NUM_TRANSFER_BUFFERS - 2);
-        bufferavail[retire_blk % NUM_TRANSFER_BUFFERS].get();
+        const u32 retire_blk = inputindex - (u32)(ring_size - 2);
+        bufferavail[retire_blk % ring_size].get();
         in_prefetch.mark_retired(retire_blk + 1);
       }
 

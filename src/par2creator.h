@@ -161,6 +161,7 @@ protected:
   IOMode iomode;             // User-selected I/O concurrency mode
   bool enableprefetch;       // Background read-ahead prefetching enabled
   size_t process_memorylimit; // Memory budget configured for processing
+  u32 transfer_buffers;      // Number of transferbuffer slots allocated (4 for >= 8 MiB chunks)
 };
 
 #endif // __PAR2CREATOR_H__
