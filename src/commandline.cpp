@@ -80,6 +80,9 @@ static void AddOptions(cxxopts::Options &parser)
     ("m,memory", "Memory (in MB) to use (default is half of total physical memory)", cxxopts::value<std::string>(), "<n>")
     ("t,threads", "Number of threads used for main processing (" + std::to_string(default_threads()) + " detected)", cxxopts::value<std::string>(), "<n>")
     ("T,file-threads", "Number of files hashed in parallel (" + std::to_string(_FILE_THREADS) + " are the default)", cxxopts::value<std::string>(), "<n>")
+    ("io", "I/O concurrency mode: auto, sequential, or parallel (default auto)", cxxopts::value<std::string>(), "<mode>")
+    ("no-prefetch", "Disable background block read-ahead prefetching")
+    ("prefetch", "Enable background block read-ahead prefetching (default)")
     ("h,help", "Show this help")
     ("V,version", "Show version (-V -V adds the copyright)");
 
@@ -198,6 +201,9 @@ CommandLine::CommandLine(std::ostream &_sout, std::ostream &_serr)
 , basepath()
 , nthreads(0) // 0 means use default number
 , filethreads( _FILE_THREADS ) // default from header file
+, filethreadsset(false)
+, iomode(ioAuto)
+, enableprefetch(true)
 , parfilename()
 , rawfilenames()
 , extrafiles()
@@ -599,6 +605,31 @@ bool CommandLine::ReadArgs(int argc, const char * const *argv)
       return false;
     }
     filethreads = (u32)number;
+    filethreadsset = true;
+  }
+
+  if (result.count("io"))
+  {
+    const std::string mode = value("io");
+    if (mode == "auto")
+      iomode = ioAuto;
+    else if (mode == "sequential")
+      iomode = ioSequential;
+    else if (mode == "parallel")
+      iomode = ioParallel;
+    else
+    {
+      invalid("io", mode);
+      return false;
+    }
+  }
+
+  for (const auto &argument : result.arguments())
+  {
+    if (argument.key() == "no-prefetch")
+      enableprefetch = false;
+    else if (argument.key() == "prefetch")
+      enableprefetch = true;
   }
 
   if (result.count("redundancy-size"))  // Set the size of the recovery data

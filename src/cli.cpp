@@ -691,7 +691,10 @@ static Result Create(CommandLine &commandline, const Backends &backends, Printer
   creator.SetRecoveryFileScheme(commandline.GetRecoveryFileScheme(), commandline.GetRecoveryFileCount());
   creator.SetFirstRecoveryBlock(commandline.GetFirstRecoveryBlock());
   creator.SetMemoryLimit(commandline.GetMemoryLimit());
-  creator.SetThreadCounts(commandline.GetNumThreads(), commandline.GetFileThreads());
+  creator.SetThreadCounts(commandline.GetNumThreads(),
+                          commandline.GetFileThreadsSet() ? commandline.GetFileThreads() : 0);
+  creator.SetIOMode(commandline.GetIOMode());
+  creator.SetPrefetch(commandline.GetEnablePrefetch());
   creator.SetVerbosity(VerbosityAt(commandline.GetNoiseLevel()));
 
   u32 recoveryfilecount = commandline.GetRecoveryFileCount();
@@ -728,7 +731,10 @@ static Result Repair(CommandLine &commandline, const Backends &backends, Printer
   Running cancellable(verifier);
   verifier.SetObserver(&printer);
   verifier.SetMemoryLimit(commandline.GetMemoryLimit());
-  verifier.SetThreadCounts(commandline.GetNumThreads(), commandline.GetFileThreads());
+  verifier.SetThreadCounts(commandline.GetNumThreads(),
+                           commandline.GetFileThreadsSet() ? commandline.GetFileThreads() : 0);
+  verifier.SetIOMode(commandline.GetIOMode());
+  verifier.SetPrefetch(commandline.GetEnablePrefetch());
   verifier.SetDataSkipping(commandline.GetSkipData(), commandline.GetSkipLeaway());
   verifier.SetFullHash(commandline.GetFullHash());
   verifier.SetRenameOnly(commandline.GetRenameOnly());

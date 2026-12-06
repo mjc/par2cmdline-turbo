@@ -109,6 +109,9 @@ public:
   bool                                GetInPlaceRepair(void) const {return inplacerepair;}
   u32                                 GetNumThreads(void) {return nthreads;}
   u32                                 GetFileThreads(void) {return filethreads;}
+  bool                                GetFileThreadsSet(void) const {return filethreadsset;}
+  IOMode                              GetIOMode(void) const {return iomode;}
+  bool                                GetEnablePrefetch(void) const {return enableprefetch;}
 
 
   static bool ComputeRecoveryBlockCount(std::ostream &serr,
@@ -154,6 +157,9 @@ protected:
   std::string basepath;             // the path par2 is run from
   u32 nthreads;         // Default number of threads
   u32 filethreads;      // Number of threads for file processing
+  bool filethreadsset;  // True when -T/--file-threads was explicitly specified
+  IOMode iomode;        // User-selected I/O concurrency mode
+  bool enableprefetch;  // Background read-ahead prefetching enabled
 
   std::string parfilename;          // The name of the PAR2 file to create, or
                                // the name of the first PAR2 file to read

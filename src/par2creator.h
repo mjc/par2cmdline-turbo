@@ -53,6 +53,12 @@ public:
   // How much detail of the work the observer is given
   void SetVerbosity(const Verbosity _verbosity) {verbosity = _verbosity;}
 
+  // How concurrent multi-file disk I/O is scheduled
+  void SetIOMode(const IOMode _iomode) {iomode = _iomode;}
+
+  // Whether read-ahead prefetching is enabled
+  void SetPrefetch(const bool _enableprefetch) {enableprefetch = _enableprefetch;}
+
 
   // Why the last operation failed, and forgetting it before the next one
   bool GetLastError(Par2Error *error) const {return errorlog.First(error);}
@@ -173,6 +179,9 @@ protected:
 
   u32 totalthreads;            // Number of threads the whole create may use
   u32 filethreads;             // Number of threads for file processing
+  bool auto_filethreads;       // True when filethreads was auto-selected (no explicit -T)
+  IOMode iomode;               // User-selected I/O concurrency mode
+  bool enableprefetch;         // Background read-ahead prefetching enabled
 
   u64 blocksize;      // The size of each block.
   size_t chunksize;   // How much of each block will be processed at a

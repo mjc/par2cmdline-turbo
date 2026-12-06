@@ -228,6 +228,16 @@ typedef enum Verbosity
 } Verbosity;
 
 
+// How concurrent multi-file disk I/O is scheduled
+typedef enum IOMode
+{
+  ioAuto = 0,            // Balanced default concurrency
+  ioSequential = 1,      // Serialize multi-file disk I/O
+  ioParallel = 2,        // Allow full thread concurrency for high-IOPS storage
+
+} IOMode;
+
+
 // Something worth knowing which did not stop the work.
 struct Par2Warning
 {
@@ -689,6 +699,15 @@ public:
   // many of the volumes at once.
   void SetThreadCounts(const u32 nthreads, const u32 filethreads);
 
+  // How concurrent multi-file disk I/O is scheduled, the --io option. Applies
+  // to the next AddPar2File, Verify, VerifyFile or Repair.
+  void SetIOMode(const IOMode iomode);
+
+  // Whether read-ahead prefetching is enabled, the --no-prefetch and
+  // --prefetch options. Applies to the next AddPar2File, Verify, VerifyFile
+  // or Repair.
+  void SetPrefetch(const bool enabled);
+
   // Check the files described by the set against the data on disk. Returns
   // eSuccess if they are all intact, eRepairPossible if they are not but
   // enough recovery data is available, or eRepairNotPossible if it is not.
@@ -894,6 +913,13 @@ public:
 
   // The -t and -T equivalents. Either left zero stays at the default.
   void SetThreadCounts(const u32 nthreads, const u32 filethreads);
+
+  // How concurrent multi-file disk I/O is scheduled, the --io option.
+  void SetIOMode(const IOMode iomode);
+
+  // Whether read-ahead prefetching is enabled, the --no-prefetch and
+  // --prefetch options.
+  void SetPrefetch(const bool enabled);
 
   // How much detail of the work the observer is given through OnDetail. None
   // is given unless this asks for it, and nothing is spent putting into words
