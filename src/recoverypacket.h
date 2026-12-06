@@ -52,6 +52,7 @@ public:
 public:
   // Load a recovery packet from a specified file
   bool Load(DiskFile *diskfile, u64 offset, PACKET_HEADER &header);
+  bool Load(DiskFile *diskfile, u64 offset, PACKET_HEADER &header, const leu32 &exponent);
 
 public:
   // Get the length of the packet.

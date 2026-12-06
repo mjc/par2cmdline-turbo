@@ -56,6 +56,7 @@ protected:
   bool LoadPacketsFromFile(std::string filename);
   // Finish loading a recovery packet
   bool LoadRecoveryPacket(DiskFile *diskfile, u64 offset, PACKET_HEADER &header);
+  bool LoadRecoveryPacket(DiskFile *diskfile, u64 offset, PACKET_HEADER &header, const leu32 &exponent);
   // Finish loading a file description packet
   bool LoadDescriptionPacket(DiskFile *diskfile, u64 offset, PACKET_HEADER &header);
   // Finish loading a file verification packet
@@ -162,6 +163,7 @@ protected:
   std::string               basepath;
 
   static u32 filethreads;      // Number of threads for file processing
+  u32 effective_nthreads;      // Effective thread budget for verification and repair
 
   bool                      skipdata;                // Should we skip data whilst scanning
   u64                       skipleaway;              // The leaway +/- we should allow whilst scanning

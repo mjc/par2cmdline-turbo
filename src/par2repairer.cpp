@@ -84,6 +84,7 @@ Par2Repairer::Par2Repairer(std::ostream &sout, std::ostream &serr, const NoiseLe
   missingfilecount = 0;
 
   transferbuffer = 0;
+  effective_nthreads = 1;
 }
 
 Par2Repairer::~Par2Repairer(void)
@@ -128,6 +129,7 @@ Result Par2Repairer::Process(
 			     )
 {
   filethreads = _filethreads;
+  effective_nthreads = nthreads ? nthreads : std::max<u32>(1, std::thread::hardware_concurrency());
 
   // Should we skip data whilst scanning files
   skipdata = _skipdata;
@@ -392,6 +394,12 @@ bool Par2Repairer::LoadPacketsFromFile(std::string filename)
     size_t buffersize = (size_t)std::min((u64)1048576, filesize);
     u8 *buffer = new u8[buffersize];
 
+#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
+    std::vector<u8> batchbuf;
+    std::unique_ptr<MD5Multi> batch_md5;
+    size_t batch_md5_count = 0;
+#endif
+
     // Progress indicator
     ProgressMeter<u64> progress(sout, "Loading: ", filesize);
 
@@ -462,6 +470,299 @@ bool Par2Repairer::LoadPacketsFromFile(std::string filename)
       {
         offset++;
         continue;
+      }
+
+#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
+      // Fast path 1: window-batched MD5Multi verification for recovery packets
+      // (4 KiB..2 MiB), continuing across interleaved small critical packets.
+      if (recoveryblockpacket_type == header.type &&
+          header.length >= 4096 &&
+          header.length <= 2 * 1024 * 1024 &&
+          offset + 2 * (u64)header.length <= filesize)
+      {
+        const size_t pktlen = (size_t)header.length;
+        const size_t want_bytes = (size_t)std::min<u64>(8 * 1024 * 1024, filesize - offset);
+        if (want_bytes >= 2 * pktlen)
+        {
+          if (batchbuf.size() < want_bytes)
+            batchbuf.resize(want_bytes);
+
+          if (diskfile->Read(offset, batchbuf.data(), want_bytes))
+          {
+            struct WindowPkt {
+              size_t buf_off;
+              PACKET_HEADER hdr;
+              int rec_slot;
+            };
+            std::vector<WindowPkt> wpkt;
+            wpkt.reserve(64);
+            const void *ptrs[32];
+            size_t rec_count = 0;
+            size_t pos = 0;
+
+            while (pos + sizeof(PACKET_HEADER) <= want_bytes)
+            {
+              const u8 *p = batchbuf.data() + pos;
+              PACKET_HEADER h;
+              memcpy(&h, p, sizeof(PACKET_HEADER));
+              if (h.magic != packet_magic ||
+                  sizeof(PACKET_HEADER) > h.length ||
+                  0 != (h.length & 3) ||
+                  pos + (u64)h.length > want_bytes)
+                break;
+
+              if (h.type == recoveryblockpacket_type)
+              {
+                if ((u64)h.length != (u64)pktlen || rec_count >= 32)
+                  break;
+                ptrs[rec_count] = p + offsetof(PACKET_HEADER, setid);
+                wpkt.push_back({pos, h, (int)rec_count});
+                ++rec_count;
+              }
+              else if (h.length <= 1024 * 1024)
+              {
+                wpkt.push_back({pos, h, -1});
+              }
+              else
+              {
+                break;
+              }
+              pos += (size_t)h.length;
+            }
+
+            if (rec_count >= 2)
+            {
+              if (!batch_md5 || batch_md5_count != rec_count)
+              {
+                batch_md5.reset(new MD5Multi((int)rec_count));
+                batch_md5_count = rec_count;
+              }
+              else
+              {
+                batch_md5->reset();
+              }
+
+              batch_md5->update(ptrs, pktlen - offsetof(PACKET_HEADER, setid));
+              batch_md5->end();
+
+              MD5Hash rec_hashes[32];
+              batch_md5->get(rec_hashes);
+
+              const u64 batch_start = offset;
+              for (const auto &item : wpkt)
+              {
+                const u64 pkt_off = batch_start + item.buf_off;
+                MD5Hash computed;
+                if (item.rec_slot >= 0)
+                {
+                  computed = rec_hashes[item.rec_slot];
+                }
+                else
+                {
+                  MD5Single s;
+                  s.update(batchbuf.data() + item.buf_off + offsetof(PACKET_HEADER, setid),
+                           (size_t)item.hdr.length - offsetof(PACKET_HEADER, setid));
+                  s.end(computed.hash);
+                }
+
+                if (computed != item.hdr.hash)
+                {
+                  // Corrupt packet: fall back to exact byte-by-byte magic scan.
+                  offset = pkt_off + 1;
+                  break;
+                }
+
+                if (firstpacket)
+                {
+                  setid = item.hdr.setid;
+                  firstpacket = false;
+                }
+
+                if (setid == item.hdr.setid)
+                {
+                  PACKET_HEADER hcopy = item.hdr;
+                  if (recoveryblockpacket_type == hcopy.type)
+                  {
+                    leu32 raw_exp;
+                    memcpy(&raw_exp, batchbuf.data() + item.buf_off + sizeof(PACKET_HEADER), sizeof(raw_exp));
+                    if (LoadRecoveryPacket(diskfile, pkt_off, hcopy, raw_exp))
+                    {
+                      recoverypackets++;
+                      packets++;
+                    }
+                  }
+                  else if (fileverificationpacket_type == hcopy.type)
+                  {
+                    if (LoadVerificationPacket(diskfile, pkt_off, hcopy))
+                      packets++;
+                  }
+                  else if (filedescriptionpacket_type == hcopy.type)
+                  {
+                    if (LoadDescriptionPacket(diskfile, pkt_off, hcopy))
+                      packets++;
+                  }
+                  else if (mainpacket_type == hcopy.type)
+                  {
+                    if (LoadMainPacket(diskfile, pkt_off, hcopy))
+                      packets++;
+                  }
+                  else if (creatorpacket_type == hcopy.type)
+                  {
+                    if (LoadCreatorPacket(diskfile, pkt_off, hcopy))
+                      packets++;
+                  }
+                }
+
+                offset = pkt_off + item.hdr.length;
+              }
+
+              continue;
+            }
+          }
+        }
+      }
+#endif
+
+      // Fast path 2: for large recovery packets (> 2 MiB), pre-scan packet
+      // headers and verify packet MD5 hashes in parallel across worker threads.
+      if (effective_nthreads > 1 &&
+          recoveryblockpacket_type == header.type &&
+          header.length > 2 * 1024 * 1024 &&
+          offset + 2 * (u64)header.length <= filesize)
+      {
+        struct LargePkt {
+          u64 file_off;
+          PACKET_HEADER hdr;
+          leu32 raw_exp;
+          bool valid;
+        };
+        std::vector<LargePkt> lpkts;
+        lpkts.reserve(64);
+        u64 scan_off = offset;
+        size_t lrec_count = 0;
+
+        while (scan_off + sizeof(PACKET_HEADER) <= filesize && lrec_count < 32 && lpkts.size() < 256)
+        {
+          PACKET_HEADER h;
+          if (!diskfile->Read(scan_off, &h, sizeof(h)))
+            break;
+          if (h.magic != packet_magic ||
+              sizeof(PACKET_HEADER) > h.length ||
+              0 != (h.length & 3) ||
+              filesize < scan_off + h.length)
+            break;
+
+          leu32 raw_exp = 0;
+          if (h.type == recoveryblockpacket_type)
+          {
+            if (h.length <= sizeof(RECOVERYBLOCKPACKET))
+              break;
+            if (!diskfile->Read(scan_off + sizeof(PACKET_HEADER), &raw_exp, sizeof(raw_exp)))
+              break;
+            ++lrec_count;
+          }
+          lpkts.push_back({scan_off, h, raw_exp, false});
+          scan_off += h.length;
+        }
+
+        if (lrec_count >= 2)
+        {
+          const u32 nworkers = std::min<u32>(effective_nthreads, (u32)lpkts.size());
+          std::atomic<size_t> next_idx(0);
+          std::vector<std::thread> workers;
+          workers.reserve(nworkers);
+          const std::string fname = diskfile->FileName();
+
+          for (u32 w = 0; w < nworkers; ++w)
+          {
+            workers.emplace_back([&, this]() {
+              DiskFile local_df(sout, serr, output_lock);
+              if (!local_df.Open(fname, filesize))
+                return;
+              std::vector<u8> lbuf(1024 * 1024);
+              for (;;)
+              {
+                size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= lpkts.size())
+                  break;
+                LargePkt &lp = lpkts[idx];
+                MD5Single ctx;
+                ctx.update(&lp.hdr.setid, sizeof(PACKET_HEADER) - offsetof(PACKET_HEADER, setid));
+                u64 cur = lp.file_off + sizeof(PACKET_HEADER);
+                const u64 end = lp.file_off + lp.hdr.length;
+                bool ok = true;
+                while (cur < end)
+                {
+                  size_t want = (size_t)std::min<u64>(lbuf.size(), end - cur);
+                  if (!local_df.Read(cur, lbuf.data(), want))
+                  {
+                    ok = false;
+                    break;
+                  }
+                  ctx.update(lbuf.data(), want);
+                  cur += want;
+                }
+                if (ok)
+                {
+                  MD5Hash h;
+                  ctx.end(h.hash);
+                  lp.valid = (h == lp.hdr.hash);
+                }
+              }
+              local_df.Close();
+            });
+          }
+          for (auto &w : workers)
+            w.join();
+
+          for (auto &lp : lpkts)
+          {
+            if (!lp.valid)
+            {
+              offset = lp.file_off + 1;
+              break;
+            }
+            if (firstpacket)
+            {
+              setid = lp.hdr.setid;
+              firstpacket = false;
+            }
+            if (setid == lp.hdr.setid)
+            {
+              if (recoveryblockpacket_type == lp.hdr.type)
+              {
+                if (LoadRecoveryPacket(diskfile, lp.file_off, lp.hdr, lp.raw_exp))
+                {
+                  recoverypackets++;
+                  packets++;
+                }
+              }
+              else if (fileverificationpacket_type == lp.hdr.type)
+              {
+                if (LoadVerificationPacket(diskfile, lp.file_off, lp.hdr))
+                  packets++;
+              }
+              else if (filedescriptionpacket_type == lp.hdr.type)
+              {
+                if (LoadDescriptionPacket(diskfile, lp.file_off, lp.hdr))
+                  packets++;
+              }
+              else if (mainpacket_type == lp.hdr.type)
+              {
+                if (LoadMainPacket(diskfile, lp.file_off, lp.hdr))
+                  packets++;
+              }
+              else if (creatorpacket_type == lp.hdr.type)
+              {
+                if (LoadCreatorPacket(diskfile, lp.file_off, lp.hdr))
+                  packets++;
+              }
+            }
+            offset = lp.file_off + lp.hdr.length;
+          }
+
+          continue;
+        }
       }
 
       // Compute the MD5 Hash of the packet
@@ -606,6 +907,27 @@ bool Par2Repairer::LoadRecoveryPacket(DiskFile *diskfile, u64 offset, PACKET_HEA
   if (!location.second)
   {
     // The packet must be a duplicate of one we already have
+    delete packet;
+    return false;
+  }
+
+  return true;
+}
+
+bool Par2Repairer::LoadRecoveryPacket(DiskFile *diskfile, u64 offset, PACKET_HEADER &header, const leu32 &raw_exponent)
+{
+  RecoveryPacket *packet = new RecoveryPacket;
+
+  if (!packet->Load(diskfile, offset, header, raw_exponent))
+  {
+    delete packet;
+    return false;
+  }
+
+  u32 exponent = packet->Exponent();
+  std::pair<std::map<u32,RecoveryPacket*>::const_iterator, bool> location = recoverypacketmap.insert(std::pair<u32,RecoveryPacket*>(exponent, packet));
+  if (!location.second)
+  {
     delete packet;
     return false;
   }
