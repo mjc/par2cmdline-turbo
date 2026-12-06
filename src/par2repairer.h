@@ -164,7 +164,10 @@ protected:
 
   static u32 filethreads;      // Number of threads for file processing
   u32 effective_nthreads;      // Effective thread budget for verification and repair
+  bool auto_filethreads;       // True when filethreads was auto-selected (no explicit -T)
   bool scan_allow_helper;      // Allow per-file MD5Multi helper thread when scanning <= 2 files
+  u32 EffectiveFileThreads(u64 total_bytes, u64 max_file_size) const;
+  std::atomic<u32> active_scan_helpers; // Active dynamic helper pipelines across large files
 
   bool                      skipdata;                // Should we skip data whilst scanning
   u64                       skipleaway;              // The leaway +/- we should allow whilst scanning
