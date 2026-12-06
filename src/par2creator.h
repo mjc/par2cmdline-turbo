@@ -113,7 +113,8 @@ protected:
   size_t chunksize;   // How much of each block will be processed at a
                       // time (due to memory constraints).
 
-  void *transferbuffer;  // chunksize * num_transfer_buffers
+  void *transferbuffer;         // aligned transfer/output staging buffer
+  size_t transferbuffer_bytes;  // allocated byte size of transferbuffer
 
   u32 sourcefilecount;   // Number of source files for which recovery data will be computed.
   u32 sourceblockcount;  // Total number of data blocks that the source files will be
@@ -154,6 +155,8 @@ protected:
                              // the full file hash and block crc and hashes until
                              // the recovery data is computed.
   u32 effective_nthreads;    // Effective thread count for processing and background hashing
+  bool auto_filethreads;     // True when filethreads was auto-selected (no explicit -T)
+  size_t process_memorylimit; // Memory budget configured for processing
 };
 
 #endif // __PAR2CREATOR_H__

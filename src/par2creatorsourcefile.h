@@ -44,7 +44,7 @@ public:
   ~Par2CreatorSourceFile(void);
 
   // Open the source file and compute the Hashes and CRCs.
-  bool Open(NoiseLevel noiselevel, std::ostream &sout, std::ostream &serr, const std::string &extrafile, u64 blocksize, bool deferhashcomputation, std::string basepath, MTProgressMeter<u64> &progress, std::mutex &output_lock);
+  bool Open(NoiseLevel noiselevel, std::ostream &sout, std::ostream &serr, const std::string &extrafile, u64 blocksize, bool deferhashcomputation, std::string basepath, MTProgressMeter<u64> &progress, std::mutex &output_lock, bool allow_large_helper = false);
   void Close(void);
 
   // Recover the file description and file verification packets
@@ -73,13 +73,20 @@ public:
                              std::ostream &serr,
                              std::mutex &output_lock,
                              bool allow_helper_thread,
-                             const std::function<bool(u64)> &wait_for_bytes);
+                             const std::function<bool(u64)> &wait_for_bytes,
+                             const std::function<void(u64)> &on_bytes_hashed = std::function<void(u64)>());
 
   // How many blocks does this source file use
   u32 BlockCount(void) const {return blockcount;}
   u64 FileSize(void) const {return filesize;}
 
 protected:
+  bool ComputeLargeBlockHashes(DiskFile *reader_df,
+                               u64 blocksize,
+                               bool compute_16k,
+                               MTProgressMeter<u64> *progress,
+                               const std::function<bool(u64)> &wait_for_bytes,
+                               const std::function<void(u64)> &on_bytes_hashed);
   DescriptionPacket  *descriptionpacket;  // The file description packet.
   VerificationPacket *verificationpacket; // The file verification packet.
   DiskFile           *diskfile;           // The source file
