@@ -247,6 +247,43 @@ bool Par2CreatorSourceFile::Open(NoiseLevel noiselevel, std::ostream &sout, std:
   return true;
 }
 
+bool Par2CreatorSourceFile::InitPrecomputedSingleBlock(NoiseLevel noiselevel,
+                                                       std::ostream &sout,
+                                                       std::ostream &serr,
+                                                       const std::string &extrafile,
+                                                       u64 _filesize,
+                                                       std::string basepath,
+                                                       DiskFile *preopened_diskfile,
+                                                       const MD5Hash &filehash,
+                                                       const MD5Hash &hash16k,
+                                                       const MD5Hash &blockhash,
+                                                       u32 blockcrc)
+{
+  diskfilename = extrafile;
+  filesize = _filesize;
+  blockcount = 1;
+
+  parfilename = diskfilename;
+  parfilename.erase(0, basepath.length());
+  parfilename = DescriptionPacket::TranslateFilenameFromLocalToPar2(sout, serr, noiselevel, parfilename);
+
+  descriptionpacket = new DescriptionPacket;
+  descriptionpacket->Create(parfilename, filesize);
+
+  verificationpacket = new VerificationPacket;
+  verificationpacket->Create(blockcount);
+
+  diskfile = preopened_diskfile;
+
+  descriptionpacket->HashFull(filehash);
+  descriptionpacket->Hash16k(hash16k);
+  descriptionpacket->ComputeFileId();
+  verificationpacket->FileId(descriptionpacket->FileId());
+  verificationpacket->SetBlockHashAndCRC(0, blockhash, blockcrc);
+  hashes_finished = true;
+  return true;
+}
+
 void Par2CreatorSourceFile::Close(void)
 {
   diskfile->Close();
@@ -306,6 +343,41 @@ void Par2CreatorSourceFile::UpdateHashes(u32 blocknumber, const void *buffer, si
   // Store the results in the verification packet
   verificationpacket->SetBlockHashAndCRC(blocknumber, blockhash, blockcrc);
 }
+
+#ifdef PARPAR_ENABLE_HASHER_MD5CRC
+bool Par2CreatorSourceFile::UpdateHashesDeferredZeroPad(u32 blocknumber,
+                                                        const void *buffer,
+                                                        size_t length,
+                                                        uint32_t out_state[4],
+                                                        u32 &out_crc,
+                                                        u64 &out_zero_blocks)
+{
+  const u64 len = filesize - (u64)blocknumber * (u64)length;
+  size_t zeropad = 0;
+  if ((u64)length > len)
+  {
+    zeropad = length - (size_t)len;
+    length = (size_t)len;
+  }
+
+  hasher->update(buffer, length);
+  if (zeropad >= 256 * 1024)
+  {
+    out_crc = hasher->extractBlockStateForZeroPad(out_state, zeropad, out_zero_blocks);
+    return true;
+  }
+
+  MD5Hash blockhash;
+  u32 blockcrc = HasherGetBlock(hasher, blockhash, zeropad);
+  verificationpacket->SetBlockHashAndCRC(blocknumber, blockhash, blockcrc);
+  return false;
+}
+
+void Par2CreatorSourceFile::SetBlockHashAndCRC(u32 blocknumber, const MD5Hash &blockhash, u32 blockcrc)
+{
+  verificationpacket->SetBlockHashAndCRC(blocknumber, blockhash, blockcrc);
+}
+#endif
 
 void Par2CreatorSourceFile::FinishHashes(void)
 {

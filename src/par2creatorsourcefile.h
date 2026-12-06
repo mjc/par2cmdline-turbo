@@ -45,6 +45,7 @@ public:
 
   // Open the source file and compute the Hashes and CRCs.
   bool Open(NoiseLevel noiselevel, std::ostream &sout, std::ostream &serr, const std::string &extrafile, u64 blocksize, bool deferhashcomputation, std::string basepath, MTProgressMeter<u64> &progress, std::mutex &output_lock, bool allow_large_helper = false);
+  bool InitPrecomputedSingleBlock(NoiseLevel noiselevel, std::ostream &sout, std::ostream &serr, const std::string &extrafile, u64 _filesize, std::string basepath, DiskFile *preopened_diskfile, const MD5Hash &filehash, const MD5Hash &hash16k, const MD5Hash &blockhash, u32 blockcrc);
   void Close(void);
 
   // Recover the file description and file verification packets
@@ -62,6 +63,19 @@ public:
 
   // Update the file hash and the block crc and hashes
   void UpdateHashes(u32 blocknumber, const void *buffer, size_t length);
+
+#ifdef PARPAR_ENABLE_HASHER_MD5CRC
+  // Update file/block hashes for a single-pass block, deferring large zero-pad
+  // tails (>= 256 KiB) by returning the 64-byte-aligned intermediate MD5 state,
+  // final zero-padded CRC32, and remaining 64-byte zero block count.
+  bool UpdateHashesDeferredZeroPad(u32 blocknumber,
+                                   const void *buffer,
+                                   size_t length,
+                                   uint32_t out_state[4],
+                                   u32 &out_crc,
+                                   u64 &out_zero_blocks);
+  void SetBlockHashAndCRC(u32 blocknumber, const MD5Hash &blockhash, u32 blockcrc);
+#endif
 
   // Finish computation of the file hash
   void FinishHashes(void);

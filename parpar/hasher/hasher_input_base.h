@@ -193,5 +193,24 @@ void HasherInput::updateFile(const void* data, size_t len) {
 	posOffset = tmpLen;
 	dataLen[HASH2X_BLOCK] = 0;
 }
+
+uint32_t HasherInput::extractBlockStateForZeroPad(uint32_t outState[4], uint64_t zeroPad, uint64_t& outZeroBlocks) {
+	_FNMD5x2(md5_extract_x2)(outState, md5State, HASH2X_BLOCK);
+	const uint64_t len = dataLen[HASH2X_BLOCK];
+	const size_t rem = len & (MD5_BLOCKSIZE - 1);
+	uint64_t remZero = zeroPad;
+	if(rem > 0) {
+		uint8_t block[MD5_BLOCKSIZE];
+		memcpy(block, tmp + posOffset, rem);
+		memset(block + rem, 0, MD5_BLOCKSIZE - rem);
+		MD5Single::_update(outState, block, 1);
+		remZero -= (MD5_BLOCKSIZE - rem);
+	}
+	outZeroBlocks = remZero / MD5_BLOCKSIZE;
+	uint32_t crc = _FNCRC(crc_finish)(crcState, tmp + posOffset, rem);
+	crc = crc_zeroPad(crc, zeroPad);
+	resetBlock();
+	return crc;
+}
 #endif
 #endif

@@ -444,7 +444,8 @@ bool Par2Creator::OpenSourceFiles(const std::vector<std::string> &extrafiles, st
   std::atomic<u32> open_large_helpers(0);
   const u32 max_open_helpers = !enableprefetch ? 0
     : ((iomode == ioSequential) ? 1 : 4);
-  foreach_parallel<std::pair<u64, std::string>>(sizedfiles, open_filethreads, [&, this](const std::pair<u64, std::string>& entry) {
+
+  auto open_single_file = [&, this](const std::pair<u64, std::string>& entry) {
     if (openfailed.load(std::memory_order_relaxed)) return;
     const u64 filesz = entry.first;
     const std::string& extrafile = entry.second;
@@ -494,13 +495,287 @@ bool Par2Creator::OpenSourceFiles(const std::vector<std::string> &extrafiles, st
     {
       std::lock_guard<std::mutex> lock(packet_lock);
       sourcefile->RecordCriticalPackets(criticalpackets);
-      
+
       // Add the source file to the sourcefiles array.
       sourcefiles.push_back(sourcefile);
     }
     // Close the source file until its needed
     sourcefile->Close();
-  });
+  };
+
+#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
+  std::vector<std::pair<u64, std::string>> regularfiles;
+  std::vector<std::pair<u64, std::string>> smallfiles;
+  if (!deferhashcomputation && blocksize >= 64 * 1024)
+  {
+    regularfiles.reserve(sizedfiles.size());
+    for (const auto &entry : sizedfiles)
+    {
+      if (entry.first > 0 && entry.first <= blocksize)
+        smallfiles.push_back(entry);
+      else
+        regularfiles.push_back(entry);
+    }
+  }
+
+  if (smallfiles.size() >= 4)
+  {
+    struct OpenWorkItem {
+      bool is_batch;
+      std::pair<u64, std::string> single;
+      std::vector<std::pair<u64, std::string>> batch;
+    };
+    std::vector<OpenWorkItem> workitems;
+    workitems.reserve(regularfiles.size() + (smallfiles.size() + 31) / 32);
+
+    for (auto &entry : regularfiles)
+    {
+      OpenWorkItem item;
+      item.is_batch = false;
+      item.single = std::move(entry);
+      workitems.push_back(std::move(item));
+    }
+    const size_t kSmallBatchSize = 32;
+    for (size_t i = 0; i < smallfiles.size(); i += kSmallBatchSize)
+    {
+      OpenWorkItem item;
+      item.is_batch = true;
+      size_t end = std::min(smallfiles.size(), i + kSmallBatchSize);
+      item.batch.assign(smallfiles.begin() + i, smallfiles.begin() + end);
+      workitems.push_back(std::move(item));
+    }
+
+    foreach_parallel<OpenWorkItem>(workitems, open_filethreads, [&, this](const OpenWorkItem &item) {
+      if (openfailed.load(std::memory_order_relaxed)) return;
+      if (!item.is_batch)
+      {
+        open_single_file(item.single);
+        return;
+      }
+
+      struct OpenSmallLane {
+        std::string extrafile;
+        u64 filesize;
+        DiskFile *diskfile;
+        MD5Single file_md5;
+        MD5Hash hash16k;
+        u32 crc;
+      };
+      std::vector<OpenSmallLane> lanes;
+      lanes.reserve(item.batch.size());
+      u64 total_lane_bytes = 0;
+      u64 max_lane_filesize = 0;
+
+      for (const auto &entry : item.batch)
+      {
+        std::string name;
+        DiskFile::SplitRelativeFilename(entry.second, basepath, name);
+        if (noiselevel > nlSilent)
+        {
+          std::lock_guard<std::mutex> lock(output_lock);
+          sout << "Opening: " << name << std::endl;
+        }
+        DiskFile *df = new DiskFile(sout, serr, output_lock);
+        if (!df->Open(entry.second, entry.first))
+        {
+          delete df;
+          for (auto &l : lanes)
+          {
+            l.diskfile->Close();
+            delete l.diskfile;
+          }
+          openfailed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        OpenSmallLane lane;
+        lane.extrafile = entry.second;
+        lane.filesize = entry.first;
+        lane.diskfile = df;
+        lane.crc = 0;
+        total_lane_bytes += entry.first;
+        if (entry.first > max_lane_filesize)
+          max_lane_filesize = entry.first;
+        lanes.push_back(std::move(lane));
+      }
+
+      const size_t kSliceSize = 65536;
+      alignas(64) static const unsigned char zero_slice[kSliceSize] = {};
+      std::vector<const void*> ptrs(lanes.size(), zero_slice);
+      MD5Multi md5multi((int)lanes.size());
+      bool batch_ok = true;
+
+      if (total_lane_bytes <= 32ULL * 1024 * 1024)
+      {
+        std::unique_ptr<char[]> batch_buf(new char[(size_t)std::max<u64>(1, total_lane_bytes)]);
+        std::vector<u64> lane_offsets(lanes.size(), 0);
+        u64 write_off = 0;
+
+        for (size_t i = 0; i < lanes.size(); ++i)
+        {
+          OpenSmallLane &lane = lanes[i];
+          lane_offsets[i] = write_off;
+          char *dst = batch_buf.get() + write_off;
+          if (!lane.diskfile->Read(0, dst, (size_t)lane.filesize))
+          {
+            batch_ok = false;
+            lane.diskfile->Close();
+            break;
+          }
+          lane.file_md5.update(dst, (size_t)lane.filesize);
+          if (lane.filesize >= 16384)
+          {
+            MD5Single ctx16k;
+            ctx16k.update(dst, 16384);
+            ctx16k.end(lane.hash16k.hash);
+          }
+          lane.crc = CRC32_Calc(dst, (size_t)lane.filesize);
+          lane.diskfile->Close();
+          write_off += lane.filesize;
+        }
+
+        if (batch_ok)
+        {
+          std::unique_ptr<char[]> tail_buf(new char[lanes.size() * kSliceSize]);
+          u64 offset = 0;
+          for (; offset < max_lane_filesize; offset += kSliceSize)
+          {
+            size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
+            for (size_t i = 0; i < lanes.size(); ++i)
+            {
+              const OpenSmallLane &lane = lanes[i];
+              if (offset >= lane.filesize)
+              {
+                ptrs[i] = zero_slice;
+                continue;
+              }
+              const u64 rem = lane.filesize - offset;
+              if (rem >= step)
+              {
+                ptrs[i] = batch_buf.get() + lane_offsets[i] + offset;
+              }
+              else
+              {
+                char *tdst = &tail_buf[i * kSliceSize];
+                memcpy(tdst, batch_buf.get() + lane_offsets[i] + offset, (size_t)rem);
+                memset(tdst + (size_t)rem, 0, step - (size_t)rem);
+                ptrs[i] = tdst;
+              }
+            }
+            md5multi.update(ptrs.data(), step);
+          }
+          if (offset < blocksize)
+          {
+            for (size_t i = 0; i < lanes.size(); ++i)
+              ptrs[i] = zero_slice;
+            for (; offset < blocksize; offset += kSliceSize)
+            {
+              size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
+              md5multi.update(ptrs.data(), step);
+            }
+          }
+        }
+      }
+      else
+      {
+        std::unique_ptr<char[]> slice_buf(new char[lanes.size() * kSliceSize]);
+        u64 offset = 0;
+        for (; offset < max_lane_filesize && batch_ok; offset += kSliceSize)
+        {
+          size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
+          for (size_t i = 0; i < lanes.size(); ++i)
+          {
+            OpenSmallLane &lane = lanes[i];
+            if (offset >= lane.filesize)
+            {
+              ptrs[i] = zero_slice;
+              continue;
+            }
+            size_t to_read = (size_t)std::min<u64>(step, lane.filesize - offset);
+            char *dst = &slice_buf[i * kSliceSize];
+            if (!lane.diskfile->Read(offset, dst, to_read))
+            {
+              batch_ok = false;
+              break;
+            }
+            lane.file_md5.update(dst, to_read);
+            if (offset == 0 && lane.filesize >= 16384)
+            {
+              MD5Single ctx16k;
+              ctx16k.update(dst, 16384);
+              ctx16k.end(lane.hash16k.hash);
+            }
+            lane.crc = CRCUpdateBlock(lane.crc, to_read) ^ CRC32_Calc(dst, to_read);
+            if (offset + to_read >= lane.filesize)
+              lane.diskfile->Close();
+            if (to_read < step)
+              memset(dst + to_read, 0, step - to_read);
+            ptrs[i] = dst;
+          }
+          if (batch_ok)
+            md5multi.update(ptrs.data(), step);
+        }
+        if (batch_ok && offset < blocksize)
+        {
+          for (size_t i = 0; i < lanes.size(); ++i)
+            ptrs[i] = zero_slice;
+          for (; offset < blocksize; offset += kSliceSize)
+          {
+            size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
+            md5multi.update(ptrs.data(), step);
+          }
+        }
+      }
+
+      if (!batch_ok)
+      {
+        for (auto &l : lanes)
+        {
+          l.diskfile->Close();
+          delete l.diskfile;
+        }
+        openfailed.store(true, std::memory_order_relaxed);
+        return;
+      }
+
+      md5multi.end();
+      std::vector<Par2CreatorSourceFile*> built;
+      built.reserve(lanes.size());
+      for (size_t i = 0; i < lanes.size(); ++i)
+      {
+        OpenSmallLane &lane = lanes[i];
+        lane.diskfile->Close();
+        MD5Hash filehash;
+        lane.file_md5.end(filehash.hash);
+        MD5Hash hash16k = (lane.filesize < 16384) ? filehash : lane.hash16k;
+        u32 blockcrc = lane.crc;
+        if (lane.filesize < blocksize)
+          blockcrc = ~CRCUpdateBlock(~blockcrc, blocksize - lane.filesize);
+        MD5Hash blockhash;
+        md5multi.get1((unsigned)i, blockhash.hash);
+
+        Par2CreatorSourceFile *sf = new Par2CreatorSourceFile;
+        sf->InitPrecomputedSingleBlock(noiselevel, sout, serr, lane.extrafile, lane.filesize, basepath, lane.diskfile, filehash, hash16k, blockhash, blockcrc);
+        built.push_back(sf);
+      }
+
+      if (noiselevel > nlQuiet)
+        progress.Add(total_lane_bytes);
+
+      {
+        std::lock_guard<std::mutex> lock(packet_lock);
+        for (Par2CreatorSourceFile *sf : built)
+        {
+          sf->RecordCriticalPackets(criticalpackets);
+          sourcefiles.push_back(sf);
+        }
+      }
+    });
+  }
+  else
+#endif
+  {
+    foreach_parallel<std::pair<u64, std::string>>(sizedfiles, open_filethreads, open_single_file);
+  }
 
   if (openfailed.load(std::memory_order_relaxed))
     return false;
@@ -1083,7 +1358,17 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
       const void *buf;
       size_t len;
     };
+#if defined(PARPAR_ENABLE_HASHER_MULTIMD5) && defined(PARPAR_ENABLE_HASHER_MD5CRC)
+    struct ZeroPadItem {
+      Par2CreatorSourceFile *sf;
+      u32 blk_idx;
+      u32 crc;
+      uint32_t state[4];
+      u64 zero_blocks;
+    };
+#endif
 
+    u64 blksize = 0;
     std::mutex mu;
     std::condition_variable cv;
     std::deque<Job> queue;
@@ -1094,7 +1379,66 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
     bool joined = false;
     std::vector<std::thread> workers;
 
-    void start(u32 nworkers) {
+#if defined(PARPAR_ENABLE_HASHER_MULTIMD5) && defined(PARPAR_ENABLE_HASHER_MD5CRC)
+    std::mutex zeropad_mu;
+    std::vector<ZeroPadItem> pending_zeropad;
+
+    void flush_zeropad_items(std::vector<ZeroPadItem> &items) {
+      if (items.empty())
+        return;
+
+      std::sort(items.begin(), items.end(),
+                [](const ZeroPadItem &a, const ZeroPadItem &b) {
+                  return a.zero_blocks > b.zero_blocks;
+                });
+
+      const size_t cnt = items.size();
+      const size_t kZeroChunkBlocks = 1024; // 64 KiB (1024 * 64B)
+      alignas(64) static const unsigned char zero_chunk[kZeroChunkBlocks * 64] = {};
+      std::vector<const void*> ptrs(cnt, zero_chunk);
+
+      MD5Multi md5m((int)cnt);
+      u64 remaining = items[0].zero_blocks;
+      size_t next_inject = 0;
+
+      while (remaining > 0)
+      {
+        while (next_inject < cnt && items[next_inject].zero_blocks == remaining)
+        {
+          md5m.setLaneState((unsigned)next_inject, items[next_inject].state);
+          ++next_inject;
+        }
+        const u64 next_stop = (next_inject < cnt) ? items[next_inject].zero_blocks : 0;
+        u64 to_run = remaining - next_stop;
+        while (to_run > 0)
+        {
+          const u64 step_blocks = std::min<u64>(to_run, kZeroChunkBlocks);
+          md5m.update(ptrs.data(), (size_t)(step_blocks * 64));
+          to_run -= step_blocks;
+        }
+        remaining = next_stop;
+      }
+      while (next_inject < cnt)
+      {
+        md5m.setLaneState((unsigned)next_inject, items[next_inject].state);
+        ++next_inject;
+      }
+      const size_t tail_zeros = (size_t)(blksize & 63);
+      if (tail_zeros > 0)
+        md5m.update(ptrs.data(), tail_zeros);
+      md5m.endWithTotalLen(blksize);
+
+      for (size_t i = 0; i < cnt; ++i)
+      {
+        MD5Hash blkhash;
+        md5m.get1((unsigned)i, blkhash.hash);
+        items[i].sf->SetBlockHashAndCRC(items[i].blk_idx, blkhash, items[i].crc);
+      }
+    }
+#endif
+
+    void start(u32 nworkers, u64 _blksize) {
+      blksize = _blksize;
       workers.reserve(nworkers);
       for (u32 w = 0; w < nworkers; ++w) {
         workers.emplace_back([this]() {
@@ -1122,9 +1466,26 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
               active_files.push_back(job.sf);
             }
 
+#if defined(PARPAR_ENABLE_HASHER_MULTIMD5) && defined(PARPAR_ENABLE_HASHER_MD5CRC)
+            ZeroPadItem zitem;
+            bool deferred_zeropad = false;
+            if (job.is_last)
+            {
+              zitem.sf = job.sf;
+              zitem.blk_idx = job.blk_idx;
+              deferred_zeropad = job.sf->UpdateHashesDeferredZeroPad(
+                job.blk_idx, job.buf, job.len, zitem.state, zitem.crc, zitem.zero_blocks);
+              job.sf->FinishHashes();
+            }
+            else
+            {
+              job.sf->UpdateHashes(job.blk_idx, job.buf, job.len);
+            }
+#else
             job.sf->UpdateHashes(job.blk_idx, job.buf, job.len);
             if (job.is_last)
               job.sf->FinishHashes();
+#endif
 
             {
               std::lock_guard<std::mutex> lk(mu);
@@ -1134,6 +1495,21 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
               slot_busy[job.slot] = false;
             }
             cv.notify_all();
+
+#if defined(PARPAR_ENABLE_HASHER_MULTIMD5) && defined(PARPAR_ENABLE_HASHER_MD5CRC)
+            if (deferred_zeropad)
+            {
+              std::vector<ZeroPadItem> to_flush;
+              {
+                std::lock_guard<std::mutex> zlk(zeropad_mu);
+                pending_zeropad.push_back(zitem);
+                if (pending_zeropad.size() >= 32)
+                  to_flush.swap(pending_zeropad);
+              }
+              if (!to_flush.empty())
+                flush_zeropad_items(to_flush);
+            }
+#endif
           }
         });
       }
@@ -1163,6 +1539,14 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
       for (auto &w : workers) {
         if (w.joinable()) w.join();
       }
+#if defined(PARPAR_ENABLE_HASHER_MULTIMD5) && defined(PARPAR_ENABLE_HASHER_MD5CRC)
+      if (!aborted && !pending_zeropad.empty())
+      {
+        std::vector<ZeroPadItem> rem;
+        rem.swap(pending_zeropad);
+        flush_zeropad_items(rem);
+      }
+#endif
       joined = true;
     }
 
@@ -1187,11 +1571,12 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
   if (use_direct_transfer_hash)
   {
     const u32 dworkers = (sourcefiles.size() <= 1) ? 1 : std::min<u32>(2, effective_nthreads);
-    direct_hasher.start(dworkers);
+    direct_hasher.start(dworkers, blocksize);
   }
 
-  // For each active input block
   bool submitted_any = false;
+
+  // For each active input block
   for (u32 k = 0; k < work_blockcount; ++k)
   {
     inputblock = filter_nonzero_slices ? active_indices[k] : k;
