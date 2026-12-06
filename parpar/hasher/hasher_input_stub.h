@@ -11,5 +11,6 @@ void HasherInput::end(void*) {}
 #ifdef PARPAR_ENABLE_HASHER_MD5CRC
 void HasherInput::extractFileMD5(MD5Single&) {}
 void HasherInput::updateFile(const void*, size_t) {}
+uint32_t HasherInput::extractBlockStateForZeroPad(uint32_t[4], uint64_t, uint64_t&) { return 0; }
 #endif
 #endif

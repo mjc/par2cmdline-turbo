@@ -9,7 +9,7 @@
 template <class T>
 void foreach_parallel(const std::vector<T> &collection, u32 numThreads, const std::function<void(const T&)> &fn)
 {
-  if (numThreads == 1 || collection.size() == 1)
+  if (numThreads <= 1 || collection.size() <= 1)
   {
     for (const auto &item : collection)
       fn(item);

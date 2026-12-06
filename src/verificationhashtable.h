@@ -256,6 +256,16 @@ public:
                                          FileCheckSummer &checksummer,
                                          bool &duplicate) const;
 
+  const VerificationHashEntry* FindMatch(const VerificationHashEntry *nextentry,
+                                         const Par2RepairerSourceFile *sourcefile,
+                                         const DiskFile *diskfile,
+                                         u64 offset,
+                                         u64 blocklength,
+                                         bool shortblock,
+                                         u32 crc,
+                                         const MD5Hash &hash,
+                                         bool &duplicate) const;
+
   // Look up based on the block crc
   const VerificationHashEntry* Lookup(u32 crc) const;
 
@@ -465,6 +475,126 @@ inline const VerificationHashEntry* VerificationHashTable::FindMatch(const Verif
     duplicate = true;
   }
   */
+
+  return nextentry;
+}
+
+inline const VerificationHashEntry* VerificationHashTable::FindMatch(const VerificationHashEntry *suggestedentry,
+                                                                     const Par2RepairerSourceFile *sourcefile,
+                                                                     const DiskFile *diskfile,
+                                                                     u64 offset,
+                                                                     u64 blocklength,
+                                                                     bool shortblock,
+                                                                     u32 crc,
+                                                                     const MD5Hash &hash,
+                                                                     bool &duplicate) const
+{
+  duplicate = false;
+
+  if (0 != suggestedentry)
+  {
+    if (suggestedentry->Next() == 0)
+    {
+      u64 length = suggestedentry->GetDataBlock()->GetLength();
+      if (length == blocklength &&
+          crc == suggestedentry->Checksum() &&
+          hash == suggestedentry->Hash())
+      {
+        return suggestedentry;
+      }
+    }
+    else if (!suggestedentry->IsSet() &&
+             suggestedentry->Checksum() == crc &&
+             hash == suggestedentry->Hash())
+    {
+      return suggestedentry;
+    }
+  }
+
+  const VerificationHashEntry *nextentry = VerificationHashEntry::Search(hashtable[crc & hashmask], crc);
+  if (0 == nextentry)
+    return 0;
+
+  nextentry = VerificationHashEntry::Search(nextentry, hash);
+  if (0 == nextentry)
+    return 0;
+
+  if (nextentry->Same() == 0)
+  {
+    if (nextentry->SourceFile()->GetCompleteFile() != 0)
+    {
+      duplicate = true;
+      return 0;
+    }
+
+    if (shortblock && blocklength != nextentry->GetDataBlock()->GetLength())
+    {
+      return 0;
+    }
+
+    if (nextentry->FirstBlock() && offset == 0)
+    {
+      return nextentry;
+    }
+
+    if (nextentry == suggestedentry)
+    {
+      if (nextentry->IsSet() &&
+          nextentry->GetDataBlock()->GetDiskFile() == diskfile)
+      {
+        duplicate = true;
+        return 0;
+      }
+      else
+      {
+        return nextentry;
+      }
+    }
+    else
+    {
+      if (nextentry->IsSet())
+      {
+        duplicate = true;
+        return 0;
+      }
+
+      return nextentry;
+    }
+  }
+
+  if (0 != sourcefile)
+  {
+    const VerificationHashEntry *currententry = nextentry;
+    nextentry = 0;
+
+    while (currententry && (currententry->SourceFile() != sourcefile ||
+                            currententry->IsSet() ||
+                            (shortblock && blocklength != currententry->GetDataBlock()->GetLength())
+                           )
+          )
+    {
+      if (0 == nextentry && !(currententry->IsSet() ||
+                              (shortblock && blocklength != currententry->GetDataBlock()->GetLength())
+                             )
+         )
+      {
+        nextentry = currententry;
+      }
+
+      currententry = currententry->Same();
+    }
+
+    if (0 != currententry)
+      return currententry;
+  }
+
+  while (nextentry && (nextentry->IsSet() ||
+                       (shortblock && blocklength != nextentry->GetDataBlock()->GetLength())
+                      )
+        )
+  {
+    nextentry = nextentry->Same();
+  }
 
   return nextentry;
 }

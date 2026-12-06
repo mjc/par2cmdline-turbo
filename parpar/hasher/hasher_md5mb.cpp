@@ -162,6 +162,16 @@ void MD5Multi::update(const void* const* data, size_t len) {
 	}
 }
 
+void MD5Multi::setLaneState(unsigned index, const uint32_t laneState[4]) {
+	for(unsigned i=0; i<ctx.size(); i++) {
+		if((int)index < ctx[i]->numRegions) {
+			ctx[i]->setLaneState(index, laneState);
+			return;
+		}
+		index -= ctx[i]->numRegions;
+	}
+}
+
 void MD5Multi::get1(unsigned index, void* md5) {
 	// TODO: consider better method
 	for(unsigned i=0; i<ctx.size(); i++) {

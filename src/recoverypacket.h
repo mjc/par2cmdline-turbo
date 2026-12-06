@@ -46,12 +46,20 @@ public:
   bool WriteData(u64         position,  // Relative position within the data block
                  size_t      size,      // Size of data to write to block
                  const void *buffer);   // Buffer containing the data to write
+  void UpdateHash(size_t size, const void *buffer);
+  bool WriteBlockData(u64 position, size_t size, const void *buffer);
   // Finish computing the hash of the recovery packet and write the header to disk.
   bool WriteHeader(void);
+
+  // Write a complete recovery packet (header + data contiguous) with precomputed hash.
+  bool WritePacketWithHash(const MD5Hash &hash, const void *packet_and_data, size_t total_size);
+  bool HeaderWritten(void) const { return headerwritten; }
+  const RECOVERYBLOCKPACKET& Header(void) const { return packet; }
 
 public:
   // Load a recovery packet from a specified file
   bool Load(DiskFile *diskfile, u64 offset, PACKET_HEADER &header);
+  bool Load(DiskFile *diskfile, u64 offset, PACKET_HEADER &header, const leu32 &exponent);
 
 public:
   // Get the length of the packet.
@@ -75,6 +83,7 @@ protected:
   MD5Context         *packetcontext;  // MD5 Context used to compute the packet hash
 
   DataBlock           datablock;      // The recovery data block.
+  bool                headerwritten;  // True if header was already written in single-pass mode.
 };
 
 inline u64 RecoveryPacket::PacketLength(void) const

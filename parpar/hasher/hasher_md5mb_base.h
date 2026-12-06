@@ -72,6 +72,22 @@ void MD5Multi::end() {
 	CLEAR_VEC;
 }
 
+void MD5Multi::endWithTotalLen(uint64_t totalLen) {
+	_FNMD5mb2(md5_final_block_mb)(state, tmpPtrs, 0, totalLen);
+	CLEAR_VEC;
+}
+
+void MD5Multi::setLaneState(unsigned index, const uint32_t laneState[4]) {
+	const unsigned base = md5mb_base_regions;
+	const unsigned group = index / base;
+	const unsigned lane = index % base;
+	uint32_t* s = (uint32_t*)state + group * 4 * base;
+	s[0 * base + lane] = laneState[0];
+	s[1 * base + lane] = laneState[1];
+	s[2 * base + lane] = laneState[2];
+	s[3 * base + lane] = laneState[3];
+}
+
 void MD5Multi::get1(unsigned index, void* md5) {
 	_FNMD5mb(md5_extract_mb)(md5, state, index);
 	CLEAR_VEC;

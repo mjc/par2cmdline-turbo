@@ -1670,6 +1670,46 @@ int test12() {
   return 0;
 }
 
+int test13() {
+  {
+    int argc = 5;
+    const char *argv[6] = {"par2", "c", "--io=sequential", "test.par2", "src/commandline.cpp"};
+    CommandLine cmd;
+    if (!cmd.Parse(argc, argv) || cmd.GetIOMode() != ioSequential || !cmd.GetEnablePrefetch()) {
+      std::cout << "test13 failed for --io=sequential" << std::endl;
+      return 1;
+    }
+  }
+  {
+    int argc = 7;
+    const char *argv[8] = {"par2", "c", "--io", "parallel", "--no-prefetch", "test.par2", "src/commandline.cpp"};
+    CommandLine cmd;
+    if (!cmd.Parse(argc, argv) || cmd.GetIOMode() != ioParallel || cmd.GetEnablePrefetch()) {
+      std::cout << "test13 failed for --io parallel --no-prefetch" << std::endl;
+      return 1;
+    }
+  }
+  {
+    int argc = 5;
+    const char *argv[6] = {"par2", "c", "--io=auto", "test.par2", "src/commandline.cpp"};
+    CommandLine cmd;
+    if (!cmd.Parse(argc, argv) || cmd.GetIOMode() != ioAuto || !cmd.GetEnablePrefetch()) {
+      std::cout << "test13 failed for --io=auto" << std::endl;
+      return 1;
+    }
+  }
+  {
+    int argc = 5;
+    const char *argv[6] = {"par2", "c", "--io=bogus", "test.par2", "src/commandline.cpp"};
+    CommandLine cmd;
+    if (cmd.Parse(argc, argv)) {
+      std::cout << "test13 failed to reject invalid --io=bogus" << std::endl;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
@@ -1706,6 +1746,10 @@ int main() {
   }
   if (test12()) {
     std::cerr << "FAILED: test12" << std::endl;
+    return 1;
+  }
+  if (test13()) {
+    std::cerr << "FAILED: test13" << std::endl;
     return 1;
   }
 

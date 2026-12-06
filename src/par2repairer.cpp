@@ -20,6 +20,8 @@
 
 #include "libpar2internal.h"
 #include "foreach_parallel.h"
+#include "hasher.h"
+#include <condition_variable>
 
 #ifdef _MSC_VER
 #ifdef _DEBUG
@@ -84,6 +86,13 @@ Par2Repairer::Par2Repairer(std::ostream &sout, std::ostream &serr, const NoiseLe
   missingfilecount = 0;
 
   transferbuffer = 0;
+  transfer_buffers = NUM_TRANSFER_BUFFERS;
+  effective_nthreads = 1;
+  auto_filethreads = false;
+  iomode = ioAuto;
+  enableprefetch = true;
+  scan_allow_helper = false;
+  active_scan_helpers.store(0, std::memory_order_relaxed);
 }
 
 Par2Repairer::~Par2Repairer(void)
@@ -124,10 +133,16 @@ Result Par2Repairer::Process(
 			     const bool purgefiles,
 			     const bool renameonly,
 			     const bool _skipdata,
-			     const u64 _skipleaway
+			     const u64 _skipleaway,
+			     const IOMode _iomode,
+			     const bool _enableprefetch
 			     )
 {
-  filethreads = _filethreads;
+  effective_nthreads = nthreads ? nthreads : std::max<u32>(1, std::thread::hardware_concurrency());
+  auto_filethreads = (_filethreads == 0);
+  filethreads = _filethreads ? _filethreads : effective_nthreads;
+  iomode = _iomode;
+  enableprefetch = _enableprefetch;
 
   // Should we skip data whilst scanning files
   skipdata = _skipdata;
@@ -259,9 +274,14 @@ Result Par2Repairer::Process(
         if (nthreads != 0)
           parparcpu.setNumThreads(nthreads);
 
-        // If there aren't many input blocks, restrict the submission batch size
-        u32 inputbatch = 0;
-        if (sourceblockcount < NUM_PARPAR_BUFFERS*2)
+        // Use 6-input ParPar batches only when repairing few blocks (<= 4) with
+        // large chunks (>= 8 MiB): staging RAM dominates when outputs are few,
+        // while keeping default 12-input batches avoids extra output-buffer DRAM
+        // passes when many blocks are reconstructed.
+        const bool use_small_parpar_batch = (chunksize >= 8 * 1024 * 1024 && missingblockcount <= 4);
+        const u32 max_parpar_batch = use_small_parpar_batch ? 6 : NUM_PARPAR_BUFFERS;
+        u32 inputbatch = use_small_parpar_batch ? max_parpar_batch : 0;
+        if (sourceblockcount < max_parpar_batch * 2)
           inputbatch = (sourceblockcount + 1) / 2;
 
         if (!parparcpu.init(GF16_AUTO, inputbatch) || !parpar.setRecoverySlices(missingblockcount))
@@ -392,6 +412,12 @@ bool Par2Repairer::LoadPacketsFromFile(std::string filename)
     size_t buffersize = (size_t)std::min((u64)1048576, filesize);
     u8 *buffer = new u8[buffersize];
 
+#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
+    std::vector<u8> batchbuf;
+    std::unique_ptr<MD5Multi> batch_md5;
+    size_t batch_md5_count = 0;
+#endif
+
     // Progress indicator
     ProgressMeter<u64> progress(sout, "Loading: ", filesize);
 
@@ -462,6 +488,302 @@ bool Par2Repairer::LoadPacketsFromFile(std::string filename)
       {
         offset++;
         continue;
+      }
+
+#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
+      // Fast path 1: window-batched MD5Multi verification for recovery packets
+      // (4 KiB..2 MiB), continuing across interleaved small critical packets.
+      if (recoveryblockpacket_type == header.type &&
+          header.length >= 4096 &&
+          header.length <= 2 * 1024 * 1024 &&
+          offset + 2 * (u64)header.length <= filesize)
+      {
+        const size_t pktlen = (size_t)header.length;
+        const size_t want_bytes = (size_t)std::min<u64>(8 * 1024 * 1024, filesize - offset);
+        if (want_bytes >= 2 * pktlen)
+        {
+          if (batchbuf.size() < want_bytes)
+            batchbuf.resize(want_bytes);
+
+          if (diskfile->Read(offset, batchbuf.data(), want_bytes))
+          {
+            struct WindowPkt {
+              size_t buf_off;
+              PACKET_HEADER hdr;
+              int rec_slot;
+            };
+            std::vector<WindowPkt> wpkt;
+            wpkt.reserve(64);
+            const void *ptrs[32];
+            size_t rec_count = 0;
+            size_t pos = 0;
+
+            while (pos + sizeof(PACKET_HEADER) <= want_bytes)
+            {
+              const u8 *p = batchbuf.data() + pos;
+              PACKET_HEADER h;
+              memcpy(&h, p, sizeof(PACKET_HEADER));
+              if (h.magic != packet_magic ||
+                  sizeof(PACKET_HEADER) > h.length ||
+                  0 != (h.length & 3) ||
+                  pos + (u64)h.length > want_bytes)
+                break;
+
+              if (h.type == recoveryblockpacket_type)
+              {
+                if ((u64)h.length != (u64)pktlen || rec_count >= 32)
+                  break;
+                ptrs[rec_count] = p + offsetof(PACKET_HEADER, setid);
+                wpkt.push_back({pos, h, (int)rec_count});
+                ++rec_count;
+              }
+              else if (h.length <= 1024 * 1024)
+              {
+                wpkt.push_back({pos, h, -1});
+              }
+              else
+              {
+                break;
+              }
+              pos += (size_t)h.length;
+            }
+
+            if (rec_count >= 2)
+            {
+              if (!batch_md5 || batch_md5_count != rec_count)
+              {
+                batch_md5.reset(new MD5Multi((int)rec_count));
+                batch_md5_count = rec_count;
+              }
+              else
+              {
+                batch_md5->reset();
+              }
+
+              batch_md5->update(ptrs, pktlen - offsetof(PACKET_HEADER, setid));
+              batch_md5->end();
+
+              MD5Hash rec_hashes[32];
+              batch_md5->get(rec_hashes);
+
+              const u64 batch_start = offset;
+              for (const auto &item : wpkt)
+              {
+                const u64 pkt_off = batch_start + item.buf_off;
+                MD5Hash computed;
+                if (item.rec_slot >= 0)
+                {
+                  computed = rec_hashes[item.rec_slot];
+                }
+                else
+                {
+                  MD5Single s;
+                  s.update(batchbuf.data() + item.buf_off + offsetof(PACKET_HEADER, setid),
+                           (size_t)item.hdr.length - offsetof(PACKET_HEADER, setid));
+                  s.end(computed.hash);
+                }
+
+                if (computed != item.hdr.hash)
+                {
+                  // Corrupt packet: fall back to exact byte-by-byte magic scan.
+                  offset = pkt_off + 1;
+                  break;
+                }
+
+                if (firstpacket)
+                {
+                  setid = item.hdr.setid;
+                  firstpacket = false;
+                }
+
+                if (setid == item.hdr.setid)
+                {
+                  PACKET_HEADER hcopy = item.hdr;
+                  if (recoveryblockpacket_type == hcopy.type)
+                  {
+                    leu32 raw_exp;
+                    memcpy(&raw_exp, batchbuf.data() + item.buf_off + sizeof(PACKET_HEADER), sizeof(raw_exp));
+                    if (LoadRecoveryPacket(diskfile, pkt_off, hcopy, raw_exp))
+                    {
+                      recoverypackets++;
+                      packets++;
+                    }
+                  }
+                  else if (fileverificationpacket_type == hcopy.type)
+                  {
+                    if (LoadVerificationPacket(diskfile, pkt_off, hcopy))
+                      packets++;
+                  }
+                  else if (filedescriptionpacket_type == hcopy.type)
+                  {
+                    if (LoadDescriptionPacket(diskfile, pkt_off, hcopy))
+                      packets++;
+                  }
+                  else if (mainpacket_type == hcopy.type)
+                  {
+                    if (LoadMainPacket(diskfile, pkt_off, hcopy))
+                      packets++;
+                  }
+                  else if (creatorpacket_type == hcopy.type)
+                  {
+                    if (LoadCreatorPacket(diskfile, pkt_off, hcopy))
+                      packets++;
+                  }
+                }
+
+                offset = pkt_off + item.hdr.length;
+              }
+
+              continue;
+            }
+          }
+        }
+      }
+#endif
+
+      // Fast path 2: for large recovery packets (> 2 MiB), pre-scan packet
+      // headers and verify packet MD5 hashes in parallel across worker threads.
+      if (effective_nthreads > 1 &&
+          recoveryblockpacket_type == header.type &&
+          header.length > 2 * 1024 * 1024 &&
+          offset + 2 * (u64)header.length <= filesize)
+      {
+        struct LargePkt {
+          u64 file_off;
+          PACKET_HEADER hdr;
+          leu32 raw_exp;
+          bool valid;
+        };
+        std::vector<LargePkt> lpkts;
+        lpkts.reserve(64);
+        u64 scan_off = offset;
+        size_t lrec_count = 0;
+
+        while (scan_off + sizeof(PACKET_HEADER) <= filesize && lrec_count < 256 && lpkts.size() < 256)
+        {
+          PACKET_HEADER h;
+          if (!diskfile->Read(scan_off, &h, sizeof(h)))
+            break;
+          if (h.magic != packet_magic ||
+              sizeof(PACKET_HEADER) > h.length ||
+              0 != (h.length & 3) ||
+              filesize < scan_off + h.length)
+            break;
+
+          leu32 raw_exp = 0;
+          if (h.type == recoveryblockpacket_type)
+          {
+            if (h.length <= sizeof(RECOVERYBLOCKPACKET))
+              break;
+            if (!diskfile->Read(scan_off + sizeof(PACKET_HEADER), &raw_exp, sizeof(raw_exp)))
+              break;
+            ++lrec_count;
+          }
+          lpkts.push_back({scan_off, h, raw_exp, false});
+          scan_off += h.length;
+        }
+
+        if (lrec_count >= 2)
+        {
+          // Use single stream in sequential mode; otherwise cap parallel packet streams.
+          const std::string fname = diskfile->FileName();
+          const u32 max_pkt_streams = (iomode == ioParallel) ? 8 : 4;
+          const u32 nworkers = (iomode == ioSequential)
+            ? 1
+            : std::min<u32>(std::min<u32>(effective_nthreads, max_pkt_streams), (u32)lpkts.size());
+          std::vector<std::thread> workers;
+          workers.reserve(nworkers);
+
+          for (u32 w = 0; w < nworkers; ++w)
+          {
+            const size_t start_idx = ((size_t)w * lpkts.size()) / nworkers;
+            const size_t end_idx = ((size_t)(w + 1) * lpkts.size()) / nworkers;
+            workers.emplace_back([&, this, start_idx, end_idx]() {
+              DiskFile local_df(sout, serr, output_lock);
+              if (!local_df.Open(fname, filesize))
+                return;
+              const size_t lbuf_size = 2 * 1024 * 1024;
+              std::unique_ptr<u8[]> lbuf(new u8[lbuf_size]);
+              for (size_t idx = start_idx; idx < end_idx; ++idx)
+              {
+                LargePkt &lp = lpkts[idx];
+                MD5Single ctx;
+                ctx.update(&lp.hdr.setid, sizeof(PACKET_HEADER) - offsetof(PACKET_HEADER, setid));
+                u64 cur = lp.file_off + sizeof(PACKET_HEADER);
+                const u64 end = lp.file_off + lp.hdr.length;
+                bool ok = true;
+                while (cur < end)
+                {
+                  size_t want = (size_t)std::min<u64>(lbuf_size, end - cur);
+                  if (!local_df.Read(cur, lbuf.get(), want))
+                  {
+                    ok = false;
+                    break;
+                  }
+                  ctx.update(lbuf.get(), want);
+                  cur += want;
+                }
+                if (ok)
+                {
+                  MD5Hash h;
+                  ctx.end(h.hash);
+                  lp.valid = (h == lp.hdr.hash);
+                }
+              }
+              local_df.Close();
+            });
+          }
+          for (auto &w : workers)
+            w.join();
+
+          for (auto &lp : lpkts)
+          {
+            if (!lp.valid)
+            {
+              offset = lp.file_off + 1;
+              break;
+            }
+            if (firstpacket)
+            {
+              setid = lp.hdr.setid;
+              firstpacket = false;
+            }
+            if (setid == lp.hdr.setid)
+            {
+              if (recoveryblockpacket_type == lp.hdr.type)
+              {
+                if (LoadRecoveryPacket(diskfile, lp.file_off, lp.hdr, lp.raw_exp))
+                {
+                  recoverypackets++;
+                  packets++;
+                }
+              }
+              else if (fileverificationpacket_type == lp.hdr.type)
+              {
+                if (LoadVerificationPacket(diskfile, lp.file_off, lp.hdr))
+                  packets++;
+              }
+              else if (filedescriptionpacket_type == lp.hdr.type)
+              {
+                if (LoadDescriptionPacket(diskfile, lp.file_off, lp.hdr))
+                  packets++;
+              }
+              else if (mainpacket_type == lp.hdr.type)
+              {
+                if (LoadMainPacket(diskfile, lp.file_off, lp.hdr))
+                  packets++;
+              }
+              else if (creatorpacket_type == lp.hdr.type)
+              {
+                if (LoadCreatorPacket(diskfile, lp.file_off, lp.hdr))
+                  packets++;
+              }
+            }
+            offset = lp.file_off + lp.hdr.length;
+          }
+
+          continue;
+        }
       }
 
       // Compute the MD5 Hash of the packet
@@ -606,6 +928,27 @@ bool Par2Repairer::LoadRecoveryPacket(DiskFile *diskfile, u64 offset, PACKET_HEA
   if (!location.second)
   {
     // The packet must be a duplicate of one we already have
+    delete packet;
+    return false;
+  }
+
+  return true;
+}
+
+bool Par2Repairer::LoadRecoveryPacket(DiskFile *diskfile, u64 offset, PACKET_HEADER &header, const leu32 &raw_exponent)
+{
+  RecoveryPacket *packet = new RecoveryPacket;
+
+  if (!packet->Load(diskfile, offset, header, raw_exponent))
+  {
+    delete packet;
+    return false;
+  }
+
+  u32 exponent = packet->Exponent();
+  std::pair<std::map<u32,RecoveryPacket*>::const_iterator, bool> location = recoverypacketmap.insert(std::pair<u32,RecoveryPacket*>(exponent, packet));
+  if (!location.second)
+  {
     delete packet;
     return false;
   }
@@ -1176,6 +1519,25 @@ static bool SortSourceFilesByFileName(Par2RepairerSourceFile *low,
   return low->TargetFileName() < high->TargetFileName();
 }
 
+u32 Par2Repairer::EffectiveFileThreads(u64 total_bytes, u64 max_file_size, size_t file_count) const
+{
+  u32 threads = Par2Repairer::GetFileThreads();
+  if (auto_filethreads)
+  {
+    if (iomode == ioSequential)
+    {
+      if (total_bytes >= 32ULL * 1024 * 1024 || max_file_size >= 16ULL * 1024 * 1024)
+        threads = std::min<u32>(threads, (file_count <= 2) ? 1 : 2);
+    }
+    else if (iomode == ioAuto &&
+             (total_bytes >= 2048ULL * 1024 * 1024 || max_file_size >= 512ULL * 1024 * 1024))
+    {
+      threads = std::min<u32>(threads, 6);
+    }
+  }
+  return threads;
+}
+
 // Attempt to verify all of the source files
 bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<std::string>& extrafiles)
 {
@@ -1200,6 +1562,7 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
   std::vector<Par2RepairerSourceFile*>::iterator sf = sourcefiles.begin();
 
   u64 mttotalsize = 0;
+  u64 max_file_size = 0;
 
   while (sf != sourcefiles.end())
   {
@@ -1209,7 +1572,10 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
     {
       sortedfiles.push_back(sourcefile);
       // Total filesizes for mt-progress line
-      mttotalsize += sourcefile->DiskFileSize();
+      const u64 fsz = sourcefile->DiskFileSize();
+      mttotalsize += fsz;
+      if (fsz > max_file_size)
+        max_file_size = fsz;
      }
     else
     {
@@ -1230,13 +1596,34 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
     ++sf;
   }
 
-  std::sort(sortedfiles.begin(), sortedfiles.end(), SortSourceFilesByFileName);
+  u32 verify_filethreads = EffectiveFileThreads(mttotalsize, max_file_size, sortedfiles.size());
+
+  if (iomode != ioSequential && verify_filethreads > 1)
+  {
+    const u64 sort_threshold = std::max<u64>(blocksize, 16ULL * 1024 * 1024);
+    std::sort(sortedfiles.begin(), sortedfiles.end(),
+      [sort_threshold](Par2RepairerSourceFile *low, Par2RepairerSourceFile *high) {
+        const u64 ls = low->DiskFileSize();
+        const u64 hs = high->DiskFileSize();
+        const bool l_big = ls >= sort_threshold;
+        const bool h_big = hs >= sort_threshold;
+        if (l_big != h_big)
+          return l_big;
+        if (l_big)
+          return (ls != hs) ? (ls > hs) : SortSourceFilesByFileName(low, high);
+        return SortSourceFilesByFileName(low, high);
+      });
+  }
+  else
+  {
+    std::sort(sortedfiles.begin(), sortedfiles.end(), SortSourceFilesByFileName);
+  }
   MTProgressMeter<u64> progress(sout, "Scanning: ", mttotalsize, output_lock);
 
   std::mutex dfm_lock, xfiles_lock;
-  
-  // Start verifying the files
-  foreach_parallel<Par2RepairerSourceFile*>(sortedfiles, Par2Repairer::GetFileThreads(), [&, this](Par2RepairerSourceFile* const& sortedfile) {
+  scan_allow_helper = enableprefetch && (sortedfiles.size() <= 2);
+
+  auto verify_single_file = [&, this](Par2RepairerSourceFile* const& sortedfile) {
     // Do we have a source file
     Par2RepairerSourceFile *sourcefile = sortedfile;
 
@@ -1320,7 +1707,366 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
         }
       }
     }
-  });
+  };
+
+#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
+  // When blocksize is large and many source files fit within a single block,
+  // batch their zero-padded block MD5 computations across MD5Multi SIMD lanes
+  // so trailing zero-padding is hashed at multi-buffer SIMD throughput without
+  // allocating 2*blocksize buffers per file.
+  std::vector<Par2RepairerSourceFile*> smallfiles;
+  std::vector<Par2RepairerSourceFile*> regularfiles;
+  if (blockverifiable && blocksize >= 256 * 1024 && noiselevel < nlDebug)
+  {
+    smallfiles.reserve(sortedfiles.size());
+    regularfiles.reserve(sortedfiles.size());
+    for (Par2RepairerSourceFile *sfile : sortedfiles)
+    {
+      const DescriptionPacket *desc = sfile->GetDescriptionPacket();
+      const VerificationPacket *verif = sfile->GetVerificationPacket();
+      if (desc != 0 && verif != 0 && sfile->BlockCount() == 1 &&
+          sfile->DiskFileSize() > 0 && sfile->DiskFileSize() == desc->FileSize() &&
+          sfile->DiskFileSize() <= blocksize)
+      {
+        smallfiles.push_back(sfile);
+      }
+      else
+      {
+        regularfiles.push_back(sfile);
+      }
+    }
+  }
+
+  if (smallfiles.size() >= 4)
+  {
+    struct VerifyWorkItem
+    {
+      bool is_batch;
+      Par2RepairerSourceFile *single;
+      std::vector<Par2RepairerSourceFile*> batch;
+    };
+    std::vector<VerifyWorkItem> workitems;
+    workitems.reserve(regularfiles.size() + (smallfiles.size() + 31) / 32);
+
+    for (Par2RepairerSourceFile *sfile : regularfiles)
+    {
+      VerifyWorkItem item;
+      item.is_batch = false;
+      item.single = sfile;
+      workitems.push_back(std::move(item));
+    }
+
+    const size_t kSmallBatchSize = 32;
+    for (size_t i = 0; i < smallfiles.size(); i += kSmallBatchSize)
+    {
+      VerifyWorkItem item;
+      item.is_batch = true;
+      item.single = nullptr;
+      size_t end = std::min(smallfiles.size(), i + kSmallBatchSize);
+      item.batch.assign(smallfiles.begin() + i, smallfiles.begin() + end);
+      workitems.push_back(std::move(item));
+    }
+
+    foreach_parallel<VerifyWorkItem>(workitems, verify_filethreads, [&, this](const VerifyWorkItem& item) {
+      if (!item.is_batch)
+      {
+        verify_single_file(item.single);
+        return;
+      }
+
+      struct SmallLane
+      {
+        Par2RepairerSourceFile *sourcefile;
+        DiskFile *diskfile;
+        std::string name;
+        u64 filesize;
+        MD5Single file_md5;
+        MD5Hash hash16k;
+        u32 crc;
+        bool read_ok;
+      };
+
+      std::vector<SmallLane> lanes;
+      lanes.reserve(item.batch.size());
+
+      for (Par2RepairerSourceFile *sourcefile : item.batch)
+      {
+        const std::string& file = sourcefile->TargetFileName();
+        std::string name = DiskFile::SplitRelativeFilename(file, basepath);
+        std::string target_pathname = DiskFile::GetCanonicalPathname(file);
+
+        {
+          std::lock_guard<std::mutex> lock(xfiles_lock);
+          for (auto it = extrafiles.begin(); it != extrafiles.end(); ++it)
+          {
+            if (!it->compare(target_pathname))
+            {
+              extrafiles.erase(it);
+              break;
+            }
+          }
+        }
+
+        dfm_lock.lock();
+        bool dup_file = diskFileMap.Find(file) != 0;
+        dfm_lock.unlock();
+        if (dup_file)
+        {
+          finalresult.store(false, std::memory_order_relaxed);
+          std::lock_guard<std::mutex> lock(output_lock);
+          serr << "Source file " << name << " is a duplicate." << std::endl;
+          continue;
+        }
+
+        DiskFile *diskfile = new DiskFile(sout, serr, output_lock);
+        if (!diskfile->Open(file))
+        {
+          delete diskfile;
+          if (noiselevel > nlSilent)
+          {
+            std::lock_guard<std::mutex> lock(output_lock);
+            sout << "Target: \"" << name << "\" - missing." << std::endl;
+          }
+          continue;
+        }
+
+        sourcefile->SetTargetExists(true);
+        sourcefile->SetTargetFile(diskfile);
+        dfm_lock.lock();
+        bool success = diskFileMap.Insert(diskfile);
+        dfm_lock.unlock();
+        assert(success);
+        (void)success;
+
+        if (diskfile->FileSize() != sourcefile->GetDescriptionPacket()->FileSize() ||
+            diskfile->FileSize() == 0 || diskfile->FileSize() > blocksize)
+        {
+          if (!VerifyDataFile(diskfile, sourcefile, basepath, progress))
+            finalresult.store(false, std::memory_order_relaxed);
+          diskfile->Close();
+          continue;
+        }
+
+        SmallLane lane;
+        lane.sourcefile = sourcefile;
+        lane.diskfile = diskfile;
+        lane.name = std::move(name);
+        lane.filesize = diskfile->FileSize();
+        lane.crc = 0;
+        lane.read_ok = true;
+        lanes.push_back(std::move(lane));
+      }
+
+      if (lanes.empty())
+        return;
+
+      const size_t kSliceSize = 65536;
+      alignas(64) static const unsigned char zero_slice[kSliceSize] = {};
+      std::vector<const void*> ptrs(lanes.size());
+      MD5Multi md5multi((int)lanes.size());
+
+      u64 total_lane_bytes = 0;
+      u64 max_lane_filesize = 0;
+      for (const SmallLane &lane : lanes)
+      {
+        total_lane_bytes += lane.filesize;
+        if (lane.filesize > max_lane_filesize)
+          max_lane_filesize = lane.filesize;
+      }
+
+      const bool preload_seq = (total_lane_bytes <= 32ULL * 1024 * 1024);
+      if (preload_seq)
+      {
+        std::unique_ptr<char[]> batch_buf(new char[(size_t)std::max<u64>(1, total_lane_bytes)]);
+        std::vector<u64> lane_offsets(lanes.size(), 0);
+        u64 write_off = 0;
+
+        for (size_t i = 0; i < lanes.size(); ++i)
+        {
+          SmallLane &lane = lanes[i];
+          lane_offsets[i] = write_off;
+          char *dst = batch_buf.get() + write_off;
+          if (!lane.diskfile->Read(0, dst, (size_t)lane.filesize))
+          {
+            lane.read_ok = false;
+          }
+          else
+          {
+            lane.file_md5.update(dst, (size_t)lane.filesize);
+            if (lane.filesize >= 16384)
+            {
+              MD5Single ctx16k;
+              ctx16k.update(dst, 16384);
+              ctx16k.end(lane.hash16k.hash);
+            }
+            lane.crc = CRC32_Calc(dst, (size_t)lane.filesize);
+          }
+          lane.diskfile->Close();
+          write_off += lane.filesize;
+        }
+
+        std::unique_ptr<char[]> tail_buf(new char[lanes.size() * kSliceSize]);
+        u64 offset = 0;
+        for (; offset < max_lane_filesize; offset += kSliceSize)
+        {
+          size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
+          for (size_t i = 0; i < lanes.size(); ++i)
+          {
+            SmallLane &lane = lanes[i];
+            if (!lane.read_ok || offset >= lane.filesize)
+            {
+              ptrs[i] = zero_slice;
+              continue;
+            }
+            const u64 rem = lane.filesize - offset;
+            if (rem >= step)
+            {
+              ptrs[i] = batch_buf.get() + lane_offsets[i] + offset;
+            }
+            else
+            {
+              char *tdst = &tail_buf[i * kSliceSize];
+              memcpy(tdst, batch_buf.get() + lane_offsets[i] + offset, (size_t)rem);
+              memset(tdst + (size_t)rem, 0, step - (size_t)rem);
+              ptrs[i] = tdst;
+            }
+          }
+          md5multi.update(ptrs.data(), step);
+        }
+        if (offset < blocksize)
+        {
+          for (size_t i = 0; i < lanes.size(); ++i)
+            ptrs[i] = zero_slice;
+          for (; offset < blocksize; offset += kSliceSize)
+          {
+            size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
+            md5multi.update(ptrs.data(), step);
+          }
+        }
+      }
+      else
+      {
+        std::unique_ptr<char[]> slice_buf(new char[lanes.size() * kSliceSize]);
+        u64 offset = 0;
+        for (; offset < max_lane_filesize; offset += kSliceSize)
+        {
+          size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
+          for (size_t i = 0; i < lanes.size(); ++i)
+          {
+            SmallLane &lane = lanes[i];
+            if (!lane.read_ok || offset >= lane.filesize)
+            {
+              ptrs[i] = zero_slice;
+              continue;
+            }
+
+            size_t to_read = (size_t)std::min<u64>(step, lane.filesize - offset);
+            char *dst = &slice_buf[i * kSliceSize];
+            if (!lane.diskfile->Read(offset, dst, to_read))
+            {
+              lane.read_ok = false;
+              ptrs[i] = zero_slice;
+              lane.diskfile->Close();
+              continue;
+            }
+
+            lane.file_md5.update(dst, to_read);
+            if (offset == 0 && lane.filesize >= 16384)
+            {
+              MD5Single ctx16k;
+              ctx16k.update(dst, 16384);
+              ctx16k.end(lane.hash16k.hash);
+            }
+            lane.crc = CRCUpdateBlock(lane.crc, to_read) ^ CRC32_Calc(dst, to_read);
+
+            if (offset + to_read >= lane.filesize)
+              lane.diskfile->Close();
+
+            if (to_read < step)
+              memset(dst + to_read, 0, step - to_read);
+            ptrs[i] = dst;
+          }
+          md5multi.update(ptrs.data(), step);
+        }
+        if (offset < blocksize)
+        {
+          for (size_t i = 0; i < lanes.size(); ++i)
+            ptrs[i] = zero_slice;
+          for (; offset < blocksize; offset += kSliceSize)
+          {
+            size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
+            md5multi.update(ptrs.data(), step);
+          }
+        }
+      }
+      md5multi.end();
+
+      for (size_t i = 0; i < lanes.size(); ++i)
+      {
+        SmallLane &lane = lanes[i];
+        if (!lane.read_ok)
+        {
+          finalresult.store(false, std::memory_order_relaxed);
+          lane.diskfile->Close();
+          continue;
+        }
+
+        MD5Hash hashfull;
+        lane.file_md5.end(hashfull.hash);
+        if (lane.filesize < 16384)
+          lane.hash16k = hashfull;
+
+        u32 block_crc = lane.crc;
+        if (lane.filesize < blocksize)
+          block_crc = ~CRCUpdateBlock(~block_crc, blocksize - lane.filesize);
+
+        MD5Hash block_md5;
+        md5multi.get1((unsigned)i, block_md5.hash);
+
+        const DescriptionPacket *desc = lane.sourcefile->GetDescriptionPacket();
+        bool dup = false;
+        const VerificationHashEntry *entry = nullptr;
+        if (lane.hash16k == desc->Hash16k() && hashfull == desc->HashFull())
+        {
+          entry = verificationhashtable.FindMatch(nullptr, lane.sourcefile, lane.diskfile, 0,
+                                                  lane.filesize, lane.filesize < blocksize,
+                                                  block_crc, block_md5, dup);
+        }
+
+        if (entry != nullptr && entry->SourceFile() == lane.sourcefile &&
+            entry->FirstBlock() && entry->Next() == nullptr)
+        {
+          if (blocksallocated)
+            entry->SetBlock(lane.diskfile, 0);
+          lane.sourcefile->SetCompleteFile(lane.diskfile);
+          if (noiselevel > nlQuiet)
+            progress.Add(lane.filesize);
+          if (noiselevel > nlSilent)
+          {
+            std::lock_guard<std::mutex> lock(output_lock);
+            sout << "Target: \"" << lane.name << "\" - found." << std::endl;
+          }
+        }
+        else
+        {
+          if (!lane.diskfile->IsOpen() && !lane.diskfile->Open())
+          {
+            finalresult.store(false, std::memory_order_relaxed);
+          }
+          else if (!VerifyDataFile(lane.diskfile, lane.sourcefile, basepath, progress))
+            finalresult.store(false, std::memory_order_relaxed);
+        }
+
+        lane.diskfile->Close();
+      }
+    });
+  }
+  else
+#endif
+  {
+    // Start verifying the files
+    foreach_parallel<Par2RepairerSourceFile*>(sortedfiles, verify_filethreads, verify_single_file);
+  }
 
   // Find out how much data we have found
   UpdateVerificationResults();
@@ -1344,6 +2090,7 @@ bool Par2Repairer::VerifyExtraFiles(const std::vector<std::string> &extrafiles, 
     MTProgressMeter<u64> progress(sout, "Scanning: ", mttotalextrasize, output_lock);
 
     std::mutex dfm_lock;
+    scan_allow_helper = (extrafiles.size() <= 2);
     foreach_parallel<std::string>(extrafiles, Par2Repairer::GetFileThreads(), [&, this](const std::string& extrafile) {
       std::string filename = extrafile;
 
@@ -1610,11 +2357,6 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
     shortname = name;
   }
 
-  // Create the checksummer for the file and start reading from it
-  FileCheckSummer filechecksummer(diskfile, blocksize, windowtable);
-  if (!filechecksummer.Start())
-    return false;
-
   // Assume we will make a perfect match for the file
   matchtype = eFullMatch;
 
@@ -1655,171 +2397,610 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
     sout << "Opening: \"" << shortname << "\"" << std::endl;
   }
 
-  // Whilst we have not reached the end of the file
-  while (filechecksummer.Offset() < diskfile->FileSize())
+  const u64 filesize = diskfile->FileSize();
+  if (filesize > 0 && blocksize >= 4096)
   {
-    if (noiselevel > nlQuiet)
-    {
-      // Update progress indicator
-      printprogress += filechecksummer.Offset() - oldoffset;
-      if (printprogress == blocksize || filechecksummer.ShortBlock())
+    // Phase 1: aligned-block scan with large contiguous reads.
+    // Preserves full-file MD5 + block verification throughput even on damaged
+    // files, and avoids allocating 2*blocksize buffers for intact/aligned files.
+    const u64 num_blocks = (filesize + blocksize - 1) / blocksize;
+    std::vector<const VerificationHashEntry*> matched(num_blocks, nullptr);
+
+    auto record_aligned_block = [&](u64 blk_idx, u64 offset, u64 blklen, u32 crc, const MD5Hash &hash) -> bool {
+      if (nextentry != 0 && nextentry->Next() == 0 &&
+          nextentry->GetDataBlock()->GetLength() < blklen)
       {
-        progress.Add(printprogress);
-        printprogress = 0;
-      }
-      oldoffset = filechecksummer.Offset();
-    }
-
-    // If we fail to find a match, it might be because it was a duplicate of a block
-    // that we have already found.
-    bool duplicate;
-
-    // Look for a match
-    const VerificationHashEntry *currententry = verificationhashtable.FindMatch(nextentry, sourcefile, filechecksummer, duplicate);
-
-    // Did we find a match
-    if (currententry != 0)
-    {
-      if (lastmatchoffset < filechecksummer.Offset() && noiselevel > nlNormal)
-      {
-        progress.PrintLine((std::ostringstream()
-          << "No data found between offset " << lastmatchoffset
-          << " and " << filechecksummer.Offset()).str());
+        matchtype = ePartialMatch;
+        if (renameonly)
+          return true;
+        nextentry = 0;
+        return false;
       }
 
-      // Is this the first match
-      if (count == 0)
+      bool duplicate = false;
+      const VerificationHashEntry *currententry =
+        verificationhashtable.FindMatch(nextentry, sourcefile, diskfile, offset,
+                                        blklen, blklen < blocksize, crc, hash, duplicate);
+      if (currententry != 0)
       {
-        // Which source file was it
-        sourcefile = currententry->SourceFile();
-
-        // If the first match found was not actually the first block
-        // for the source file, or it was not at the start of the
-        // data file: then this is a partial match.
-        if (!currententry->FirstBlock() || filechecksummer.Offset() != 0)
+        if (count == 0)
         {
-          matchtype = ePartialMatch;
-
-          // In rename-only mode, skip files that are not perfect matches
-          if (renameonly)
+          sourcefile = currententry->SourceFile();
+          if (!currententry->FirstBlock() || offset != 0)
           {
-            return true;
+            matchtype = ePartialMatch;
+            if (renameonly)
+              return true;
           }
         }
+        else
+        {
+          if (currententry != nextentry)
+          {
+            matchtype = ePartialMatch;
+            if (renameonly)
+              return true;
+          }
+          if (sourcefile != currententry->SourceFile())
+          {
+            multipletargets = true;
+          }
+        }
+
+        if (blocksallocated)
+        {
+          currententry->SetBlock(diskfile, offset);
+        }
+
+        matched[blk_idx] = currententry;
+        count++;
+        nextentry = currententry->Next();
       }
       else
       {
-        // If the match found is not the one which was expected
-        // then this is a partial match
+        matchtype = ePartialMatch;
+        if (renameonly)
+          return true;
+        nextentry = 0;
+      }
+      return false;
+    };
 
-        if (currententry != nextentry)
+    bool early_rename_exit = false;
+    struct ScanHelperBudgetGuard
+    {
+      std::atomic<u32> *counter;
+      bool acquired;
+      ScanHelperBudgetGuard(std::atomic<u32> *c, bool want, u32 limit)
+      : counter(c), acquired(false)
+      {
+        if (want)
         {
-          matchtype = ePartialMatch;
-
-          // In rename-only mode, skip files that are not perfect matches
-          if (renameonly)
+          u32 cur = counter->load(std::memory_order_relaxed);
+          while (cur < limit &&
+                 !counter->compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel))
           {
-            return true;
+          }
+          acquired = (cur < limit);
+        }
+      }
+      ~ScanHelperBudgetGuard()
+      {
+        if (acquired)
+          counter->fetch_sub(1, std::memory_order_release);
+      }
+    };
+
+    const bool want_large_pipeline =
+      enableprefetch &&
+      (filesize >= 32ULL * 1024 * 1024) &&
+      (effective_nthreads >= 2);
+    const u32 max_large_readers = (iomode == ioSequential) ? 1 : 4;
+    ScanHelperBudgetGuard large_helper_guard(
+      &active_scan_helpers, want_large_pipeline && !scan_allow_helper, max_large_readers);
+    const bool use_large_pipeline =
+      want_large_pipeline && (scan_allow_helper || large_helper_guard.acquired);
+
+    if (use_large_pipeline)
+    {
+      // Two-stage streaming pipeline: overlap sequential 2 MiB disk reads in
+      // reader_th with single-pass HasherInput (md5x2 + CRC32) across a 6 MiB
+      // ring buffer. Keeps working set L3-resident and halves hashing CPU time.
+      const size_t kNumSlots = 3;
+      const size_t slice_size = (size_t)std::min<u64>(2ULL * 1024 * 1024, filesize);
+      const u64 num_slices = (filesize + slice_size - 1) / slice_size;
+      std::unique_ptr<char[]> ring_mem(new char[kNumSlots * slice_size]);
+      size_t slot_len[kNumSlots] = {0, 0, 0};
+
+      std::mutex p_mtx;
+      std::condition_variable p_cv;
+      u64 loaded_count = 0;
+      u64 retired_count = 0;
+      bool read_ok = true;
+      bool stop = false;
+
+      std::thread reader_th([&]() {
+        u64 offset = 0;
+        for (u64 s = 0; s < num_slices; ++s)
+        {
+          {
+            std::unique_lock<std::mutex> lk(p_mtx);
+            p_cv.wait(lk, [&]() { return stop || (s - retired_count < kNumSlots); });
+            if (stop)
+              break;
+          }
+
+          size_t want = (size_t)std::min<u64>(slice_size, filesize - offset);
+          const size_t slot = (size_t)(s % kNumSlots);
+          char *dst = ring_mem.get() + slot * slice_size;
+          if (!diskfile->Read(offset, dst, want))
+          {
+            {
+              std::lock_guard<std::mutex> lk(p_mtx);
+              read_ok = false;
+            }
+            p_cv.notify_all();
+            break;
+          }
+          slot_len[slot] = want;
+
+          {
+            std::lock_guard<std::mutex> lk(p_mtx);
+            loaded_count = s + 1;
+          }
+          p_cv.notify_all();
+          offset += want;
+        }
+      });
+
+      struct PipelineGuard
+      {
+        std::mutex &mtx;
+        std::condition_variable &cv;
+        bool &stop_flag;
+        std::thread &th;
+        ~PipelineGuard()
+        {
+          {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop_flag = true;
+          }
+          cv.notify_all();
+          if (th.joinable()) th.join();
+        }
+      } pipeline_guard{p_mtx, p_cv, stop, reader_th};
+
+      struct HasherGuard
+      {
+        IHasherInput *h;
+        ~HasherGuard() { if (h) h->destroy(); }
+      } hguard{HasherInput_Create()};
+      IHasherInput *hasher = hguard.h;
+
+      MD5Single ctx16k;
+      u64 hashed16k = 0;
+      u64 cur_blk = 0;
+      u64 in_blk_pos = 0;
+
+      for (u64 s = 0; s < num_slices; ++s)
+      {
+        {
+          std::unique_lock<std::mutex> lk(p_mtx);
+          p_cv.wait(lk, [&]() { return !read_ok || loaded_count > s; });
+          if (loaded_count <= s)
+            return false;
+        }
+
+        const size_t slot = (size_t)(s % kNumSlots);
+        const char *src = ring_mem.get() + slot * slice_size;
+        const size_t chunk = slot_len[slot];
+
+        if (hashed16k < 16384)
+        {
+          size_t take16k = (size_t)std::min<u64>(16384 - hashed16k, chunk);
+          ctx16k.update(src, take16k);
+          hashed16k += take16k;
+        }
+
+        size_t pos = 0;
+        while (pos < chunk)
+        {
+          u64 cur_blk_off = cur_blk * blocksize;
+          u64 cur_blk_len = std::min<u64>(blocksize, filesize - cur_blk_off);
+          size_t take = (size_t)std::min<u64>(chunk - pos, cur_blk_len - in_blk_pos);
+          hasher->update(src + pos, take);
+          pos += take;
+          in_blk_pos += take;
+
+          if (in_blk_pos == cur_blk_len)
+          {
+            MD5Hash blkhash;
+            u32 blkcrc = HasherGetBlock(hasher, blkhash, (size_t)(blocksize - cur_blk_len));
+            if (record_aligned_block(cur_blk, cur_blk_off, cur_blk_len, blkcrc, blkhash))
+            {
+              early_rename_exit = true;
+              break;
+            }
+            if (noiselevel > nlQuiet)
+              progress.Add(cur_blk_len);
+            cur_blk++;
+            in_blk_pos = 0;
           }
         }
 
-        // Is the match from a different source file
-        if (sourcefile != currententry->SourceFile())
         {
-          multipletargets = true;
+          std::lock_guard<std::mutex> lk(p_mtx);
+          retired_count = s + 1;
         }
+        p_cv.notify_all();
+
+        if (early_rename_exit)
+          break;
       }
 
-      if (blocksallocated)
-      {
-        // Record the match
-        currententry->SetBlock(diskfile, filechecksummer.Offset());
-      }
+      if (early_rename_exit)
+        return true;
 
-      // Update the number of matches found
-      count++;
-
-      // What entry do we expect next
-      nextentry = currententry->Next();
-
-      // Advance to the next block
-      if (!filechecksummer.Jump(currententry->GetDataBlock()->GetLength()))
-        return false;
-
-      // If the next match fails, assume we hare half way through scanning for the next block
-      scanoffset = scandistance >> 1;
-
-      // Update offset of last match
-      lastmatchoffset = filechecksummer.Offset();
+      hasher->end(hashfull.hash);
+      if (filesize < 16384)
+        hash16k = hashfull;
+      else
+        ctx16k.end(hash16k.hash);
     }
     else
     {
-      // This cannot be a perfect match
-      matchtype = ePartialMatch;
+      // Single-threaded streaming Phase 1 using an L2/L3-sized read buffer
+      // (uninitialized to avoid page faults and mmap/munmap churn across parallel
+      // file workers) and HasherInput (md5x2 + crc32) across all aligned blocks.
+      const size_t target_readbuf = (blocksize >= 1024 * 1024) ? (1024 * 1024) : (256 * 1024);
+      const size_t readbuf_size = (size_t)std::min<u64>(target_readbuf, filesize);
+      std::unique_ptr<char[]> readbuf(new char[readbuf_size]);
 
-      // In rename-only mode, skip files that are not perfect matches
-      if (renameonly)
+      struct HasherGuard
       {
-        return true;
-      }
+        IHasherInput *h;
+        ~HasherGuard() { if (h) h->destroy(); }
+      } hguard{HasherInput_Create()};
+      IHasherInput *hasher = hguard.h;
 
-      // Was this a duplicate match
-      if (duplicate && false) // ignore duplicates
+      MD5Single ctx16k;
+      u64 hashed16k = 0;
+      u64 read_off = 0;
+      u64 cur_blk = 0;
+      u64 in_blk_pos = 0;
+
+      while (read_off < filesize)
       {
-        duplicatecount++;
-
-        // What entry would we expect next
-        nextentry = 0;
-
-        // Advance one whole block
-        if (!filechecksummer.Jump(blocksize))
-          return false;
-      }
-      else
-      {
-        // What entry do we expect next
-        nextentry = 0;
-
-        if (!filechecksummer.Step())
+        size_t chunk = (size_t)std::min<u64>(readbuf_size, filesize - read_off);
+        if (!diskfile->Read(read_off, readbuf.get(), chunk))
           return false;
 
-        u64 skipfrom = filechecksummer.Offset();
-
-        // Have we scanned too far without finding a block?
-        if (scanskip > 0
-            && ++scanoffset >= scandistance
-            && skipfrom < diskfile->FileSize())
+        if (hashed16k < 16384)
         {
-          // Skip forwards to where we think we might find more data
-          if (!filechecksummer.Jump(scanskip))
-            return false;
+          size_t take16k = (size_t)std::min<u64>(16384 - hashed16k, chunk);
+          ctx16k.update(readbuf.get(), take16k);
+          hashed16k += take16k;
+        }
 
-          // Update the count of skipped data
-          skippeddata += filechecksummer.Offset() - skipfrom;
+        size_t pos = 0;
+        while (pos < chunk)
+        {
+          u64 cur_blk_off = cur_blk * blocksize;
+          u64 cur_blk_len = std::min<u64>(blocksize, filesize - cur_blk_off);
+          size_t take = (size_t)std::min<u64>(chunk - pos, cur_blk_len - in_blk_pos);
+          hasher->update(readbuf.get() + pos, take);
+          pos += take;
+          in_blk_pos += take;
 
-          // Reset scan offset to 0
-          scanoffset = 0;
+          if (in_blk_pos == cur_blk_len)
+          {
+            MD5Hash blkhash;
+            u32 blkcrc = HasherGetBlock(hasher, blkhash, (size_t)(blocksize - cur_blk_len));
+            if (record_aligned_block(cur_blk, cur_blk_off, cur_blk_len, blkcrc, blkhash))
+            {
+              early_rename_exit = true;
+              break;
+            }
+            if (noiselevel > nlQuiet)
+              progress.Add(cur_blk_len);
+            cur_blk++;
+            in_blk_pos = 0;
+          }
+        }
+        if (early_rename_exit)
+          break;
+        read_off += chunk;
+      }
+
+      if (early_rename_exit)
+        return true;
+
+      hasher->end(hashfull.hash);
+      if (filesize < 16384)
+        hash16k = hashfull;
+      else
+        ctx16k.end(hash16k.hash);
+    }
+
+    // Phase 2: targeted rolling-CRC scan over non-trivial unmatched gaps.
+    // Interior 1-block gaps bounded by a matched aligned block on the right
+    // cannot contain a non-overlapping full block and are skipped in O(1).
+    if (!renameonly && count < num_blocks)
+    {
+      std::unique_ptr<FileCheckSummer> gap_scanner;
+      u64 g = 0;
+      while (g < num_blocks)
+      {
+        if (matched[g] != nullptr)
+        {
+          ++g;
+          continue;
+        }
+        u64 g_start = g;
+        while (g < num_blocks && matched[g] == nullptr)
+          ++g;
+        u64 g_end = g;
+
+        bool prev_expects_short_last =
+          (g_start > 0 && matched[g_start - 1] != nullptr &&
+           matched[g_start - 1]->Next() != nullptr &&
+           matched[g_start - 1]->Next()->Next() == nullptr &&
+           matched[g_start - 1]->Next()->GetDataBlock()->GetLength() < blocksize);
+
+        if (g_end - g_start == 1 && g_end < num_blocks &&
+            matched[g_end] != nullptr && !prev_expects_short_last)
+        {
+          continue;
+        }
+
+        u64 gap_start_byte = g_start * blocksize;
+        u64 gap_end_byte = (g_end < num_blocks) ? (g_end * blocksize) : filesize;
+        u64 start_pos = prev_expects_short_last ? gap_start_byte : (gap_start_byte + 1);
+        const VerificationHashEntry *gap_nextentry =
+          prev_expects_short_last ? matched[g_start - 1]->Next() : nullptr;
+
+        if (g_end < num_blocks)
+        {
+          if (start_pos + blocksize > gap_end_byte)
+            continue;
+        }
+        else
+        {
+          if (start_pos >= filesize)
+            continue;
+        }
+
+        if (!gap_scanner)
+          gap_scanner.reset(new FileCheckSummer(diskfile, blocksize, windowtable));
+
+        if (!gap_scanner->StartAt(start_pos, gap_end_byte, true))
+          return false;
+
+        u64 gap_scanoffset = scandistance >> 1;
+        while (g_end < num_blocks
+                 ? (gap_scanner->Offset() + blocksize <= gap_end_byte)
+                 : (gap_scanner->Offset() < filesize))
+        {
+          bool duplicate = false;
+          const VerificationHashEntry *currententry =
+            verificationhashtable.FindMatch(gap_nextentry, sourcefile, *gap_scanner, duplicate);
+          if (currententry != 0)
+          {
+            if (count == 0)
+            {
+              sourcefile = currententry->SourceFile();
+              matchtype = ePartialMatch;
+            }
+            else if (sourcefile != currententry->SourceFile())
+            {
+              multipletargets = true;
+            }
+
+            if (blocksallocated)
+            {
+              currententry->SetBlock(diskfile, gap_scanner->Offset());
+            }
+
+            count++;
+            gap_nextentry = currententry->Next();
+
+            if (!gap_scanner->Jump(currententry->GetDataBlock()->GetLength()))
+              return false;
+
+            gap_scanoffset = scandistance >> 1;
+          }
+          else
+          {
+            gap_nextentry = 0;
+            if (!gap_scanner->Step())
+              return false;
+
+            u64 skipfrom = gap_scanner->Offset();
+            if (scanskip > 0 && ++gap_scanoffset >= scandistance && skipfrom < gap_end_byte)
+            {
+              if (!gap_scanner->Jump(scanskip))
+                return false;
+              skippeddata += gap_scanner->Offset() - skipfrom;
+              gap_scanoffset = 0;
+            }
+          }
         }
       }
     }
   }
-
-  if (noiselevel > nlQuiet)
+  else
   {
-    if (filechecksummer.Offset() == diskfile->FileSize())
-      progress.Add(filechecksummer.Offset() - oldoffset);
+    // Small blocksize or empty file: use direct FileCheckSummer scan.
+    FileCheckSummer filechecksummer(diskfile, blocksize, windowtable);
+    if (!filechecksummer.Start())
+      return false;
+
+    // Whilst we have not reached the end of the file
+    while (filechecksummer.Offset() < diskfile->FileSize())
+    {
+      if (noiselevel > nlQuiet)
+      {
+        // Update progress indicator
+        printprogress += filechecksummer.Offset() - oldoffset;
+        if (printprogress == blocksize || filechecksummer.ShortBlock())
+        {
+          progress.Add(printprogress);
+          printprogress = 0;
+        }
+        oldoffset = filechecksummer.Offset();
+      }
+
+      // If we fail to find a match, it might be because it was a duplicate of a block
+      // that we have already found.
+      bool duplicate;
+
+      // Look for a match
+      const VerificationHashEntry *currententry = verificationhashtable.FindMatch(nextentry, sourcefile, filechecksummer, duplicate);
+
+      // Did we find a match
+      if (currententry != 0)
+      {
+        if (lastmatchoffset < filechecksummer.Offset() && noiselevel > nlNormal)
+        {
+          progress.PrintLine((std::ostringstream()
+            << "No data found between offset " << lastmatchoffset
+            << " and " << filechecksummer.Offset()).str());
+        }
+
+        // Is this the first match
+        if (count == 0)
+        {
+          // Which source file was it
+          sourcefile = currententry->SourceFile();
+
+          // If the first match found was not actually the first block
+          // for the source file, or it was not at the start of the
+          // data file: then this is a partial match.
+          if (!currententry->FirstBlock() || filechecksummer.Offset() != 0)
+          {
+            matchtype = ePartialMatch;
+
+            // In rename-only mode, skip files that are not perfect matches
+            if (renameonly)
+            {
+              return true;
+            }
+          }
+        }
+        else
+        {
+          // If the match found is not the one which was expected
+          // then this is a partial match
+
+          if (currententry != nextentry)
+          {
+            matchtype = ePartialMatch;
+
+            // In rename-only mode, skip files that are not perfect matches
+            if (renameonly)
+            {
+              return true;
+            }
+          }
+
+          // Is the match from a different source file
+          if (sourcefile != currententry->SourceFile())
+          {
+            multipletargets = true;
+          }
+        }
+
+        if (blocksallocated)
+        {
+          // Record the match
+          currententry->SetBlock(diskfile, filechecksummer.Offset());
+        }
+
+        // Update the number of matches found
+        count++;
+
+        // What entry do we expect next
+        nextentry = currententry->Next();
+
+        // Advance to the next block
+        if (!filechecksummer.Jump(currententry->GetDataBlock()->GetLength()))
+          return false;
+
+        // If the next match fails, assume we hare half way through scanning for the next block
+        scanoffset = scandistance >> 1;
+
+        // Update offset of last match
+        lastmatchoffset = filechecksummer.Offset();
+      }
+      else
+      {
+        // This cannot be a perfect match
+        matchtype = ePartialMatch;
+
+        // In rename-only mode, skip files that are not perfect matches
+        if (renameonly)
+        {
+          return true;
+        }
+
+        // Was this a duplicate match
+        if (duplicate && false) // ignore duplicates
+        {
+          duplicatecount++;
+
+          // What entry would we expect next
+          nextentry = 0;
+
+          // Advance one whole block
+          if (!filechecksummer.Jump(blocksize))
+            return false;
+        }
+        else
+        {
+          // What entry do we expect next
+          nextentry = 0;
+
+          if (!filechecksummer.Step())
+            return false;
+
+          u64 skipfrom = filechecksummer.Offset();
+
+          // Have we scanned too far without finding a block?
+          if (scanskip > 0
+              && ++scanoffset >= scandistance
+              && skipfrom < diskfile->FileSize())
+          {
+            // Skip forwards to where we think we might find more data
+            if (!filechecksummer.Jump(scanskip))
+              return false;
+
+            // Update the count of skipped data
+            skippeddata += filechecksummer.Offset() - skipfrom;
+
+            // Reset scan offset to 0
+            scanoffset = 0;
+          }
+        }
+      }
+    }
+
+    if (noiselevel > nlQuiet)
+    {
+      if (filechecksummer.Offset() == diskfile->FileSize())
+        progress.Add(filechecksummer.Offset() - oldoffset);
+    }
+
+    if (lastmatchoffset < filechecksummer.Offset() && noiselevel > nlNormal)
+    {
+      progress.PrintLine((std::ostringstream()
+        << "No data found between offset " << lastmatchoffset
+        << " and " << filechecksummer.Offset()).str());
+
+    }
+
+    // Get the Full and 16k hash values of the file
+    filechecksummer.GetFileHashes(hashfull, hash16k);
   }
-
-  if (lastmatchoffset < filechecksummer.Offset() && noiselevel > nlNormal)
-  {
-    progress.PrintLine((std::ostringstream()
-      << "No data found between offset " << lastmatchoffset
-      << " and " << filechecksummer.Offset()).str());
-
-  }
-
-  // Get the Full and 16k hash values of the file
-  filechecksummer.GetFileHashes(hashfull, hash16k);
 
   if (noiselevel >= nlDebug)
   {
@@ -2438,14 +3619,24 @@ bool Par2Repairer::ComputeRSmatrix(void)
 // Allocate memory buffers for reading and writing data to disk.
 bool Par2Repairer::AllocateBuffers(size_t memorylimit)
 {
-  // We use intermediary buffers to transfer data with, so include those in the limit calculation
-  u32 blockoverhead = NUM_TRANSFER_BUFFERS + std::min((u32)NUM_PARPAR_BUFFERS*2, sourceblockcount+1);
+  // For large chunks (>= 8 MiB), use 4 transfer slots (and 6-input ParPar
+  // batches when repairing <= 4 blocks) to cut repair RAM without extra DRAM
+  // passes over large output matrices.
+  transfer_buffers = (blocksize >= 8 * 1024 * 1024) ? 4 : NUM_TRANSFER_BUFFERS;
+  const u32 parpar_buffers = (blocksize >= 8 * 1024 * 1024 && missingblockcount <= 4) ? 6 : NUM_PARPAR_BUFFERS;
+  u32 blockoverhead = transfer_buffers + std::min<u32>(parpar_buffers * 2, sourceblockcount + 1);
 
   // Would single pass processing use too much memory
   if (blocksize * (missingblockcount + blockoverhead) > memorylimit)
   {
     // Pick a size that is small enough
     chunksize = ~3 & (memorylimit / (missingblockcount + blockoverhead));
+    if (chunksize < 8 * 1024 * 1024 && (transfer_buffers < NUM_TRANSFER_BUFFERS || parpar_buffers < NUM_PARPAR_BUFFERS))
+    {
+      transfer_buffers = NUM_TRANSFER_BUFFERS;
+      blockoverhead = transfer_buffers + std::min<u32>((u32)NUM_PARPAR_BUFFERS * 2, sourceblockcount + 1);
+      chunksize = ~3 & (memorylimit / (missingblockcount + blockoverhead));
+    }
   }
   else
   {
@@ -2459,7 +3650,7 @@ bool Par2Repairer::AllocateBuffers(size_t memorylimit)
     sout << "[DEBUG] Process chunk size: " << chunksize << std::endl;
 
   // Allocate buffer
-  transferbuffer = new u8[(size_t)chunksize * NUM_TRANSFER_BUFFERS];
+  transferbuffer = new u8[(size_t)chunksize * transfer_buffers];
 
   if (transferbuffer == NULL)
   {
@@ -2486,9 +3677,10 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
   {
     // For tracking input buffer availability
     std::future<void> bufferavail[NUM_TRANSFER_BUFFERS];
-    u32 bufferindex = NUM_TRANSFER_BUFFERS - 1;
-    // Set all input buffers to available
-    for (i32 i = 0; i < NUM_TRANSFER_BUFFERS; i++)
+    const u32 ring_size = transfer_buffers;
+    u32 bufferindex = ring_size - 1;
+    // Set active input buffers to available
+    for (u32 i = 0; i < ring_size; i++)
     {
       std::promise<void> stub;
       bufferavail[i] = stub.get_future();
@@ -2501,65 +3693,143 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
     // Temporary storage for factors
     std::vector<u16> factors(missingblockcount);
 
-    // For each input block
-    while (inputblock != inputblocks.end())
+    // Pre-filter active blocks in multi-pass passes past offset 0: skip blocks
+    // whose valid data ended earlier (all-zero slices contribute 0 to RS and
+    // copy nothing past file length).
+    std::vector<u32> active_indices;
+    const bool filter_nonzero = (blockoffset > 0);
+    if (filter_nonzero)
     {
-      // Are we reading from a new file?
-      if (lastopenfile != (*inputblock)->GetDiskFile())
+      active_indices.reserve(inputblocks.size());
+      for (u32 idx = 0; idx < (u32)inputblocks.size(); ++idx)
       {
-        // Close the last file
-        if (lastopenfile != NULL)
-        {
-          lastopenfile->Close();
-        }
+        const bool has_in = (inputblocks[idx]->GetLength() > blockoffset);
+        const bool has_cp = (idx < (u32)copyblocks.size() &&
+                             copyblocks[idx]->IsSet() &&
+                             copyblocks[idx]->GetLength() > blockoffset);
+        if (has_in || has_cp)
+          active_indices.push_back(idx);
+      }
+      const u32 skipped = (u32)inputblocks.size() - (u32)active_indices.size();
+      if (noiselevel > nlQuiet && skipped > 0)
+        progress.Add((u64)skipped * blocklength);
+    }
+    const u32 work_blockcount = filter_nonzero ? (u32)active_indices.size() : (u32)inputblocks.size();
 
-        // Open the new file
-        lastopenfile = (*inputblock)->GetDiskFile();
-        if (!lastopenfile->Open())
-        {
+    // Overlap large sequential input reads (>= 2 MiB) with copy/ParPar work across transfer_buffers.
+    const bool use_input_prefetch = enableprefetch &&
+                                    (blocklength >= 2 * 1024 * 1024) &&
+                                    (work_blockcount >= 4) &&
+                                    (effective_nthreads >= 2);
+    auto get_input_block = [this, filter_nonzero, &active_indices](u32 k) -> DataBlock* {
+      return inputblocks[filter_nonzero ? active_indices[k] : k];
+    };
+    SequentialBlockPrefetch<decltype(get_input_block)> in_prefetch;
+    if (use_input_prefetch)
+    {
+      in_prefetch.start(work_blockcount, ring_size, blockoffset, blocklength,
+                        transferbuffer, chunksize, get_input_block);
+    }
+
+    bool submitted_any = false;
+
+    // For each active input block
+    for (u32 k = 0; k < work_blockcount; ++k)
+    {
+      inputindex = filter_nonzero ? active_indices[k] : k;
+      inputblock = inputblocks.begin() + inputindex;
+
+      void *inputbuffer = NULL;
+      size_t read_len = 0;
+      if (use_input_prefetch)
+      {
+        if (!in_prefetch.wait_ready(k))
           return false;
+        bufferindex = k % ring_size;
+        inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
+        read_len = in_prefetch.slot_len(k);
+      }
+      else
+      {
+        // Wait for next input buffer to become available
+        bufferindex = (bufferindex + 1) % ring_size;
+        inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
+        if (bufferavail[bufferindex].valid())
+          bufferavail[bufferindex].get();
+
+        if ((*inputblock)->GetLength() > blockoffset)
+        {
+          // Are we reading from a new file?
+          if (lastopenfile != (*inputblock)->GetDiskFile())
+          {
+            // Close the last file
+            if (lastopenfile != NULL)
+            {
+              lastopenfile->Close();
+            }
+
+            // Open the new file
+            lastopenfile = (*inputblock)->GetDiskFile();
+            if (!lastopenfile->Open())
+            {
+              return false;
+            }
+          }
+
+          // Read valid bytes without zero-padding the tail; ParPar zero-pads on prepare.
+          if (!(*inputblock)->ReadDataNoPad(blockoffset, blocklength, inputbuffer, read_len))
+            return false;
         }
       }
 
-      // Wait for next input buffer to become available
-      bufferindex = (bufferindex + 1) % NUM_TRANSFER_BUFFERS;
-      void *inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
-      bufferavail[bufferindex].get();
-
-      // Read data from the current input block
-      if (!(*inputblock)->ReadData(blockoffset, blocklength, inputbuffer))
-        return false;
-
       // Have we reached the last source data block
-      if (copyblock != copyblocks.end())
+      if (inputindex < (u32)copyblocks.size())
       {
+        DataBlock *cb = copyblocks[inputindex];
         // Does this block need to be copied to the target file
-        if ((*copyblock)->IsSet())
+        if (cb->IsSet())
         {
           size_t wrote;
 
           // Write the block back to disk in the new target file
-          if (!(*copyblock)->WriteData(blockoffset, blocklength, inputbuffer, wrote))
+          if (!cb->WriteData(blockoffset, blocklength, inputbuffer, wrote))
             return false;
 
           totalwritten += wrote;
         }
-        ++copyblock;
       }
 
-      // Copy RS matrix column to send to backend
-      for (u32 outputindex=0; outputindex<missingblockcount; outputindex++)
-        factors[outputindex] = rs.GetFactor(inputindex, outputindex);
-      // Wait for ParPar backend to be ready, if busy
-      parpar.waitForAdd();
-      // Send block to backend
-      bufferavail[bufferindex] = parpar.addInput(inputbuffer, blocklength, factors.data());
+      if (read_len > 0)
+      {
+        // Copy RS matrix column to send to backend
+        for (u32 outputindex=0; outputindex<missingblockcount; outputindex++)
+          factors[outputindex] = rs.GetFactor(inputindex, outputindex);
+        // Wait for ParPar backend to be ready, if busy
+        parpar.waitForAdd();
+        // Send only valid bytes; ParPar zero-pads the rest in staging.
+        bufferavail[bufferindex] = parpar.addInput(inputbuffer, read_len, factors.data());
+        submitted_any = true;
+      }
 
       if (noiselevel > nlQuiet)
         progress.Add(blocklength);
 
-      ++inputblock;
-      ++inputindex;
+      if (use_input_prefetch && k >= (u32)(ring_size - 2))
+      {
+        const u32 retire_k = k - (u32)(ring_size - 2);
+        const u32 retire_slot = retire_k % ring_size;
+        if (bufferavail[retire_slot].valid())
+          bufferavail[retire_slot].get();
+        in_prefetch.mark_retired(retire_k + 1);
+      }
+    }
+
+    if (!submitted_any)
+    {
+      u32 zero_word = 0;
+      std::fill(factors.begin(), factors.end(), 0);
+      parpar.waitForAdd();
+      parpar.addInput(&zero_word, std::min<size_t>(blocklength, sizeof(zero_word)), factors.data()).get();
     }
 
     // Flush backend
@@ -2671,16 +3941,25 @@ bool Par2Repairer::VerifyTargetFiles(const std::string &basepath)
   std::sort(verifylist.begin(), verifylist.end(), SortSourceFilesByFileName);
 
   u64 mttotalsize = 0;
+  u64 max_file_size = 0;
 
   for (size_t i=0; i<verifylist.size(); ++i)
   {
     if (verifylist[i])
-      mttotalsize += verifylist[i]->GetDescriptionPacket()->FileSize();
+    {
+      const u64 fsz = verifylist[i]->GetDescriptionPacket()->FileSize();
+      mttotalsize += fsz;
+      if (fsz > max_file_size)
+        max_file_size = fsz;
+    }
   }
   MTProgressMeter<u64> progress(sout, "Scanning: ", mttotalsize, output_lock);
 
+  const u32 verify_filethreads = EffectiveFileThreads(mttotalsize, max_file_size, verifylist.size());
+
   // Iterate through each file in the verification list
-  foreach_parallel<Par2RepairerSourceFile*>(verifylist, Par2Repairer::GetFileThreads(), [&, this](Par2RepairerSourceFile* const& verifyfile) {
+  scan_allow_helper = enableprefetch && (verifylist.size() <= 2);
+  foreach_parallel<Par2RepairerSourceFile*>(verifylist, verify_filethreads, [&, this](Par2RepairerSourceFile* const& verifyfile) {
     Par2RepairerSourceFile *sourcefile = verifyfile;
     DiskFile *targetfile = sourcefile->GetTargetFile();
 

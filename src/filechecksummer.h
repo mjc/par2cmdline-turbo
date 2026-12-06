@@ -45,6 +45,9 @@ public:
   // Start reading the file at the beginning
   bool Start(void);
 
+  // Start scanning a sub-range [startoffset, limitoffset) without recomputing file hashes
+  bool StartAt(u64 startoffset, u64 limitoffset, bool skipfilehashes = true);
+
   // Jump ahead the specified distance
   bool Jump(u64 distance);
 
@@ -99,6 +102,7 @@ protected:
   MD5Single   contextfull;
   MD5Single   context16k;
   IHasherInput* hasher;     // multi-hash context
+  bool        skipfilehashes;
 
 protected:
   //void ComputeCurrentCRC(void);

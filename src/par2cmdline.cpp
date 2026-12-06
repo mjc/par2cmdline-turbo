@@ -93,7 +93,9 @@ int main(int argc, char* argv[])
 			    commandline->GetFirstRecoveryBlock(),
 			    commandline->GetRecoveryFileScheme(),
 			    commandline->GetRecoveryFileCount(),
-			    commandline->GetRecoveryBlockCount()
+			    commandline->GetRecoveryBlockCount(),
+			    commandline->GetIOMode(),
+			    commandline->GetEnablePrefetch()
 			    );
 
         break;
@@ -129,7 +131,9 @@ int main(int argc, char* argv[])
 				  commandline->GetPurgeFiles(),
 				  commandline->GetRenameOnly(),
 				  commandline->GetSkipData(),
-				  commandline->GetSkipLeaway());
+				  commandline->GetSkipLeaway(),
+				  commandline->GetIOMode(),
+				  commandline->GetEnablePrefetch());
               break;
 	    default:
               break;

@@ -65,6 +65,9 @@ public:
   // Read some of the data from disk into memory.
   bool ReadData(u64 position, size_t size, void *buffer);
 
+  // Read only the valid bytes from disk without zero-padding the tail.
+  bool ReadDataNoPad(u64 position, size_t size, void *buffer, size_t &read_len);
+
   // Write some of the data from memory to disk
   bool WriteData(u64 position, size_t size, const void *buffer, size_t &wrote);
 

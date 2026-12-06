@@ -45,7 +45,9 @@ public:
 		 const u32 firstblock,
 		 const Scheme recoveryfilescheme,
 		 const u32 recoveryfilecount,
-		 const u32 recoveryblockcount
+		 const u32 recoveryblockcount,
+		 const IOMode iomode = ioAuto,
+		 const bool enableprefetch = true
 		 );
 
 protected:
@@ -113,7 +115,8 @@ protected:
   size_t chunksize;   // How much of each block will be processed at a
                       // time (due to memory constraints).
 
-  void *transferbuffer;  // chunksize * num_transfer_buffers
+  void *transferbuffer;         // aligned transfer/output staging buffer
+  size_t transferbuffer_bytes;  // allocated byte size of transferbuffer
 
   u32 sourcefilecount;   // Number of source files for which recovery data will be computed.
   u32 sourceblockcount;  // Total number of data blocks that the source files will be
@@ -153,6 +156,12 @@ protected:
                              // in one pass, then we can defer the computation of
                              // the full file hash and block crc and hashes until
                              // the recovery data is computed.
+  u32 effective_nthreads;    // Effective thread count for processing and background hashing
+  bool auto_filethreads;     // True when filethreads was auto-selected (no explicit -T)
+  IOMode iomode;             // User-selected I/O concurrency mode
+  bool enableprefetch;       // Background read-ahead prefetching enabled
+  size_t process_memorylimit; // Memory budget configured for processing
+  u32 transfer_buffers;      // Number of transferbuffer slots allocated (4 for >= 8 MiB chunks)
 };
 
 #endif // __PAR2CREATOR_H__

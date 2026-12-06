@@ -100,6 +100,8 @@ public:
   u64                                 GetSkipLeaway(void) const  {return skipleaway;}
   u32                                 GetNumThreads(void) {return nthreads;}
   u32                                 GetFileThreads(void) {return filethreads;}
+  IOMode                              GetIOMode(void) const {return iomode;}
+  bool                                GetEnablePrefetch(void) const {return enableprefetch;}
 
 
   static bool ComputeRecoveryBlockCount(u32 *recoveryblockcount,
@@ -145,6 +147,8 @@ protected:
   std::string basepath;             // the path par2 is run from
   u32 nthreads;         // Default number of threads
   u32 filethreads;      // Number of threads for file processing
+  IOMode iomode;        // User-selected I/O concurrency mode
+  bool enableprefetch;  // Background read-ahead prefetching enabled
   // NOTE: using the "-t" option to set the number of threads does not
   // end up here, but results in a direct call to "omp_set_num_threads"
 

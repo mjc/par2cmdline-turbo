@@ -31,6 +31,7 @@ static char THIS_FILE[]=__FILE__;
 RecoveryPacket::RecoveryPacket(void)
 : packet()
 , datablock()
+, headerwritten(false)
 {
   diskfile = NULL;
   offset = 0;
@@ -75,27 +76,45 @@ void RecoveryPacket::Create(DiskFile      *_diskfile,
   datablock.SetLength(_blocksize);
 }
 
+void RecoveryPacket::UpdateHash(size_t size, const void *buffer)
+{
+  packetcontext->Update(buffer, size);
+}
+
+bool RecoveryPacket::WriteBlockData(u64 position, size_t size, const void *buffer)
+{
+  size_t wrote;
+  return datablock.WriteData(position, size, buffer, wrote);
+}
+
 // Write data from the buffer to the data block on disk
 bool RecoveryPacket::WriteData(u64 position,
                                size_t size,
                                const void *buffer)
 {
-  // Update the packet hash
-  packetcontext->Update(buffer, size);
-
-  // Write the data to the data block
-  size_t wrote;
-  return datablock.WriteData(position, size, buffer, wrote);
+  UpdateHash(size, buffer);
+  return WriteBlockData(position, size, buffer);
 }
 
 // Write the header of the packet to disk
 bool RecoveryPacket::WriteHeader(void)
 {
+  if (headerwritten)
+    return true;
+
   // Finish computing the packet hash
   packetcontext->Final(packet.header.hash);
 
   // Write the header to disk
-  return diskfile->Write(offset, &packet, sizeof(packet));
+  headerwritten = diskfile->Write(offset, &packet, sizeof(packet));
+  return headerwritten;
+}
+
+bool RecoveryPacket::WritePacketWithHash(const MD5Hash &hash, const void *packet_and_data, size_t total_size)
+{
+  packet.header.hash = hash;
+  headerwritten = diskfile->Write(offset, packet_and_data, total_size);
+  return headerwritten;
 }
 
 // Load the recovery packet from disk.
@@ -127,4 +146,26 @@ bool RecoveryPacket::Load(DiskFile      *_diskfile,
 
   // Read the rest of the packet header
   return diskfile->Read(offset + sizeof(packet.header), &packet.exponent, sizeof(packet)-sizeof(packet.header));
+}
+
+bool RecoveryPacket::Load(DiskFile      *_diskfile,
+                          u64            _offset,
+                          PACKET_HEADER &_header,
+                          const leu32   &_exponent)
+{
+  diskfile = _diskfile;
+  offset = _offset;
+
+  if (_header.length <= sizeof(packet))
+  {
+    return false;
+  }
+
+  packet.header = _header;
+  packet.exponent = _exponent;
+
+  datablock.SetLocation(diskfile, offset + sizeof(packet));
+  datablock.SetLength(packet.header.length - sizeof(packet));
+
+  return true;
 }

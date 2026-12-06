@@ -99,8 +99,8 @@ typedef   signed long long     i64;
 #  define ALTPATHSEP "\\"
 #endif
 
-// Default number of file threads
-#define _FILE_THREADS 2
+// Default number of file threads (0 = auto, matching main processing threads)
+#define _FILE_THREADS 0
 
 
 #include <ostream>
@@ -160,6 +160,12 @@ typedef enum Result
 
 } Result;
 
+typedef enum {
+  ioAuto       = 0,
+  ioSequential = 1,
+  ioParallel   = 2
+} IOMode;
+
 
 Result par2create(std::ostream &sout,
 			  std::ostream &serr,
@@ -174,7 +180,9 @@ Result par2create(std::ostream &sout,
 			  const u32 firstblock,
 			  const Scheme recoveryfilescheme,
 			  const u32 recoveryfilecount,
-			  const u32 recoveryblockcount
+			  const u32 recoveryblockcount,
+			  const IOMode iomode = ioAuto,
+			  const bool enableprefetch = true
 			  );
 
 
@@ -191,7 +199,9 @@ Result par2repair(std::ostream &sout,
 		  const bool purgefiles,
 		  const bool renameonly,
 		  const bool skipdata,
-		  const u64 skipleaway
+		  const u64 skipleaway,
+		  const IOMode iomode = ioAuto,
+		  const bool enableprefetch = true
 		  );
 
 
