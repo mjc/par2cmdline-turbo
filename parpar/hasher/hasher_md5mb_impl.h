@@ -11,6 +11,8 @@ public:
 	virtual void get1(unsigned index, void* md5) = 0;
 	virtual void get(void* md5s) = 0;
 	virtual void end() = 0;
+	virtual void endWithTotalLen(uint64_t totalLen) = 0;
+	virtual void setLaneState(unsigned index, const uint32_t laneState[4]) = 0;
 	virtual void reset() = 0;
 	virtual ~IMD5Multi() {}
 	const int numRegions;
@@ -38,6 +40,8 @@ public: \
 	void get1(unsigned index, void* md5); \
 	void get(void* md5s); \
 	void end(); \
+	void endWithTotalLen(uint64_t totalLen); \
+	void setLaneState(unsigned index, const uint32_t laneState[4]); \
 	void reset(); \
 }
 __DECL_MD5MULTI(_Scalar);

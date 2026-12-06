@@ -35,13 +35,14 @@ public:
 #ifdef PARPAR_ENABLE_HASHER_MD5CRC
 	virtual void extractFileMD5(MD5Single& outMD5) = 0;
 	virtual void updateFile(const void* data, size_t len) = 0;
+	virtual uint32_t extractBlockStateForZeroPad(uint32_t outState[4], uint64_t zeroPad, uint64_t& outZeroBlocks) = 0;
 #endif
 	virtual ~IHasherInput() {}
 	inline void destroy() { ALIGN_FREE(this); } \
 };
 
 #ifdef PARPAR_ENABLE_HASHER_MD5CRC
-# define __DECL_HASHERINPUT_FILEOPS void extractFileMD5(MD5Single& outMD5); void updateFile(const void* data, size_t len);
+# define __DECL_HASHERINPUT_FILEOPS void extractFileMD5(MD5Single& outMD5); void updateFile(const void* data, size_t len); uint32_t extractBlockStateForZeroPad(uint32_t outState[4], uint64_t zeroPad, uint64_t& outZeroBlocks);
 #else
 # define __DECL_HASHERINPUT_FILEOPS
 #endif

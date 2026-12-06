@@ -37,11 +37,16 @@ public:
 	explicit MD5Multi(int srcCount);
 	~MD5Multi();
 	void update(const void* const* data, size_t len);
+	void setLaneState(unsigned index, const uint32_t laneState[4]);
 	void get1(unsigned index, void* md5);	
 	void get(void* md5s);
 	inline void end() {
 		for(unsigned i=0; i<ctx.size(); i++)
 			ctx[i]->end();
+	}
+	inline void endWithTotalLen(uint64_t totalLen) {
+		for(unsigned i=0; i<ctx.size(); i++)
+			ctx[i]->endWithTotalLen(totalLen);
 	}
 	inline void reset() {
 		for(unsigned i=0; i<ctx.size(); i++)
