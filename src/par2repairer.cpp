@@ -88,6 +88,8 @@ Par2Repairer::Par2Repairer(std::ostream &sout, std::ostream &serr, const NoiseLe
   transferbuffer = 0;
   effective_nthreads = 1;
   auto_filethreads = false;
+  iomode = ioAuto;
+  enableprefetch = true;
   scan_allow_helper = false;
   active_scan_helpers.store(0, std::memory_order_relaxed);
 }
@@ -130,12 +132,16 @@ Result Par2Repairer::Process(
 			     const bool purgefiles,
 			     const bool renameonly,
 			     const bool _skipdata,
-			     const u64 _skipleaway
+			     const u64 _skipleaway,
+			     const IOMode _iomode,
+			     const bool _enableprefetch
 			     )
 {
   effective_nthreads = nthreads ? nthreads : std::max<u32>(1, std::thread::hardware_concurrency());
   auto_filethreads = (_filethreads == 0);
   filethreads = _filethreads ? _filethreads : effective_nthreads;
+  iomode = _iomode;
+  enableprefetch = _enableprefetch;
 
   // Should we skip data whilst scanning files
   skipdata = _skipdata;
@@ -673,11 +679,12 @@ bool Par2Repairer::LoadPacketsFromFile(std::string filename)
 
         if (lrec_count >= 2)
         {
-          // Cap parallel recovery packet streams to limit random seeking.
+          // Use single stream in sequential mode; otherwise cap parallel packet streams.
           const std::string fname = diskfile->FileName();
-          const u32 max_pkt_streams = 4;
-          const u32 nworkers = std::min<u32>(
-            std::min<u32>(effective_nthreads, max_pkt_streams), (u32)lpkts.size());
+          const u32 max_pkt_streams = (iomode == ioParallel) ? 8 : 4;
+          const u32 nworkers = (iomode == ioSequential)
+            ? 1
+            : std::min<u32>(std::min<u32>(effective_nthreads, max_pkt_streams), (u32)lpkts.size());
           std::vector<std::thread> workers;
           workers.reserve(nworkers);
 
@@ -1506,13 +1513,21 @@ static bool SortSourceFilesByFileName(Par2RepairerSourceFile *low,
   return low->TargetFileName() < high->TargetFileName();
 }
 
-u32 Par2Repairer::EffectiveFileThreads(u64 total_bytes, u64 max_file_size) const
+u32 Par2Repairer::EffectiveFileThreads(u64 total_bytes, u64 max_file_size, size_t file_count) const
 {
   u32 threads = Par2Repairer::GetFileThreads();
-  if (auto_filethreads &&
-      (total_bytes >= 2048ULL * 1024 * 1024 || max_file_size >= 512ULL * 1024 * 1024))
+  if (auto_filethreads)
   {
-    threads = std::min<u32>(threads, 6);
+    if (iomode == ioSequential)
+    {
+      if (total_bytes >= 32ULL * 1024 * 1024 || max_file_size >= 16ULL * 1024 * 1024)
+        threads = std::min<u32>(threads, (file_count <= 2) ? 1 : 2);
+    }
+    else if (iomode == ioAuto &&
+             (total_bytes >= 2048ULL * 1024 * 1024 || max_file_size >= 512ULL * 1024 * 1024))
+    {
+      threads = std::min<u32>(threads, 6);
+    }
   }
   return threads;
 }
@@ -1575,9 +1590,9 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
     ++sf;
   }
 
-  u32 verify_filethreads = EffectiveFileThreads(mttotalsize, max_file_size);
+  u32 verify_filethreads = EffectiveFileThreads(mttotalsize, max_file_size, sortedfiles.size());
 
-  if (verify_filethreads > 1)
+  if (iomode != ioSequential && verify_filethreads > 1)
   {
     const u64 sort_threshold = std::max<u64>(blocksize, 16ULL * 1024 * 1024);
     std::sort(sortedfiles.begin(), sortedfiles.end(),
@@ -1600,7 +1615,7 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
   MTProgressMeter<u64> progress(sout, "Scanning: ", mttotalsize, output_lock);
 
   std::mutex dfm_lock, xfiles_lock;
-  scan_allow_helper = (sortedfiles.size() <= 2);
+  scan_allow_helper = enableprefetch && (sortedfiles.size() <= 2);
 
   auto verify_single_file = [&, this](Par2RepairerSourceFile* const& sortedfile) {
     // Do we have a source file
@@ -2442,6 +2457,7 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
 
 #ifdef PARPAR_ENABLE_HASHER_MULTIMD5
     const bool want_small_helper =
+      enableprefetch &&
       (blocksize <= 2 * 1024 * 1024) &&
       (num_blocks >= 8) &&
       (effective_nthreads >= 2) &&
@@ -2455,11 +2471,13 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
 #endif
 
     const bool want_large_pipeline =
+      enableprefetch &&
       !use_helper_thread &&
       (filesize >= 32ULL * 1024 * 1024) &&
       (effective_nthreads >= 2);
+    const u32 max_large_readers = (iomode == ioSequential) ? 1 : 4;
     ScanHelperBudgetGuard large_helper_guard(
-      &active_scan_helpers, want_large_pipeline && !scan_allow_helper, 4);
+      &active_scan_helpers, want_large_pipeline && !scan_allow_helper, max_large_readers);
     const bool use_large_pipeline =
       want_large_pipeline && (scan_allow_helper || large_helper_guard.acquired);
 
@@ -3854,7 +3872,8 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
     std::vector<u16> factors(missingblockcount);
 
     // Overlap large sequential input reads (>= 2 MiB) with copy/ParPar work across NUM_TRANSFER_BUFFERS.
-    const bool use_input_prefetch = (blocklength >= 2 * 1024 * 1024) &&
+    const bool use_input_prefetch = enableprefetch &&
+                                    (blocklength >= 2 * 1024 * 1024) &&
                                     (sourceblockcount >= 4) &&
                                     (effective_nthreads >= 2);
     auto get_input_block = [this](u32 idx) -> DataBlock* { return inputblocks[idx]; };
@@ -4067,10 +4086,10 @@ bool Par2Repairer::VerifyTargetFiles(const std::string &basepath)
   }
   MTProgressMeter<u64> progress(sout, "Scanning: ", mttotalsize, output_lock);
 
-  const u32 verify_filethreads = EffectiveFileThreads(mttotalsize, max_file_size);
+  const u32 verify_filethreads = EffectiveFileThreads(mttotalsize, max_file_size, verifylist.size());
 
   // Iterate through each file in the verification list
-  scan_allow_helper = (verifylist.size() <= 2);
+  scan_allow_helper = enableprefetch && (verifylist.size() <= 2);
   foreach_parallel<Par2RepairerSourceFile*>(verifylist, verify_filethreads, [&, this](Par2RepairerSourceFile* const& verifyfile) {
     Par2RepairerSourceFile *sourcefile = verifyfile;
     DiskFile *targetfile = sourcefile->GetTargetFile();

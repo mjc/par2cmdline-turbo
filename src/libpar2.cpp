@@ -32,7 +32,9 @@ Result par2create(std::ostream &sout,
 		  const u32 firstblock,
 		  const Scheme recoveryfilescheme,
 		  const u32 recoveryfilecount,
-		  const u32 recoveryblockcount
+		  const u32 recoveryblockcount,
+		  const IOMode iomode,
+		  const bool enableprefetch
 		  )
 {
   Par2Creator creator(sout, serr, noiselevel);
@@ -47,7 +49,9 @@ Result par2create(std::ostream &sout,
 				  firstblock,
 				  recoveryfilescheme,
 				  recoveryfilecount,
-				  recoveryblockcount
+				  recoveryblockcount,
+				  iomode,
+				  enableprefetch
 				  );
   return result;
 }
@@ -66,7 +70,9 @@ Result par2repair(std::ostream &sout,
 		  const bool purgefiles,
 		  const bool renameonly,
 		  const bool skipdata,
-		  const u64 skipleaway
+		  const u64 skipleaway,
+		  const IOMode iomode,
+		  const bool enableprefetch
 		  )
 {
   Par2Repairer repairer(sout, serr, noiselevel);
@@ -81,7 +87,9 @@ Result par2repair(std::ostream &sout,
 				   purgefiles,
 				   renameonly,
 				   skipdata,
-				   skipleaway);
+				   skipleaway,
+				   iomode,
+				   enableprefetch);
 
   return result;
 }

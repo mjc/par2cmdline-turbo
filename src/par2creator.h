@@ -45,7 +45,9 @@ public:
 		 const u32 firstblock,
 		 const Scheme recoveryfilescheme,
 		 const u32 recoveryfilecount,
-		 const u32 recoveryblockcount
+		 const u32 recoveryblockcount,
+		 const IOMode iomode = ioAuto,
+		 const bool enableprefetch = true
 		 );
 
 protected:
@@ -156,6 +158,8 @@ protected:
                              // the recovery data is computed.
   u32 effective_nthreads;    // Effective thread count for processing and background hashing
   bool auto_filethreads;     // True when filethreads was auto-selected (no explicit -T)
+  IOMode iomode;             // User-selected I/O concurrency mode
+  bool enableprefetch;       // Background read-ahead prefetching enabled
   size_t process_memorylimit; // Memory budget configured for processing
 };
 
