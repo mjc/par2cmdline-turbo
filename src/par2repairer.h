@@ -524,7 +524,8 @@ protected:
 
   ReedSolomon<Galois16>     rs;                      // Multiplies for the reference processor
 
-  void                     *transferbuffer;          // Input blocks in flight (chunksize * NUM_TRANSFER_BUFFERS)
+  void                     *transferbuffer;          // Input blocks in flight (chunksize * transferbuffercount)
+  u32                       transferbuffercount;     // Number of transfer buffer slots allocated
   void                     *outputbuffer;            // Buffer for writing DataBlocks (chunksize)
 };
 

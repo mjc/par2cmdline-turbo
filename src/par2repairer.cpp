@@ -116,6 +116,7 @@ Par2Repairer::Par2Repairer(const Backends &backends)
   missingfilecount = 0;
 
   transferbuffer = 0;
+  transferbuffercount = NUM_TRANSFER_BUFFERS;
   outputbuffer = 0;
 }
 
@@ -4122,8 +4123,20 @@ bool Par2Repairer::AllocateBuffers(size_t memorylimit)
   if (MAX_CHUNK_SIZE != 0 && chunksize > MAX_CHUNK_SIZE)
     chunksize = MAX_CHUNK_SIZE;
 
+  // Size the transfer ring for sequential read-ahead prefetch on large chunks
+  // (>= 2 MiB): at least 3 slots (4 preferred) are needed so the reader thread
+  // can prefetch ahead without blocking the just-submitted processor input.
+  transferbuffercount = NUM_TRANSFER_BUFFERS;
+  if (chunksize >= 2 * 1024 * 1024 && totalthreads >= 2)
+  {
+    if (memorylimit == 0 || (u64)chunksize * 4 <= memorylimit)
+      transferbuffercount = 4;
+    else if ((u64)chunksize * 3 <= memorylimit)
+      transferbuffercount = 3;
+  }
+
   // Allocate the two buffers
-  transferbuffer = AllocateBytes((size_t)chunksize * NUM_TRANSFER_BUFFERS);
+  transferbuffer = AllocateBytes((size_t)chunksize * transferbuffercount);
   outputbuffer = AllocateBytes((size_t)chunksize);
 
   if (observer && verbosity >= vbDebug)
@@ -4240,7 +4253,7 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
     part.skip = (size_t)(from - blockoffset);
     part.length = (size_t)(to - from);
     part.inputindex = 0;
-    part.factors.resize(region.ownfactors ? 0 : region.outputblocks.size() * NUM_TRANSFER_BUFFERS);
+    part.factors.resize(region.ownfactors ? 0 : region.outputblocks.size() * transferbuffercount);
 
     region.processor->SetChunkLength(part.length);
     region.processor->ResetOutput();
@@ -4259,7 +4272,8 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
 
   // Every buffer starts free, and comes free again once each region given it
   // has finished with it
-  std::vector<std::shared_future<void> > bufferfree[NUM_TRANSFER_BUFFERS];
+  const u32 ring_size = transferbuffercount;
+  std::vector<std::vector<std::shared_future<void> > > bufferfree(ring_size);
   u32 bufferindex = 0;
 
   // With more regions than threads, no more submissions are multiplied at once
@@ -4335,29 +4349,109 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
     part.inputindex++;
   };
 
-  // For each source block, read once for every region it is present in
-  for (u32 index = 0; index < sourceblockcount && !failed && !stopped; index++)
+  // Pre-build the active source blocks so sequential prefetch only opens and
+  // reads blocks that will be copied or fed to at least one active region
+  struct SourceBlockItem
   {
+    u32        index;
+    DataBlock *readblock;
+    DataBlock *copyblock;
+    bool       copies;
+    bool       used;
+    u64        skippedbefore;
+  };
+
+  std::vector<SourceBlockItem> sourceitems;
+  u64 pendingskipped = 0;
+  for (u32 index = 0; index < sourceblockcount; index++)
+  {
+    if (0 == readblocks[index])
+      continue;
+
     DataBlock *copyblock = copyblocks[index];
     const bool copies = 0 != copyblock && copyblock->IsSet();
     const bool used = std::any_of(active.begin(), active.end(),
                                   [index](const Active &part) {return part.region->present[index];});
-    if (0 == readblocks[index])
-      continue;
-
     if (!copies && !used)
     {
-      progress.Add(blocklength);
+      pendingskipped += blocklength;
       continue;
     }
 
-    void *inputbuffer = read(readblocks[index], blockoffset, blocklength);
-    if (0 == inputbuffer)
-      break;
+    SourceBlockItem item;
+    item.index = index;
+    item.readblock = readblocks[index];
+    item.copyblock = copyblock;
+    item.copies = copies;
+    item.used = used;
+    item.skippedbefore = pendingskipped;
+    pendingskipped = 0;
+    sourceitems.push_back(item);
+  }
+
+  // Overlap large sequential source-block reads (>= 2 MiB) across the
+  // transfer ring with copy writes and processor submissions (requires >= 3
+  // slots so retirement never blocks the just-submitted block).
+  const bool use_prefetch = (blocklength >= 2 * 1024 * 1024) &&
+                            (sourceitems.size() >= 4) &&
+                            (totalthreads >= 2) &&
+                            (ring_size >= 3);
+  SequentialBlockPrefetch prefetch;
+  if (use_prefetch)
+  {
+    prefetch.start(
+      (u32)sourceitems.size(),
+      ring_size,
+      blockoffset,
+      blocklength,
+      transferbuffer,
+      (size_t)chunksize,
+      [&sourceitems](u32 pos) -> DataBlock* {return sourceitems[pos].readblock;},
+      [this]() -> bool {return IsCancelled();},
+      [this](DiskFile *file) {
+        errorlog.RecordIfNone(ecFileOpenFailed, "Could not reopen the file to read from",
+                              file->FileName());
+      });
+  }
+
+  // For each active source block, read once for every region it is present in
+  for (u32 pos = 0; pos < (u32)sourceitems.size() && !failed && !stopped; pos++)
+  {
+    const SourceBlockItem &item = sourceitems[pos];
+    if (item.skippedbefore > 0)
+      progress.Add(item.skippedbefore);
+
+    void *inputbuffer = 0;
+    if (use_prefetch)
+    {
+      if (IsCancelled())
+      {
+        stopped = true;
+        break;
+      }
+
+      if (!prefetch.wait_ready(pos))
+      {
+        if (IsCancelled() || prefetch.was_cancelled())
+          stopped = true;
+        else
+          failed = true;
+        break;
+      }
+
+      bufferindex = pos % ring_size;
+      inputbuffer = &((u8*)transferbuffer)[(size_t)chunksize * bufferindex];
+    }
+    else
+    {
+      inputbuffer = read(item.readblock, blockoffset, blocklength);
+      if (0 == inputbuffer)
+        break;
+    }
 
     // Does this block need to be copied to the target file
     size_t wrote;
-    if (copies && !copyblock->WriteData(blockoffset, blocklength, inputbuffer, wrote))
+    if (item.copies && !item.copyblock->WriteData(blockoffset, blocklength, inputbuffer, wrote))
     {
       failed = true;
       break;
@@ -4365,14 +4459,30 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
 
     for (Active &part : active)
     {
-      if (part.region->present[index])
+      if (part.region->present[item.index])
         submit(part, (const u8*)inputbuffer + part.skip);
     }
 
-    bufferindex = (bufferindex + 1) % NUM_TRANSFER_BUFFERS;
+    if (use_prefetch && pos >= (u32)(ring_size - 2))
+    {
+      const u32 retire_pos = pos - (u32)(ring_size - 2);
+      const u32 retire_slot = retire_pos % ring_size;
+      for (std::shared_future<void> &free : bufferfree[retire_slot])
+        free.get();
+      bufferfree[retire_slot].clear();
+      prefetch.mark_retired(retire_pos + 1);
+    }
+
+    bufferindex = (bufferindex + 1) % ring_size;
 
     progress.Add(blocklength);
   }
+
+  if (use_prefetch)
+    prefetch.stop_and_join();
+
+  if (!failed && !stopped && pendingskipped > 0)
+    progress.Add(pendingskipped);
 
   // Then the recovery blocks each region uses, over its own part of the chunk
   for (Active &part : active)
@@ -4387,7 +4497,7 @@ bool Par2Repairer::ProcessData(u64 blockoffset, size_t blocklength, ProgressMete
         break;
 
       submit(part, inputbuffer);
-      bufferindex = (bufferindex + 1) % NUM_TRANSFER_BUFFERS;
+      bufferindex = (bufferindex + 1) % ring_size;
 
       progress.Add(part.length);
     }
