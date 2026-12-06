@@ -70,6 +70,7 @@ Par2Creator::Par2Creator(std::ostream &sout, std::ostream &serr, const NoiseLeve
 , iomode(ioAuto)
 , enableprefetch(true)
 , process_memorylimit(0)
+, transfer_buffers(NUM_TRANSFER_BUFFERS)
 {
   setup_hasher();
 }
@@ -348,14 +349,23 @@ bool Par2Creator::CalculateProcessBlockSize(size_t memorylimit)
   }
   else
   {
-    // We use intermediary buffers to transfer data with, so include those in the limit calculation
-    u32 blockoverhead = NUM_TRANSFER_BUFFERS + std::min((u32)NUM_PARPAR_BUFFERS*2, sourceblockcount+1);
+    // We use intermediary buffers to transfer data with, so include those in the limit calculation.
+    // For large chunks (>= 8 MiB), 4 transfer slots suffice to keep I/O and hashing overlapped
+    // while saving 4 * chunksize of RAM (and enabling larger chunks in multi-pass mode).
+    transfer_buffers = (blocksize >= 8 * 1024 * 1024) ? 4 : NUM_TRANSFER_BUFFERS;
+    u32 blockoverhead = transfer_buffers + std::min<u32>((u32)NUM_PARPAR_BUFFERS * 2, sourceblockcount + 1);
 
     // Would single pass processing use too much memory
     if (blocksize * (recoveryblockcount + blockoverhead) > memorylimit)
     {
       // Pick a size that is small enough
       chunksize = ~3 & (memorylimit / (recoveryblockcount + blockoverhead));
+      if (chunksize < 8 * 1024 * 1024 && transfer_buffers < NUM_TRANSFER_BUFFERS)
+      {
+        transfer_buffers = NUM_TRANSFER_BUFFERS;
+        blockoverhead = transfer_buffers + std::min<u32>((u32)NUM_PARPAR_BUFFERS * 2, sourceblockcount + 1);
+        chunksize = ~3 & (memorylimit / (recoveryblockcount + blockoverhead));
+      }
 
       deferhashcomputation = false;
     }
@@ -831,7 +841,7 @@ bool Par2Creator::AllocateBuffers(void)
   // output can reuse transferbuffer directly for contiguous header+data slots
   // without allocating a separate staging buffer.
   const size_t slot_stride = (128 + chunksize + 63) & ~size_t(63);
-  transferbuffer_bytes = slot_stride * NUM_TRANSFER_BUFFERS + 64;
+  transferbuffer_bytes = slot_stride * transfer_buffers + 64;
   transferbuffer = new u8[transferbuffer_bytes];
 
   if (transferbuffer == NULL)
@@ -1017,9 +1027,10 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
 
   // For tracking input buffer availability
   std::future<void> bufferavail[NUM_TRANSFER_BUFFERS];
-  u32 bufferindex = NUM_TRANSFER_BUFFERS - 1;
-  // Set all input buffers to available
-  for (i32 i = 0; i < NUM_TRANSFER_BUFFERS; i++)
+  const u32 ring_size = transfer_buffers;
+  u32 bufferindex = ring_size - 1;
+  // Set active input buffers to available
+  for (u32 i = 0; i < ring_size; i++)
   {
     std::promise<void> stub;
     bufferavail[i] = stub.get_future();
@@ -1039,7 +1050,7 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
   SequentialBlockPrefetch<decltype(get_source_block)> in_prefetch;
   if (use_input_prefetch)
   {
-    in_prefetch.start(sourceblockcount, NUM_TRANSFER_BUFFERS, blockoffset, blocklength,
+    in_prefetch.start(sourceblockcount, ring_size, blockoffset, blocklength,
                       transferbuffer, chunksize, get_source_block);
   }
 
@@ -1169,7 +1180,7 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
     {
       if (!in_prefetch.wait_ready(inputblock))
         return false;
-      bufferindex = inputblock % NUM_TRANSFER_BUFFERS;
+      bufferindex = inputblock % ring_size;
       inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
     }
     else
@@ -1192,7 +1203,7 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
       }
 
       // Wait for next input buffer to become available
-      bufferindex = (bufferindex + 1) % NUM_TRANSFER_BUFFERS;
+      bufferindex = (bufferindex + 1) % ring_size;
       inputbuffer = (char*)transferbuffer + chunksize * bufferindex;
       bufferavail[bufferindex].get();
       if (use_direct_transfer_hash)
@@ -1260,10 +1271,10 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
     if (noiselevel > nlQuiet)
       progress.Add(blocklength);
 
-    if (use_input_prefetch && inputblock >= (u32)(NUM_TRANSFER_BUFFERS - 2))
+    if (use_input_prefetch && inputblock >= (u32)(ring_size - 2))
     {
-      const u32 retire_blk = inputblock - (u32)(NUM_TRANSFER_BUFFERS - 2);
-      const u32 retire_slot = retire_blk % NUM_TRANSFER_BUFFERS;
+      const u32 retire_blk = inputblock - (u32)(ring_size - 2);
+      const u32 retire_slot = retire_blk % ring_size;
       bufferavail[retire_slot].get();
       if (use_direct_transfer_hash)
         direct_hasher.wait_slot(retire_slot);
@@ -1427,10 +1438,10 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
       else
       {
         // Large single-pass blocks (> 4 MiB): reuse transferbuffer's
-        // NUM_TRANSFER_BUFFERS slots as two half-batches of 4 contiguous
+        // transfer_buffers slots as two half-batches of contiguous
         // (header + data) slots, hashing via L1/L2-friendly 64 KiB streaming
         // MD5Multi while overlapping disk writes in writer_th.
-        const u32 half_batch = std::max<u32>(1, NUM_TRANSFER_BUFFERS / 2);
+        const u32 half_batch = std::max<u32>(1, transfer_buffers / 2);
         u8 *stage_base = aligned_transfer;
 
         std::future<bool> out_futs[NUM_TRANSFER_BUFFERS / 2];
@@ -1553,7 +1564,7 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
     else
 #endif
     {
-      const u32 half_batch = std::max<u32>(1, NUM_TRANSFER_BUFFERS / 2);
+      const u32 half_batch = std::max<u32>(1, transfer_buffers / 2);
       std::future<bool> outbufavail[NUM_TRANSFER_BUFFERS / 2];
       struct OutBufArrayGuard {
         std::future<bool> (&futs)[NUM_TRANSFER_BUFFERS / 2];

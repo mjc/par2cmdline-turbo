@@ -220,7 +220,8 @@ protected:
   PAR2Proc parpar;                                   // Main ParPar backend
   PAR2ProcCPU parparcpu;                             // ParPar CPU sub-backend
 
-  void                     *transferbuffer;          // Buffer for reading/writing DataBlocks (chunksize * num_transfer_buffers)
+  void                     *transferbuffer;          // Buffer for reading/writing DataBlocks (chunksize * transfer_buffers)
+  u32                       transfer_buffers;        // Number of slots allocated in transferbuffer (<= NUM_TRANSFER_BUFFERS)
 };
 
 #endif // __PAR2REPAIRER_H__
