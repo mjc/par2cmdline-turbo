@@ -538,6 +538,33 @@ bool DiskFile::Create(std::string _filename, u64 _filesize)
     return false;
   }
 
+  bool preallocated = false;
+#if defined(__linux__)
+  if (_filesize >= 1048576)
+  {
+    int rc;
+    do
+    {
+      rc = fallocate(fd, 0, 0, (off_t)_filesize);
+    } while (rc != 0 && errno == EINTR);
+    if (rc == 0)
+    {
+      preallocated = true;
+    }
+    else if (errno != EOPNOTSUPP && errno != ENOSYS && errno != EINVAL)
+    {
+      int savederrno = errno;
+      close(fd);
+      ::remove(filename.c_str());
+      errno = savederrno;
+
+      std::lock_guard<std::mutex> lock(*serr_lock);
+      *serr << "Could not set end of file of " << _filename << ": " << strerror(errno) << std::endl;
+      return false;
+    }
+  }
+#endif
+
   file = fdopen(fd, "wb");
   if (file == 0)
   {
@@ -552,7 +579,7 @@ bool DiskFile::Create(std::string _filename, u64 _filesize)
     return false;
   }
 
-  if (_filesize > 0)
+  if (_filesize > 0 && !preallocated)
   {
     if (fseek(file, (OffsetType)_filesize-1, SEEK_SET))
     {
@@ -581,7 +608,7 @@ bool DiskFile::Create(std::string _filename, u64 _filesize)
     }
   }
 
-  offset = filesize;
+  offset = preallocated ? 0 : filesize;
 
   exists = true;
   return true;
@@ -662,6 +689,13 @@ bool DiskFile::Open(const std::string &_filename, u64 _filesize)
   {
     return false;
   }
+
+#if defined(POSIX_FADV_SEQUENTIAL)
+  if (_filesize >= 1048576)
+  {
+    (void)posix_fadvise(fileno(file), 0, 0, POSIX_FADV_SEQUENTIAL);
+  }
+#endif
 
   offset = 0;
   exists = true;
