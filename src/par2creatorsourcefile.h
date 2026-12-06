@@ -22,6 +22,7 @@
 #define __PAR2CREATORSOURCEFILE_H__
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 
 class DescriptionPacket;
@@ -65,8 +66,18 @@ public:
   // Finish computation of the file hash
   void FinishHashes(void);
 
+  // Compute full-file MD5 and per-block MD5/CRC32 asynchronously using a
+  // separate read handle, optionally paced by bytes already read by the caller.
+  bool ComputeDeferredHashes(u64 blocksize,
+                             std::ostream &sout,
+                             std::ostream &serr,
+                             std::mutex &output_lock,
+                             bool allow_helper_thread,
+                             const std::function<bool(u64)> &wait_for_bytes);
+
   // How many blocks does this source file use
   u32 BlockCount(void) const {return blockcount;}
+  u64 FileSize(void) const {return filesize;}
 
 protected:
   DescriptionPacket  *descriptionpacket;  // The file description packet.
@@ -80,6 +91,7 @@ protected:
   u32    blockcount;    // How many blocks the file will be divided into.
 
   IHasherInput* hasher;  // hasher context used to calculate block and file hashes
+  bool hashes_finished;  // true if deferred hashes were already computed
 };
 
 #endif // __PAR2CREATORSOURCEFILE_H__

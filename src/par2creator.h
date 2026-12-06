@@ -153,6 +153,7 @@ protected:
                              // in one pass, then we can defer the computation of
                              // the full file hash and block crc and hashes until
                              // the recovery data is computed.
+  u32 effective_nthreads;    // Effective thread count for processing and background hashing
 };
 
 #endif // __PAR2CREATOR_H__
