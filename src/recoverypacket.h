@@ -49,6 +49,10 @@ public:
   bool WriteData(u64         position,  // Relative position within the data block
                  size_t      size,      // Size of data to write to block
                  const void *buffer);   // Buffer containing the data to write
+  // Update the packet hash without writing the data block.
+  void UpdateHash(size_t size, const void *buffer);
+  // Write the recovery data block without updating the packet hash.
+  bool WriteBlockData(u64 position, size_t size, const void *buffer);
   // Finish computing the hash of the recovery packet and write the header to disk.
   bool WriteHeader(void);
 

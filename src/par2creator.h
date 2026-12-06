@@ -180,7 +180,8 @@ protected:
   size_t chunksize;   // How much of each block will be processed at a
                       // time (due to memory constraints).
 
-  void *transferbuffer; // chunksize * NUM_TRANSFER_BUFFERS
+  void *transferbuffer; // chunksize * transferbuffercount
+  u32 transferbuffercount;
   void *outputbuffer; // chunksize
   std::vector<u16> factors; // A column of the RS matrix for each transfer buffer
   std::unique_ptr<Processor> processor; // Multiplies the input blocks by the RS matrix
