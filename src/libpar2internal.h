@@ -238,6 +238,102 @@ typedef unsigned int     size_t;
 #include "par1repairersourcefile.h"
 #include "par1repairer.h"
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+// Overlaps sequential DataBlock reads across the NUM_TRANSFER_BUFFERS ring with
+// downstream computation.
+template <typename BlockAccessor>
+struct SequentialBlockPrefetch {
+  std::mutex mtx;
+  std::condition_variable cv;
+  u32 loaded = 0;
+  u32 retired = 0;
+  bool read_ok = true;
+  bool stop = false;
+  std::thread reader;
+
+  ~SequentialBlockPrefetch() {
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      stop = true;
+    }
+    cv.notify_all();
+    if (reader.joinable())
+      reader.join();
+  }
+
+  void start(u32 blockcount, u32 ring_size, u64 blockoffset, size_t blocklength,
+             void *transferbuffer, size_t chunksize, BlockAccessor get_block)
+  {
+    reader = std::thread([=]() {
+      DiskFile *reader_lastopenfile = NULL;
+      for (u32 rb = 0; rb < blockcount; ++rb) {
+        {
+          std::unique_lock<std::mutex> lk(mtx);
+          cv.wait(lk, [&]() { return stop || (rb - retired < ring_size); });
+          if (stop)
+            break;
+        }
+
+        DataBlock *sb = get_block(rb);
+        if (reader_lastopenfile != sb->GetDiskFile()) {
+          if (reader_lastopenfile != NULL)
+            reader_lastopenfile->Close();
+          reader_lastopenfile = sb->GetDiskFile();
+          if (!reader_lastopenfile->Open()) {
+            reader_lastopenfile = NULL;
+            {
+              std::lock_guard<std::mutex> lk(mtx);
+              read_ok = false;
+            }
+            cv.notify_all();
+            return;
+          }
+        }
+
+        const u32 slot = rb % ring_size;
+        void *dst = (char*)transferbuffer + chunksize * slot;
+        if (!sb->ReadData(blockoffset, blocklength, dst)) {
+          if (reader_lastopenfile != NULL) {
+            reader_lastopenfile->Close();
+            reader_lastopenfile = NULL;
+          }
+          {
+            std::lock_guard<std::mutex> lk(mtx);
+            read_ok = false;
+          }
+          cv.notify_all();
+          return;
+        }
+
+        {
+          std::lock_guard<std::mutex> lk(mtx);
+          loaded = rb + 1;
+        }
+        cv.notify_all();
+      }
+      if (reader_lastopenfile != NULL)
+        reader_lastopenfile->Close();
+    });
+  }
+
+  bool wait_ready(u32 idx) {
+    std::unique_lock<std::mutex> lk(mtx);
+    cv.wait(lk, [&]() { return !read_ok || loaded > idx; });
+    return loaded > idx;
+  }
+
+  void mark_retired(u32 count) {
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      retired = count;
+    }
+    cv.notify_one();
+  }
+};
+
 #ifdef _WIN32
 #include "utf8.h"
 #endif
