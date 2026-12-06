@@ -18,6 +18,7 @@
 ##  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 
 include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
 include(CheckIncludeFileCXX)
 include(CheckStructHasMember)
 include(CheckSymbolExists)
@@ -46,6 +47,14 @@ check_symbol_exists(memcpy string.h HAVE_MEMCPY)
 test_big_endian(WORDS_BIGENDIAN)
 
 if(NOT WIN32)
+  cmake_push_check_state()
+  list(APPEND CMAKE_REQUIRED_DEFINITIONS -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -D_LARGE_FILES)
+  check_cxx_source_compiles("
+#include <fcntl.h>
+int main() { return posix_fadvise(-1, 0, 0, POSIX_FADV_SEQUENTIAL); }
+" HAVE_POSIX_FADVISE)
+  cmake_pop_check_state()
+
   check_symbol_exists(pread unistd.h HAVE_PREAD)
   check_symbol_exists(pwrite unistd.h HAVE_PWRITE)
   if(NOT HAVE_PREAD OR NOT HAVE_PWRITE)

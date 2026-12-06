@@ -840,6 +840,12 @@ bool DiskFile::Open(const std::string &_filename, u64 _filesize)
   struct stat st;
   modified = (0 == fstat(fd, &st)) ? ModifiedTime(st) : 0;
 
+#if defined(HAVE_POSIX_FADVISE) && defined(POSIX_FADV_SEQUENTIAL)
+  constexpr u64 advice_threshold = 1024 * 1024;
+  if (_filesize >= advice_threshold)
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+
   exists = true;
 
   return true;
