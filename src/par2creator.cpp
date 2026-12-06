@@ -67,6 +67,8 @@ Par2Creator::Par2Creator(std::ostream &sout, std::ostream &serr, const NoiseLeve
 , deferhashcomputation(false)
 , effective_nthreads(1)
 , auto_filethreads(false)
+, iomode(ioAuto)
+, enableprefetch(true)
 , process_memorylimit(0)
 {
   setup_hasher();
@@ -100,11 +102,15 @@ Result Par2Creator::Process(
 			    const u32 _firstblock,
 			    const Scheme _recoveryfilescheme,
 			    const u32 _recoveryfilecount,
-			    const u32 _recoveryblockcount)
+			    const u32 _recoveryblockcount,
+			    const IOMode _iomode,
+			    const bool _enableprefetch)
 {
   effective_nthreads = nthreads ? nthreads : std::max<u32>(1, std::thread::hardware_concurrency());
   auto_filethreads = (_filethreads == 0);
   filethreads = _filethreads ? _filethreads : effective_nthreads;
+  iomode = _iomode;
+  enableprefetch = _enableprefetch;
   process_memorylimit = memorylimit;
 
   if (!CheckBasepath(parfilename))
@@ -392,14 +398,25 @@ bool Par2Creator::OpenSourceFiles(const std::vector<std::string> &extrafiles, st
   }
 
   u32 open_filethreads = Par2Creator::GetFileThreads();
-  if (auto_filethreads &&
-      (mttotalsize >= 2048ULL * 1024 * 1024 || max_file_size >= 512ULL * 1024 * 1024))
+  if (auto_filethreads)
   {
-    open_filethreads = std::min<u32>(open_filethreads, deferhashcomputation ? 6 : 4);
+    if (iomode == ioSequential)
+    {
+      if (mttotalsize >= 32ULL * 1024 * 1024 || max_file_size >= 16ULL * 1024 * 1024)
+      {
+        const u32 seq_cap = deferhashcomputation ? 2 : 1;
+        open_filethreads = std::min<u32>(open_filethreads, seq_cap);
+      }
+    }
+    else if (iomode == ioAuto &&
+             (mttotalsize >= 2048ULL * 1024 * 1024 || max_file_size >= 512ULL * 1024 * 1024))
+    {
+      open_filethreads = std::min<u32>(open_filethreads, deferhashcomputation ? 6 : 4);
+    }
   }
 
   const u64 sort_threshold = std::max<u64>(blocksize, 16ULL * 1024 * 1024);
-  if (!deferhashcomputation && open_filethreads > 1 && sizedfiles.size() > 1)
+  if (!deferhashcomputation && iomode != ioSequential && open_filethreads > 1 && sizedfiles.size() > 1)
   {
     std::stable_sort(sizedfiles.begin(), sizedfiles.end(),
       [sort_threshold](const std::pair<u64, std::string>& a, const std::pair<u64, std::string>& b) {
@@ -415,7 +432,8 @@ bool Par2Creator::OpenSourceFiles(const std::vector<std::string> &extrafiles, st
 
   std::mutex packet_lock;
   std::atomic<u32> open_large_helpers(0);
-  const u32 max_open_helpers = 4;
+  const u32 max_open_helpers = !enableprefetch ? 0
+    : ((iomode == ioSequential) ? 1 : 4);
   foreach_parallel<std::pair<u64, std::string>>(sizedfiles, open_filethreads, [&, this](const std::pair<u64, std::string>& entry) {
     if (openfailed.load(std::memory_order_relaxed)) return;
     const u64 filesz = entry.first;
@@ -446,7 +464,9 @@ bool Par2Creator::OpenSourceFiles(const std::vector<std::string> &extrafiles, st
       }
     };
     const bool want_open_helper =
+      enableprefetch &&
       !deferhashcomputation &&
+      (iomode != ioSequential || open_filethreads == 1) &&
       effective_nthreads >= 2 &&
       filesz >= 32ULL * 1024 * 1024;
     OpenHelperBudgetGuard open_helper_guard(open_large_helpers, max_open_helpers, want_open_helper);
@@ -954,12 +974,13 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
             }
           };
 
-          const u32 max_hash_helpers = 4;
+          const u32 max_hash_helpers = (iomode == ioSequential) ? 1 : 4;
           const bool want_file_helper =
-            allow_helper ||
-            (effective_nthreads >= 2 && sf->FileSize() >= 32ULL * 1024 * 1024);
+            enableprefetch &&
+            (allow_helper ||
+             (effective_nthreads >= 2 && sf->FileSize() >= 32ULL * 1024 * 1024));
           LargeHashHelperGuard helper_guard(async_hash.active_large_helpers, max_hash_helpers, want_file_helper && !allow_helper);
-          const bool file_allow_helper = allow_helper || helper_guard.acquired;
+          const bool file_allow_helper = enableprefetch && (allow_helper || helper_guard.acquired);
 
           auto on_bytes_hashed = [&async_hash](u64 n) {
             async_hash.bytes_hashed_total.fetch_add(n, std::memory_order_seq_cst);
@@ -1010,7 +1031,8 @@ bool Par2Creator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter
 
   // Overlap large sequential source-block reads (>= 2 MiB) with ParPar input
   // submission and GF16 compute across the existing NUM_TRANSFER_BUFFERS ring.
-  const bool use_input_prefetch = (blocklength >= 2 * 1024 * 1024) &&
+  const bool use_input_prefetch = enableprefetch &&
+                                  (blocklength >= 2 * 1024 * 1024) &&
                                   (sourceblockcount >= 4) &&
                                   (effective_nthreads >= 2);
   auto get_source_block = [this](u32 idx) -> DataBlock* { return &sourceblocks[idx]; };

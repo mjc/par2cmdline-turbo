@@ -44,6 +44,8 @@ CommandLine::CommandLine(void)
 , basepath()
 , nthreads(0) // 0 means use default number
 , filethreads( _FILE_THREADS ) // default from header file
+, iomode(ioAuto)
+, enableprefetch(true)
 , parfilename()
 , rawfilenames()
 , extrafiles()
@@ -111,9 +113,11 @@ void CommandLine::usage(void)
     "  -q [-q]  : Be more quiet (-q -q gives silence)\n"
     "  -m<n>    : Memory (in MB) to use (default is half of total physical memory)\n";
   std::cout <<
-    "  -t<n>    : Number of threads used for main processing (" << std::thread::hardware_concurrency() << " detected)\n"
-    "  -T<n>    : Number of files hashed in parallel\n"
-    "             (default matches -t)\n";
+    "  -t<n>         : Number of threads used for main processing (" << std::thread::hardware_concurrency() << " detected)\n"
+    "  -T<n>         : Number of files processed in parallel\n"
+    "                  (default: auto, up to -t)\n"
+    "  --io=<m>      : I/O concurrency mode: auto, sequential, parallel (default: auto)\n"
+    "  --no-prefetch : Disable background block read-ahead helpers\n";
   std::cout <<
     "  --       : Treat all following arguments as filenames\n"
     "Options: (verify or repair)\n"
@@ -834,17 +838,59 @@ bool CommandLine::ReadArgs(int argc, const char * const *argv)
 
         case '-':
           {
-	    if (argv[0] != std::string("--")) {
-              std::cerr << "Unknown option: " << argv[0] << std::endl;
-	      std::cerr << "  (Options must appear after create, repair or verify.)" << std::endl;
-	      std::cerr << "  (Run \"" << path << name << " --help\" for supported options.)" << std::endl;
-              return false;
+            std::string arg = argv[0];
+            if (arg == "--")
+            {
+              argc--;
+              argv++;
+              options = false;
+              continue;
             }
-
-            argc--;
-            argv++;
-            options = false;
-            continue;
+            if (arg == "--no-prefetch")
+            {
+              enableprefetch = false;
+              break;
+            }
+            if (arg == "--prefetch")
+            {
+              enableprefetch = true;
+              break;
+            }
+            if (arg == "--io" || arg.compare(0, 5, "--io=") == 0)
+            {
+              std::string val;
+              if (arg == "--io")
+              {
+                if (argc < 2)
+                {
+                  std::cerr << "Missing value for --io" << std::endl;
+                  return false;
+                }
+                argc--;
+                argv++;
+                val = argv[0];
+              }
+              else
+              {
+                val = arg.substr(5);
+              }
+              if (val == "auto")
+                iomode = ioAuto;
+              else if (val == "sequential")
+                iomode = ioSequential;
+              else if (val == "parallel")
+                iomode = ioParallel;
+              else
+              {
+                std::cerr << "Invalid I/O mode: " << val << std::endl;
+                return false;
+              }
+              break;
+            }
+            std::cerr << "Unknown option: " << argv[0] << std::endl;
+	    std::cerr << "  (Options must appear after create, repair or verify.)" << std::endl;
+	    std::cerr << "  (Run \"" << path << name << " --help\" for supported options.)" << std::endl;
+            return false;
           }
           break;
         default:

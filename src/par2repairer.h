@@ -46,7 +46,9 @@ public:
 		 const bool purgefiles,
 		 const bool renameonly,
 		 const bool skipdata,
-		 const u64 skipleaway
+		 const u64 skipleaway,
+		 const IOMode iomode = ioAuto,
+		 const bool enableprefetch = true
 		 );
 
 protected:
@@ -165,8 +167,10 @@ protected:
   static u32 filethreads;      // Number of threads for file processing
   u32 effective_nthreads;      // Effective thread budget for verification and repair
   bool auto_filethreads;       // True when filethreads was auto-selected (no explicit -T)
+  IOMode iomode;               // User-selected I/O concurrency mode
+  bool enableprefetch;         // Background read-ahead prefetching enabled
   bool scan_allow_helper;      // Allow per-file MD5Multi helper thread when scanning <= 2 files
-  u32 EffectiveFileThreads(u64 total_bytes, u64 max_file_size) const;
+  u32 EffectiveFileThreads(u64 total_bytes, u64 max_file_size, size_t file_count) const;
   std::atomic<u32> active_scan_helpers; // Active dynamic helper pipelines across large files
 
   bool                      skipdata;                // Should we skip data whilst scanning
