@@ -306,6 +306,9 @@ MD5Hash FileCheckSummer::Hash(void)
 
 u32 FileCheckSummer::ShortChecksum(u64 blocklength)
 {
+  if (hasher && blocklength == BlockLength())
+    return checksum;
+
   u32 crc = CRCCompute((size_t)blocklength, outpointer);
 
   if (blocksize > blocklength)
@@ -318,6 +321,9 @@ u32 FileCheckSummer::ShortChecksum(u64 blocklength)
 
 MD5Hash FileCheckSummer::ShortHash(u64 blocklength)
 {
+  if (hasher && hasblockhash && blocklength == BlockLength())
+    return blockhash;
+
   MD5Context context;
   context.Update(outpointer, (size_t)blocklength);
 

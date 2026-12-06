@@ -99,8 +99,8 @@ typedef   signed long long     i64;
 #  define ALTPATHSEP "\\"
 #endif
 
-// Default number of file threads
-#define _FILE_THREADS 2
+// Default number of file threads (0 = auto, matching main processing threads)
+#define _FILE_THREADS 0
 
 
 #include <ostream>

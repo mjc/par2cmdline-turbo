@@ -98,8 +98,8 @@ Result Par2Creator::Process(
 			    const u32 _recoveryfilecount,
 			    const u32 _recoveryblockcount)
 {
-  filethreads = _filethreads;
   effective_nthreads = nthreads ? nthreads : std::max<u32>(1, std::thread::hardware_concurrency());
+  filethreads = _filethreads ? _filethreads : effective_nthreads;
 
   if (!CheckBasepath(parfilename))
     return eFileIOError;
@@ -373,13 +373,30 @@ bool Par2Creator::OpenSourceFiles(const std::vector<std::string> &extrafiles, st
 
   //Total size of files for mt-progress line
   u64 mttotalsize = 0;
+  std::vector<std::pair<u64, std::string>> sizedfiles;
+  sizedfiles.reserve(extrafiles.size());
   for (size_t i=0; i<extrafiles.size(); ++i)
-    mttotalsize += DiskFile::GetFileSize(extrafiles[i]);
+  {
+    u64 sz = DiskFile::GetFileSize(extrafiles[i]);
+    mttotalsize += sz;
+    sizedfiles.emplace_back(sz, extrafiles[i]);
+  }
+  if (!deferhashcomputation && Par2Creator::GetFileThreads() > 1 && sizedfiles.size() > 1)
+  {
+    std::stable_sort(sizedfiles.begin(), sizedfiles.end(),
+      [](const std::pair<u64, std::string>& a, const std::pair<u64, std::string>& b) {
+        return a.first > b.first;
+      });
+  }
+  std::vector<std::string> orderedfiles;
+  orderedfiles.reserve(sizedfiles.size());
+  for (const auto& entry : sizedfiles)
+    orderedfiles.push_back(entry.second);
 
   MTProgressMeter<u64> progress(sout, "", mttotalsize, output_lock);
 
   std::mutex packet_lock;
-  foreach_parallel<std::string>(extrafiles, Par2Creator::GetFileThreads(), [&, this](const std::string& extrafile) {
+  foreach_parallel<std::string>(orderedfiles, Par2Creator::GetFileThreads(), [&, this](const std::string& extrafile) {
     if (openfailed.load(std::memory_order_relaxed)) return;
     Par2CreatorSourceFile *sourcefile = new Par2CreatorSourceFile;
 

@@ -128,8 +128,8 @@ Result Par2Repairer::Process(
 			     const u64 _skipleaway
 			     )
 {
-  filethreads = _filethreads;
   effective_nthreads = nthreads ? nthreads : std::max<u32>(1, std::thread::hardware_concurrency());
+  filethreads = _filethreads ? _filethreads : effective_nthreads;
 
   // Should we skip data whilst scanning files
   skipdata = _skipdata;
@@ -1498,6 +1498,16 @@ static bool SortSourceFilesByFileName(Par2RepairerSourceFile *low,
   return low->TargetFileName() < high->TargetFileName();
 }
 
+static bool SortSourceFilesBySizeDesc(Par2RepairerSourceFile *low,
+                                      Par2RepairerSourceFile *high)
+{
+  u64 ls = low->DiskFileSize();
+  u64 hs = high->DiskFileSize();
+  if (ls != hs)
+    return ls > hs;
+  return low->TargetFileName() < high->TargetFileName();
+}
+
 // Attempt to verify all of the source files
 bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<std::string>& extrafiles)
 {
@@ -1552,7 +1562,10 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
     ++sf;
   }
 
-  std::sort(sortedfiles.begin(), sortedfiles.end(), SortSourceFilesByFileName);
+  if (Par2Repairer::GetFileThreads() > 1)
+    std::sort(sortedfiles.begin(), sortedfiles.end(), SortSourceFilesBySizeDesc);
+  else
+    std::sort(sortedfiles.begin(), sortedfiles.end(), SortSourceFilesByFileName);
   MTProgressMeter<u64> progress(sout, "Scanning: ", mttotalsize, output_lock);
 
   std::mutex dfm_lock, xfiles_lock;

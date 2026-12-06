@@ -113,7 +113,7 @@ void CommandLine::usage(void)
   std::cout <<
     "  -t<n>    : Number of threads used for main processing (" << std::thread::hardware_concurrency() << " detected)\n"
     "  -T<n>    : Number of files hashed in parallel\n"
-    "             (" << _FILE_THREADS << " are the default)\n";
+    "             (default matches -t)\n";
   std::cout <<
     "  --       : Treat all following arguments as filenames\n"
     "Options: (verify or repair)\n"
