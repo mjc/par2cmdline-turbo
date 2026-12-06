@@ -1860,8 +1860,13 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
       MD5Multi md5multi((int)lanes.size());
 
       u64 total_lane_bytes = 0;
+      u64 max_lane_filesize = 0;
       for (const SmallLane &lane : lanes)
+      {
         total_lane_bytes += lane.filesize;
+        if (lane.filesize > max_lane_filesize)
+          max_lane_filesize = lane.filesize;
+      }
 
       const bool preload_seq = (total_lane_bytes <= 32ULL * 1024 * 1024);
       if (preload_seq)
@@ -1882,9 +1887,12 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
           else
           {
             lane.file_md5.update(dst, (size_t)lane.filesize);
-            MD5Single ctx16k;
-            ctx16k.update(dst, std::min<size_t>(16384, (size_t)lane.filesize));
-            ctx16k.end(lane.hash16k.hash);
+            if (lane.filesize >= 16384)
+            {
+              MD5Single ctx16k;
+              ctx16k.update(dst, 16384);
+              ctx16k.end(lane.hash16k.hash);
+            }
             lane.crc = CRC32_Calc(dst, (size_t)lane.filesize);
           }
           lane.diskfile->Close();
@@ -1892,7 +1900,8 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
         }
 
         std::unique_ptr<char[]> tail_buf(new char[lanes.size() * kSliceSize]);
-        for (u64 offset = 0; offset < blocksize; offset += kSliceSize)
+        u64 offset = 0;
+        for (; offset < max_lane_filesize; offset += kSliceSize)
         {
           size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
           for (size_t i = 0; i < lanes.size(); ++i)
@@ -1918,11 +1927,22 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
           }
           md5multi.update(ptrs.data(), step);
         }
+        if (offset < blocksize)
+        {
+          for (size_t i = 0; i < lanes.size(); ++i)
+            ptrs[i] = zero_slice;
+          for (; offset < blocksize; offset += kSliceSize)
+          {
+            size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
+            md5multi.update(ptrs.data(), step);
+          }
+        }
       }
       else
       {
         std::unique_ptr<char[]> slice_buf(new char[lanes.size() * kSliceSize]);
-        for (u64 offset = 0; offset < blocksize; offset += kSliceSize)
+        u64 offset = 0;
+        for (; offset < max_lane_filesize; offset += kSliceSize)
         {
           size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
           for (size_t i = 0; i < lanes.size(); ++i)
@@ -1945,10 +1965,10 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
             }
 
             lane.file_md5.update(dst, to_read);
-            if (offset == 0)
+            if (offset == 0 && lane.filesize >= 16384)
             {
               MD5Single ctx16k;
-              ctx16k.update(dst, std::min<size_t>(16384, to_read));
+              ctx16k.update(dst, 16384);
               ctx16k.end(lane.hash16k.hash);
             }
             lane.crc = CRCUpdateBlock(lane.crc, to_read) ^ CRC32_Calc(dst, to_read);
@@ -1961,6 +1981,16 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
             ptrs[i] = dst;
           }
           md5multi.update(ptrs.data(), step);
+        }
+        if (offset < blocksize)
+        {
+          for (size_t i = 0; i < lanes.size(); ++i)
+            ptrs[i] = zero_slice;
+          for (; offset < blocksize; offset += kSliceSize)
+          {
+            size_t step = (size_t)std::min<u64>(kSliceSize, blocksize - offset);
+            md5multi.update(ptrs.data(), step);
+          }
         }
       }
       md5multi.end();
@@ -2455,24 +2485,8 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
       }
     };
 
-#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
-    const bool want_small_helper =
-      enableprefetch &&
-      (blocksize <= 2 * 1024 * 1024) &&
-      (num_blocks >= 8) &&
-      (effective_nthreads >= 2) &&
-      (scan_allow_helper || (filesize >= 256ULL * 1024 * 1024 && effective_nthreads >= 4));
-    ScanHelperBudgetGuard small_helper_guard(
-      &active_scan_helpers, want_small_helper && !scan_allow_helper, 2);
-    const bool use_helper_thread =
-      want_small_helper && (scan_allow_helper || small_helper_guard.acquired);
-#else
-    const bool use_helper_thread = false;
-#endif
-
     const bool want_large_pipeline =
       enableprefetch &&
-      !use_helper_thread &&
       (filesize >= 32ULL * 1024 * 1024) &&
       (effective_nthreads >= 2);
     const u32 max_large_readers = (iomode == ioSequential) ? 1 : 4;
@@ -2481,215 +2495,6 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
     const bool use_large_pipeline =
       want_large_pipeline && (scan_allow_helper || large_helper_guard.acquired);
 
-#ifdef PARPAR_ENABLE_HASHER_MULTIMD5
-    if (use_helper_thread)
-    {
-      const size_t batch_blocks = (size_t)std::min<u64>(
-        num_blocks, std::max<u64>(8, std::min<u64>(32, (8 * 1024 * 1024) / blocksize)));
-      const size_t buf_bytes = batch_blocks * (size_t)blocksize;
-      std::unique_ptr<char[]> bufs[2];
-      bufs[0].reset(new char[buf_bytes]);
-      bufs[1].reset(new char[buf_bytes]);
-
-      std::vector<u32> batch_crcs(batch_blocks);
-      std::vector<MD5Hash> batch_hashes(batch_blocks);
-
-      auto read_batch = [&](u64 start_blk, char *dst, size_t &out_cnt, u64 &out_valid_bytes) -> bool {
-        out_cnt = (size_t)std::min<u64>(batch_blocks, num_blocks - start_blk);
-        u64 start_off = start_blk * blocksize;
-        out_valid_bytes = std::min<u64>((u64)out_cnt * blocksize, filesize - start_off);
-        if (!diskfile->Read(start_off, dst, (size_t)out_valid_bytes))
-          return false;
-        u64 padded_bytes = (u64)out_cnt * blocksize;
-        if (out_valid_bytes < padded_bytes)
-          memset(dst + out_valid_bytes, 0, (size_t)(padded_bytes - out_valid_bytes));
-        return true;
-      };
-
-      std::mutex job_mtx;
-      std::condition_variable job_cv;
-      bool has_work = false;
-      bool work_done = false;
-      bool stop_worker = false;
-      int job_cur_slot = 0;
-      size_t job_cur_cnt = 0;
-      bool job_has_next = false;
-      u64 job_next_start_blk = 0;
-      int job_next_slot = 1;
-      size_t job_next_cnt = 0;
-      u64 job_next_valid_bytes = 0;
-      bool job_next_read_ok = true;
-
-      std::thread helper([&]() {
-        MD5Multi md5multi_full((int)batch_blocks);
-        std::vector<const void*> ptrs(batch_blocks);
-        while (true)
-        {
-          int cur_slot;
-          size_t cur_cnt;
-          bool has_next;
-          u64 next_start_blk;
-          int next_slot;
-          {
-            std::unique_lock<std::mutex> lk(job_mtx);
-            job_cv.wait(lk, [&]() { return has_work || stop_worker; });
-            if (stop_worker && !has_work)
-              break;
-            cur_slot = job_cur_slot;
-            cur_cnt = job_cur_cnt;
-            has_next = job_has_next;
-            next_start_blk = job_next_start_blk;
-            next_slot = job_next_slot;
-          }
-
-          const char *base = bufs[cur_slot].get();
-          for (size_t i = 0; i < cur_cnt; ++i)
-          {
-            const char *p = base + i * (size_t)blocksize;
-            batch_crcs[i] = CRC32_Calc(p, (size_t)blocksize);
-            ptrs[i] = p;
-          }
-
-          if (cur_cnt == batch_blocks)
-          {
-            md5multi_full.reset();
-            md5multi_full.update(ptrs.data(), (size_t)blocksize);
-            md5multi_full.end();
-            for (size_t i = 0; i < cur_cnt; ++i)
-              md5multi_full.get1((unsigned)i, batch_hashes[i].hash);
-          }
-          else if (cur_cnt >= 4)
-          {
-            MD5Multi md5m((int)cur_cnt);
-            md5m.update(ptrs.data(), (size_t)blocksize);
-            md5m.end();
-            for (size_t i = 0; i < cur_cnt; ++i)
-              md5m.get1((unsigned)i, batch_hashes[i].hash);
-          }
-          else
-          {
-            for (size_t i = 0; i < cur_cnt; ++i)
-            {
-              MD5Single s;
-              s.update(ptrs[i], (size_t)blocksize);
-              s.end(batch_hashes[i].hash);
-            }
-          }
-
-          size_t ncnt = 0;
-          u64 nvalid = 0;
-          bool nread_ok = true;
-          if (has_next)
-            nread_ok = read_batch(next_start_blk, bufs[next_slot].get(), ncnt, nvalid);
-
-          {
-            std::lock_guard<std::mutex> lk(job_mtx);
-            job_next_cnt = ncnt;
-            job_next_valid_bytes = nvalid;
-            job_next_read_ok = nread_ok;
-            has_work = false;
-            work_done = true;
-          }
-          job_cv.notify_one();
-        }
-      });
-
-      struct HelperJoinGuard
-      {
-        std::mutex &mtx;
-        std::condition_variable &cv;
-        bool &stop;
-        std::thread &th;
-        ~HelperJoinGuard()
-        {
-          {
-            std::lock_guard<std::mutex> lk(mtx);
-            stop = true;
-          }
-          cv.notify_one();
-          if (th.joinable())
-            th.join();
-        }
-      } helper_guard{job_mtx, job_cv, stop_worker, helper};
-
-      size_t cur_cnt = 0;
-      u64 cur_valid_bytes = 0;
-      if (!read_batch(0, bufs[0].get(), cur_cnt, cur_valid_bytes))
-        return false;
-
-      int cur_slot = 0;
-      MD5Single ctxfull;
-      MD5Single ctx16k;
-      u64 hashed16k = 0;
-
-      for (u64 b = 0; b < num_blocks; b += batch_blocks)
-      {
-        const bool has_next = (b + batch_blocks < num_blocks);
-        const int next_slot = 1 - cur_slot;
-        {
-          std::lock_guard<std::mutex> lk(job_mtx);
-          job_cur_slot = cur_slot;
-          job_cur_cnt = cur_cnt;
-          job_has_next = has_next;
-          job_next_start_blk = b + batch_blocks;
-          job_next_slot = next_slot;
-          work_done = false;
-          has_work = true;
-        }
-        job_cv.notify_one();
-
-        const char *cur_ptr = bufs[cur_slot].get();
-        if (hashed16k < 16384)
-        {
-          size_t take16k = (size_t)std::min<u64>(16384 - hashed16k, cur_valid_bytes);
-          ctx16k.update(cur_ptr, take16k);
-          hashed16k += take16k;
-        }
-        ctxfull.update(cur_ptr, (size_t)cur_valid_bytes);
-
-        {
-          std::unique_lock<std::mutex> lk(job_mtx);
-          job_cv.wait(lk, [&]() { return work_done; });
-        }
-
-        for (size_t i = 0; i < cur_cnt; ++i)
-        {
-          u64 blk_idx = b + i;
-          u64 blk_off = blk_idx * blocksize;
-          u64 blk_len = std::min<u64>(blocksize, filesize - blk_off);
-          if (record_aligned_block(blk_idx, blk_off, blk_len, batch_crcs[i], batch_hashes[i]))
-          {
-            early_rename_exit = true;
-            break;
-          }
-        }
-        if (early_rename_exit)
-          break;
-
-        if (noiselevel > nlQuiet)
-          progress.Add(cur_valid_bytes);
-
-        if (has_next)
-        {
-          if (!job_next_read_ok)
-            return false;
-          cur_slot = next_slot;
-          cur_cnt = job_next_cnt;
-          cur_valid_bytes = job_next_valid_bytes;
-        }
-      }
-
-      if (early_rename_exit)
-        return true;
-
-      ctxfull.end(hashfull.hash);
-      if (filesize < 16384)
-        hash16k = hashfull;
-      else
-        ctx16k.end(hash16k.hash);
-    }
-    else
-#endif
     if (use_large_pipeline)
     {
       // Two-stage streaming pipeline: overlap sequential 2 MiB disk reads in
