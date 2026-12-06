@@ -6,6 +6,9 @@
 #ifndef MIN
 # define MIN(a, b) ((a)<(b) ? (a) : (b))
 #endif
+#ifndef MAX
+# define MAX(a, b) ((a)>(b) ? (a) : (b))
+#endif
 #define CEIL_DIV(a, b) (((a) + (b)-1) / (b))
 #define ROUND_DIV(a, b) (((a) + ((b)>>1)) / (b))
 
@@ -15,11 +18,10 @@ PAR2ProcCPUStaging::~PAR2ProcCPUStaging() {
 
 /** initialization **/
 PAR2ProcCPU::PAR2ProcCPU(IF_LIBUV(uv_loop_t* _loop,) int stagingAreas)
-: IPAR2ProcBackend(IF_LIBUV(_loop)), sliceSize(0), numThreads(0), gf(NULL), staging(stagingAreas), memProcessing(NULL), transferThread(PAR2ProcCPU::transfer_slice) {
+: IPAR2ProcBackend(IF_LIBUV(_loop)), sliceSize(0), numThreads(0), gf(NULL), staging(stagingAreas), memProcessing(NULL), transferRR(0), nextBatchSeq(0), nextSubmitSeq(0) {
 	
 	// default number of threads = number of CPUs available
 	setNumThreads(-1);
-	transferThread.name = "gf_transfer";
 #ifdef DEBUG_STAT_THREAD_EMPTY
 	endSignalled = false;
 	statWorkerIdleEvents = 0;
@@ -73,6 +75,18 @@ void PAR2ProcCPU::setNumThreads(int threads) {
 		thWorkers[i].setCallback(PAR2ProcCPU::compute_worker);
 	}
 	
+	int wantedTransfer = threads > 1 ? MIN(4, MAX(1, threads / 2)) : 1;
+	int oldTransfer = (int)transferThreads.size();
+	if(wantedTransfer != oldTransfer) {
+		for(int i=oldTransfer-1; i>=wantedTransfer; i--)
+			transferThreads[i].end();
+		transferThreads.resize(wantedTransfer);
+		for(int i=oldTransfer; i<wantedTransfer; i++) {
+			transferThreads[i].name = "gf_transfer";
+			transferThreads[i].setCallback(PAR2ProcCPU::transfer_slice);
+		}
+	}
+	
 	if(alignedCurrentSliceSize) calcChunkSize();
 }
 
@@ -100,7 +114,14 @@ bool PAR2ProcCPU::init(Galois16Methods method, unsigned _inputGrouping, size_t _
 	for(auto& area : staging) {
 		// setup indicators to know if buffers are being used
 		area.setIsActive(false);
+		area.prepDone = 0;
+		area.prepTarget = 0;
+		area.prepReady = false;
+		area.batchSeq = 0;
 	}
+	nextBatchSeq = 0;
+	nextSubmitSeq = 0;
+	transferRR = 0;
 	if(!reallocMemInput()) // allocate input staging area
 		ret = false;
 	processingAdd = false;
@@ -199,6 +220,8 @@ void PAR2ProcCPU::freeProcessingMem() {
 void PAR2ProcCPU::_deinit() {
 	for(auto& worker : thWorkers)
 		worker.end();
+	for(auto& t : transferThreads)
+		t.end();
 	// TODO: join threads?
 	
 	freeGf();
@@ -233,6 +256,25 @@ struct transfer_data {
 	int cksumSuccess;
 };
 
+void PAR2ProcCPU::flushReadyBatchesLocked() {
+	bool progressed = true;
+	while(progressed) {
+		progressed = false;
+		for(unsigned i = 0; i < staging.size(); i++) {
+			auto& area = staging[i];
+			if(area.prepReady && area.batchSeq == nextSubmitSeq) {
+				unsigned count = area.prepTarget;
+				area.prepDone = 0;
+				area.prepTarget = 0;
+				area.prepReady = false;
+				nextSubmitSeq++;
+				run_kernel(i, count);
+				progressed = true;
+			}
+		}
+	}
+}
+
 // prepare thread process function
 void PAR2ProcCPU::transfer_slice(ThreadMessageQueue<void*>& q) {
 	struct transfer_data* data;
@@ -243,13 +285,20 @@ void PAR2ProcCPU::transfer_slice(ThreadMessageQueue<void*>& q) {
 		} else {
 			if(data->src)
 				data->gf->prepare_packed_cksum(data->dst, data->src, data->size, data->dstLen, data->numBufs, data->index, data->chunkLen);
-			if(data->submitInBufs) {
-				// queue async compute
-				data->parent->run_kernel(data->inBufId, data->submitInBufs);
-			}
 			
-			// signal main thread that prepare has completed
+			// signal main thread that prepare has completed so input buffer can be reused
 			NOTIFY_DONE(data, _queueSent, data->promPrep);
+			
+			if(data->src) {
+				PAR2ProcCPU* parent = data->parent;
+				std::lock_guard<std::mutex> lk(parent->submitMu);
+				auto& area = parent->staging[data->inBufId];
+				area.prepDone++;
+				if(area.prepTarget && area.prepDone == area.prepTarget) {
+					area.prepReady = true;
+					parent->flushReadyBatchesLocked();
+				}
+			}
 		}
 		IF_NOT_LIBUV(delete data);
 	}
@@ -318,6 +367,11 @@ FUTURE_RETURN_T PAR2ProcCPU::_addInput(const void* buffer, size_t size, T inputN
 		stagingActiveCount_inc();
 		area.setIsActive(true); // lock this buffer until processing is complete
 		statBatchesStarted++;
+		{
+			std::lock_guard<std::mutex> lk(submitMu);
+			area.prepTarget = data->submitInBufs;
+			area.batchSeq = nextBatchSeq++;
+		}
 		currentStagingInputs = 0;
 		if(++currentStagingArea == staging.size())
 			currentStagingArea = 0;
@@ -325,7 +379,7 @@ FUTURE_RETURN_T PAR2ProcCPU::_addInput(const void* buffer, size_t size, T inputN
 	
 	IF_LIBUV(pendingInCallbacks++);
 	IF_NOT_LIBUV(auto future = data->promPrep.get_future());
-	transferThread.send(data);
+	transferThreads[transferRR++ % transferThreads.size()].send(data);
 	
 	IF_NOT_LIBUV(return future);
 }
@@ -387,24 +441,26 @@ void PAR2ProcCPU::set_coeffs(PAR2ProcCPUStaging& area, unsigned idx, const uint1
 void PAR2ProcCPU::flush() {
 	if(!currentStagingInputs) return; // no inputs to flush
 	
-	// send a flush signal by queueing up a prepare, but with a NULL buffer
-	struct transfer_data* data = new struct transfer_data;
-	data->finish = false;
-	data->src = NULL;
-	data->parent = this;
-	data->submitInBufs = currentStagingInputs;
-	data->inBufId = currentStagingArea;
-	data->gf = gf;
+	unsigned bufId = currentStagingArea;
+	unsigned count = currentStagingInputs;
 	
 	stagingActiveCount_inc();
-	staging[currentStagingArea].setIsActive(true); // lock this buffer until processing is complete
+	staging[bufId].setIsActive(true); // lock this buffer until processing is complete
 	statBatchesStarted++;
 	currentStagingInputs = 0;
 	if(++currentStagingArea == staging.size())
 		currentStagingArea = 0;
 	
-	IF_LIBUV(pendingInCallbacks++);
-	transferThread.send(data);
+	{
+		std::lock_guard<std::mutex> lk(submitMu);
+		auto& area = staging[bufId];
+		area.prepTarget = count;
+		area.batchSeq = nextBatchSeq++;
+		if(area.prepDone == area.prepTarget) {
+			area.prepReady = true;
+			flushReadyBatchesLocked();
+		}
+	}
 }
 
 /** finish **/
@@ -437,7 +493,7 @@ FUTURE_RETURN_BOOL_T PAR2ProcCPU::getOutput(unsigned index, void* output  IF_LIB
 #else
 	auto future = data->promOut.get_future();
 #endif
-	transferThread.send(data);
+	transferThreads[transferRR++ % transferThreads.size()].send(data);
 	
 	IF_NOT_LIBUV(return future);
 }

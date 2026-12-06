@@ -12,8 +12,12 @@ class PAR2ProcCPUStaging : public IPAR2ProcStaging {
 public:
 	void* src;
 	std::atomic<int> procRefs;
+	unsigned prepDone;
+	unsigned prepTarget;
+	bool prepReady;
+	uint64_t batchSeq;
 	
-	PAR2ProcCPUStaging() : IPAR2ProcStaging(), src(nullptr) {}
+	PAR2ProcCPUStaging() : IPAR2ProcStaging(), src(nullptr), prepDone(0), prepTarget(0), prepReady(false), batchSeq(0) {}
 	~PAR2ProcCPUStaging();
 };
 
@@ -42,7 +46,12 @@ private:
 	
 	void calcChunkSize();
 	
-	MessageThread transferThread;
+	std::vector<MessageThread> transferThreads;
+	unsigned transferRR;
+	std::mutex submitMu;
+	uint64_t nextBatchSeq;
+	uint64_t nextSubmitSeq;
+	void flushReadyBatchesLocked();
 	
 	void set_coeffs(PAR2ProcCPUStaging& area, unsigned idx, uint16_t inputNum);
 	void set_coeffs(PAR2ProcCPUStaging& area, unsigned idx, const uint16_t* inputCoeffs);
