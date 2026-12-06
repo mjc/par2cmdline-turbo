@@ -87,7 +87,7 @@ Par2Repairer::Par2Repairer(std::ostream &sout, std::ostream &serr, const NoiseLe
 
   transferbuffer = 0;
   effective_nthreads = 1;
-  active_scan_workers.store(0, std::memory_order_relaxed);
+  scan_allow_helper = false;
 }
 
 Par2Repairer::~Par2Repairer(void)
@@ -1572,6 +1572,7 @@ bool Par2Repairer::VerifySourceFiles(const std::string& basepath, std::vector<st
   MTProgressMeter<u64> progress(sout, "Scanning: ", mttotalsize, output_lock);
 
   std::mutex dfm_lock, xfiles_lock;
+  scan_allow_helper = (sortedfiles.size() <= 2);
 
   auto verify_single_file = [&, this](Par2RepairerSourceFile* const& sortedfile) {
     // Do we have a source file
@@ -1939,6 +1940,7 @@ bool Par2Repairer::VerifyExtraFiles(const std::vector<std::string> &extrafiles, 
     MTProgressMeter<u64> progress(sout, "Scanning: ", mttotalextrasize, output_lock);
 
     std::mutex dfm_lock;
+    scan_allow_helper = (extrafiles.size() <= 2);
     foreach_parallel<std::string>(extrafiles, Par2Repairer::GetFileThreads(), [&, this](const std::string& extrafile) {
       std::string filename = extrafile;
 
@@ -2205,19 +2207,6 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
     shortname = name;
   }
 
-  struct ActiveScanGuard
-  {
-    std::atomic<u32> &counter;
-    explicit ActiveScanGuard(std::atomic<u32> &c) : counter(c)
-    {
-      counter.fetch_add(1, std::memory_order_relaxed);
-    }
-    ~ActiveScanGuard()
-    {
-      counter.fetch_sub(1, std::memory_order_relaxed);
-    }
-  } active_scan_guard(active_scan_workers);
-
   // Assume we will make a perfect match for the file
   matchtype = eFullMatch;
 
@@ -2330,10 +2319,10 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
     bool early_rename_exit = false;
 #ifdef PARPAR_ENABLE_HASHER_MULTIMD5
     const bool use_helper_thread =
+      scan_allow_helper &&
       (blocksize <= 2 * 1024 * 1024) &&
       (num_blocks >= 8) &&
-      (effective_nthreads >= 2) &&
-      (active_scan_workers.load(std::memory_order_relaxed) < effective_nthreads);
+      (effective_nthreads >= 2);
 #else
     const bool use_helper_thread = false;
 #endif
@@ -3758,6 +3747,7 @@ bool Par2Repairer::VerifyTargetFiles(const std::string &basepath)
   MTProgressMeter<u64> progress(sout, "Scanning: ", mttotalsize, output_lock);
 
   // Iterate through each file in the verification list
+  scan_allow_helper = (verifylist.size() <= 2);
   foreach_parallel<Par2RepairerSourceFile*>(verifylist, Par2Repairer::GetFileThreads(), [&, this](Par2RepairerSourceFile* const& verifyfile) {
     Par2RepairerSourceFile *sourcefile = verifyfile;
     DiskFile *targetfile = sourcefile->GetTargetFile();
