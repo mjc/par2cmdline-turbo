@@ -309,6 +309,7 @@ typedef enum
 #include "diskfile.h"
 #include "filenamematcher.h"
 #include "datablock.h"
+#include "sequentialprefetch.h"
 
 #include "criticalpacket.h"
 #include "par2creatorsourcefile.h"

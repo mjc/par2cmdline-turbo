@@ -171,6 +171,7 @@ add_library(libpar2 STATIC
   src/par2repairersourcefile.cpp src/par2repairersourcefile.h
   src/foreach_parallel.h
   src/bufferpool.h
+  src/sequentialprefetch.h
   src/taskpool.h
   src/reference_hasher.h
   src/reference_md5stream.h
