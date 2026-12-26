@@ -39,6 +39,9 @@ Par2SetCreator::Par2SetCreator(Backends backends)
 , cancelled(false)
 , totalthreads(default_threads())
 , filethreads(_FILE_THREADS)
+, auto_filethreads(false)
+, iomode(ioAuto)
+, enableprefetch(true)
 , blocksize(0)
 , chunksize(0)
 , transferbuffer(0)
@@ -158,10 +161,21 @@ Result Par2SetCreator::Process(
 void Par2SetCreator::ApplyThreadCounts(const u32 nthreads, const u32 _filethreads)
 {
   totalthreads = resolve_threads(nthreads);
+  auto_filethreads = (_filethreads == 0);
+
+  u32 selected;
+  if (!auto_filethreads)
+    selected = _filethreads;
+  else if (iomode == ioSequential)
+    selected = 1;
+  else if (iomode == ioParallel)
+    selected = totalthreads;
+  else
+    selected = _FILE_THREADS;
 
   // No more files are read at once than there are threads to hash them with,
   // and never none whatever the caller asked for
-  filethreads = std::max(1u, std::min(_filethreads != 0 ? _filethreads : filethreads, totalthreads));
+  filethreads = std::max(1u, std::min(selected, totalthreads));
 }
 
 // Work out the shape of the set, and check that it can be written

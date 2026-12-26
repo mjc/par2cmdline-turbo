@@ -382,6 +382,8 @@ struct Par2Verifier::State
   , memorylimit(MemoryLimit(0))
   , nthreads(0)
   , filethreads(0)
+  , iomode(ioAuto)
+  , enableprefetch(true)
   , skipdata(false)
   , skipleaway(DEFAULT_SKIP_LEAWAY)
   , fullhash(false)
@@ -408,6 +410,8 @@ struct Par2Verifier::State
   size_t memorylimit;
   u32 nthreads;
   u32 filethreads;
+  IOMode iomode;
+  bool enableprefetch;
   bool skipdata;
   u64 skipleaway;
   bool fullhash;
@@ -450,6 +454,8 @@ void Par2Verifier::Restart(void)
   impl->SetFullHash(state->fullhash);
   impl->SetInPlaceRepair(state->inplacerepair);
   impl->SetVerbosity(state->verbosity);
+  impl->SetIOMode(state->iomode);
+  impl->SetPrefetch(state->enableprefetch);
 
   for (std::map<std::string, std::vector<KnownBlock> >::const_iterator kb = state->knownblocks.begin();
        kb != state->knownblocks.end();
@@ -635,6 +641,22 @@ void Par2Verifier::SetThreadCounts(const u32 _nthreads, const u32 _filethreads)
 
   state->nthreads = _nthreads;
   state->filethreads = _filethreads;
+}
+
+void Par2Verifier::SetIOMode(const IOMode iomode)
+{
+  std::lock_guard<std::mutex> lock(state->workmutex);
+
+  state->iomode = iomode;
+  impl->SetIOMode(iomode);
+}
+
+void Par2Verifier::SetPrefetch(const bool enabled)
+{
+  std::lock_guard<std::mutex> lock(state->workmutex);
+
+  state->enableprefetch = enabled;
+  impl->SetPrefetch(enabled);
 }
 
 Result Par2Verifier::AddPar2File(const std::string &parfilename, const bool volumes)
@@ -1008,6 +1030,8 @@ struct Par2Creator::State
   , memorylimit(MemoryLimit(0))
   , nthreads(0)
   , filethreads(0)
+  , iomode(ioAuto)
+  , enableprefetch(true)
   , verbosity(vbNone)
   , cancelled(false)
   , basepath(NormaliseBasePath(_basepath))
@@ -1028,6 +1052,8 @@ struct Par2Creator::State
   size_t memorylimit;
   u32 nthreads;
   u32 filethreads;
+  IOMode iomode;
+  bool enableprefetch;
   Verbosity verbosity;
   std::mutex workmutex;
   std::mutex cancelmutex;
@@ -1046,6 +1072,8 @@ void Par2Creator::Restart(void)
   impl = std::make_unique<Impl>(state->backends);
   impl->SetObserver(state->observer);
   impl->SetVerbosity(state->verbosity);
+  impl->SetIOMode(state->iomode);
+  impl->SetPrefetch(state->enableprefetch);
 
   if (state->cancelled)
     impl->Cancel();
@@ -1144,6 +1172,22 @@ void Par2Creator::SetThreadCounts(const u32 _nthreads, const u32 _filethreads)
 
   state->nthreads = _nthreads;
   state->filethreads = _filethreads;
+}
+
+void Par2Creator::SetIOMode(const IOMode iomode)
+{
+  std::lock_guard<std::mutex> lock(state->workmutex);
+
+  state->iomode = iomode;
+  impl->SetIOMode(iomode);
+}
+
+void Par2Creator::SetPrefetch(const bool enabled)
+{
+  std::lock_guard<std::mutex> lock(state->workmutex);
+
+  state->enableprefetch = enabled;
+  impl->SetPrefetch(enabled);
 }
 
 void Par2Creator::SetVerbosity(const Verbosity verbosity)

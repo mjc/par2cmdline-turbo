@@ -2078,6 +2078,131 @@ int test15() {
   return failed;
 }
 
+// --io and --no-prefetch / --prefetch option parsing and validation
+int test16() {
+  std::ofstream input;
+  input.open("test16_input.txt");
+  input << "commandline_test test16 input\n";
+  input.close();
+  std::ofstream("test16.par2").close();
+
+  auto check_valid = [](std::initializer_list<const char *> args,
+                        IOMode expected_mode,
+                        bool expected_prefetch,
+                        bool expected_filethreadsset,
+                        u32 expected_filethreads) {
+    std::vector<const char *> argv(args);
+    std::ostringstream sout, serr;
+    CommandLine cmd(sout, serr);
+    if (!cmd.Parse((int)argv.size(), argv.data())) {
+      std::cout << "test16 failed to parse: " << serr.str() << std::endl;
+      return false;
+    }
+    if (cmd.GetIOMode() != expected_mode) {
+      std::cout << "test16 unexpected iomode: " << cmd.GetIOMode()
+                << " != " << expected_mode << std::endl;
+      return false;
+    }
+    if (cmd.GetEnablePrefetch() != expected_prefetch) {
+      std::cout << "test16 unexpected enableprefetch: " << cmd.GetEnablePrefetch()
+                << " != " << expected_prefetch << std::endl;
+      return false;
+    }
+    if (cmd.GetFileThreadsSet() != expected_filethreadsset ||
+        cmd.GetFileThreads() != expected_filethreads) {
+      std::cout << "test16 unexpected filethreads state: set=" << cmd.GetFileThreadsSet()
+                << " value=" << cmd.GetFileThreads() << std::endl;
+      return false;
+    }
+    return true;
+  };
+
+  auto check_invalid = [](std::initializer_list<const char *> args, const char *label) {
+    std::vector<const char *> argv(args);
+    std::ostringstream sout, serr;
+    CommandLine cmd(sout, serr);
+    if (cmd.Parse((int)argv.size(), argv.data())) {
+      std::cout << "test16 should have rejected: " << label << std::endl;
+      return false;
+    }
+    return true;
+  };
+
+  int failed = 0;
+
+  // Defaults
+  if (!check_valid({"par2", "create", "test16_out.par2", "test16_input.txt"},
+                   ioAuto, true, false, _FILE_THREADS))
+    failed = 1;
+
+  // --io=<mode> forms
+  if (!check_valid({"par2", "create", "--io=auto", "test16_out.par2", "test16_input.txt"},
+                   ioAuto, true, false, _FILE_THREADS))
+    failed = 1;
+  if (!check_valid({"par2", "create", "--io=sequential", "test16_out.par2", "test16_input.txt"},
+                   ioSequential, true, false, _FILE_THREADS))
+    failed = 1;
+  if (!check_valid({"par2", "create", "--io=parallel", "test16_out.par2", "test16_input.txt"},
+                   ioParallel, true, false, _FILE_THREADS))
+    failed = 1;
+
+  // --io <mode> forms
+  if (!check_valid({"par2", "create", "--io", "auto", "test16_out.par2", "test16_input.txt"},
+                   ioAuto, true, false, _FILE_THREADS))
+    failed = 1;
+  if (!check_valid({"par2", "create", "--io", "sequential", "test16_out.par2", "test16_input.txt"},
+                   ioSequential, true, false, _FILE_THREADS))
+    failed = 1;
+  if (!check_valid({"par2", "create", "--io", "parallel", "test16_out.par2", "test16_input.txt"},
+                   ioParallel, true, false, _FILE_THREADS))
+    failed = 1;
+
+  // --no-prefetch and --prefetch ordering
+  if (!check_valid({"par2", "create", "--no-prefetch", "test16_out.par2", "test16_input.txt"},
+                   ioAuto, false, false, _FILE_THREADS))
+    failed = 1;
+  if (!check_valid({"par2", "create", "--io", "parallel", "--no-prefetch", "test16_out.par2", "test16_input.txt"},
+                   ioParallel, false, false, _FILE_THREADS))
+    failed = 1;
+  if (!check_valid({"par2", "create", "--no-prefetch", "--prefetch", "test16_out.par2", "test16_input.txt"},
+                   ioAuto, true, false, _FILE_THREADS))
+    failed = 1;
+  if (!check_valid({"par2", "create", "--prefetch", "--no-prefetch", "test16_out.par2", "test16_input.txt"},
+                   ioAuto, false, false, _FILE_THREADS))
+    failed = 1;
+
+  // Explicit -T / --file-threads tracking
+  if (!check_valid({"par2", "create", "-T4", "--io=parallel", "test16_out.par2", "test16_input.txt"},
+                   ioParallel, true, true, 4))
+    failed = 1;
+
+  // Verify and repair accept the general options
+  if (!check_valid({"par2", "verify", "--io=sequential", "--no-prefetch", "test16.par2"},
+                   ioSequential, false, false, _FILE_THREADS))
+    failed = 1;
+  if (!check_valid({"par2", "repair", "--io", "parallel", "--no-prefetch", "test16.par2"},
+                   ioParallel, false, false, _FILE_THREADS))
+    failed = 1;
+
+  // Invalid usages
+  if (!check_invalid({"par2", "create", "--io=bogus", "test16_out.par2", "test16_input.txt"}, "--io=bogus"))
+    failed = 1;
+  if (!check_invalid({"par2", "create", "--io", "bogus", "test16_out.par2", "test16_input.txt"}, "--io bogus"))
+    failed = 1;
+  if (!check_invalid({"par2", "create", "--io"}, "missing --io value"))
+    failed = 1;
+  if (!check_invalid({"par2", "create", "--io=auto", "--io=parallel", "test16_out.par2", "test16_input.txt"}, "duplicate --io"))
+    failed = 1;
+  if (!check_invalid({"par2", "create", "--no-prefetch=false", "test16_out.par2", "test16_input.txt"}, "--no-prefetch=false"))
+    failed = 1;
+  if (!check_invalid({"par2", "create", "--prefetch=false", "test16_out.par2", "test16_input.txt"}, "--prefetch=false"))
+    failed = 1;
+
+  remove("test16_input.txt");
+  remove("test16.par2");
+  return failed;
+}
+
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
 
@@ -2125,6 +2250,10 @@ int main() {
   }
   if (test15()) {
     std::cerr << "FAILED: test15" << std::endl;
+    return 1;
+  }
+  if (test16()) {
+    std::cerr << "FAILED: test16" << std::endl;
     return 1;
   }
 

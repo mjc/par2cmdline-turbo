@@ -61,6 +61,9 @@ Par2Repairer::Par2Repairer(const Backends &backends)
 , basepath()
 , totalthreads(default_threads())
 , filethreads(_FILE_THREADS)
+, auto_filethreads(false)
+, iomode(ioAuto)
+, enableprefetch(true)
 , scanmemorylimit(0)
 , blockpool()
 , activereaders(0)
@@ -149,10 +152,21 @@ Par2Repairer::~Par2Repairer(void)
 void Par2Repairer::ApplyThreadCounts(const u32 _nthreads, const u32 _filethreads)
 {
   totalthreads = resolve_threads(_nthreads);
+  auto_filethreads = (_filethreads == 0);
+
+  u32 selected;
+  if (!auto_filethreads)
+    selected = _filethreads;
+  else if (iomode == ioSequential)
+    selected = 1;
+  else if (iomode == ioParallel)
+    selected = totalthreads;
+  else
+    selected = _FILE_THREADS;
 
   // No more files are read at once than there are threads to hash them with,
   // and never none whatever the caller asked for
-  filethreads = std::max(1u, std::min(_filethreads != 0 ? _filethreads : filethreads, totalthreads));
+  filethreads = std::max(1u, std::min(selected, totalthreads));
 }
 
 // The hash table and window table are built from the packets loaded so far and
@@ -1207,8 +1221,9 @@ void Par2Repairer::ReadPacketFile(PacketFile &file, ProgressMeter<u64> &progress
     const PacketReader reader = {diskfile, filesize, buffer.get(), buffersize};
 
     const u64    windowbudget = budget > buffersize ? budget - buffersize : 0;
-    const size_t windowpackets = pool ? PACKET_WINDOW_PACKETS : 1;
-    const u64    threads = pool ? std::min<u64>(pool->ThreadCount(), PACKET_WINDOW_THREADS) : 0;
+    const bool   usewindow = pool && enableprefetch && iomode != ioSequential;
+    const size_t windowpackets = usewindow ? PACKET_WINDOW_PACKETS : 1;
+    const u64    threads = usewindow ? std::min<u64>(pool->ThreadCount(), PACKET_WINDOW_THREADS) : 0;
 
     std::unique_ptr<u8[]> windowdata;
     size_t windowcapacity = 0;
@@ -2687,7 +2702,8 @@ bool Par2Repairer::ScanDataFileAligned(DiskFile               *diskfile,   // [i
   // A single thread gains nothing from checking the blocks up front, and a
   // damaged file would then be read a second time by the scan below
   if (!blockpool || blockpool->ThreadCount() < 2
-      || scanbuffers.Count() < 2 || scanbuffers.Size() < blocksize)
+      || scanbuffers.Count() < (enableprefetch ? 2u : 1u)
+      || scanbuffers.Size() < blocksize)
     return false;
 
   matched.assign(blockcount, 0);
@@ -2874,8 +2890,11 @@ bool Par2Repairer::ScanDataFileAligned(DiskFile               *diskfile,   // [i
       return false;
 
     // A file keeps to its share of the buffers while others are being read,
-    // and takes back the oldest of its own rather than waiting on them
-    const size_t share = std::max<size_t>(2, slots / std::max(1u, activereaders.load()));
+    // and takes back the oldest of its own rather than waiting on them.
+    // Disable read-ahead when prefetching is off or sequential I/O is selected.
+    const size_t share = (!enableprefetch || iomode == ioSequential)
+      ? 1
+      : std::max<size_t>(2, slots / std::max(1u, activereaders.load()));
 
     size_t buffer = 0;
 
@@ -4069,8 +4088,9 @@ void Par2Repairer::ResetScanBuffers(const size_t filecount, const u64 filesize)
 
   const u32 readers = FileThreads(filecount);
   const u32 workers = std::max(1u, totalthreads / readers);
+  const size_t slotmultiplier = enableprefetch ? 2 : 1;
 
-  size_t affordable = std::max<size_t>(1, scanmemorylimit / (2 * readers) / (size_t)blocksize);
+  size_t affordable = std::max<size_t>(1, scanmemorylimit / (slotmultiplier * readers) / (size_t)blocksize);
 
   // A file needs no more than its own blocks
   if (filesize > 0)
@@ -4078,7 +4098,7 @@ void Par2Repairer::ResetScanBuffers(const size_t filecount, const u64 filesize)
 
   const u32 blocksperbatch = (u32)std::min<size_t>((size_t)workers * SCAN_BATCH_PER_THREAD, affordable);
 
-  scanbuffers.Reset(2 * readers, (size_t)blocksperbatch * (size_t)blocksize);
+  scanbuffers.Reset(slotmultiplier * readers, (size_t)blocksperbatch * (size_t)blocksize);
 }
 
 // Every file being read shares these threads to check its blocks and packets with
