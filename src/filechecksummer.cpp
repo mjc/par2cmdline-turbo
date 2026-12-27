@@ -233,8 +233,8 @@ void FileHasher::GetHashes(u64 filesize, MD5Hash &hashfull, MD5Hash &hash16k)
   // Compute the hash of the first 16k
   hash16k = FinalMD5(*first16k);
 
-  // Is the file smaller than 16k
-  if (filesize < 16384)
+  // Is the file 16k or smaller
+  if (filesize <= 16384)
   {
     // The hashes are the same
     hashfull = hash16k;

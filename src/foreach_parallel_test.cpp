@@ -288,6 +288,39 @@ int test9() {
 }
 
 
+// Only automatic selection is limited by the read buffers. An explicit
+// count is still bounded by the worker count and the number of files.
+int test10() {
+  const struct {
+    u32 requested, threads;
+    size_t files;
+    u64 affordable;
+    u32 expected;
+  } cases[] = {
+    {0, 12, 32, 128, 12},
+    {0, 32, 20, 128, 20},
+    {0, 12, 32,   5,  5},
+    {0, 12, 32,   0,  1},
+    {0, 12,  0, 128,  1},
+    {8, 12, 32,   5,  8},
+    {1, 12, 32, 128,  1},
+    {8,  4, 32, 128,  4},
+    {8, 12,  3, 128,  3},
+  };
+
+  for (const auto &c : cases)
+  {
+    const u32 actual = resolve_file_threads(c.requested, c.threads, c.files, c.affordable);
+    if (actual != c.expected)
+    {
+      std::cerr << "test10: got " << actual << ", expected " << c.expected << std::endl;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -323,6 +356,10 @@ int main() {
   }
   if (test9()) {
     std::cerr << "FAILED: test9" << std::endl;
+    return 1;
+  }
+  if (test10()) {
+    std::cerr << "FAILED: test10" << std::endl;
     return 1;
   }
 

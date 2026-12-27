@@ -54,6 +54,14 @@ inline u32 resolve_threads(const u32 requested)
   return requested != 0 ? std::min<u32>(requested, MAX_THREAD_COUNT) : default_threads();
 }
 
+// With no explicit -T, use as many readers as the buffer budget allows.
+// Even the smallest budget needs one reader to make progress.
+inline u32 resolve_file_threads(u32 requested, u32 threads, size_t files, u64 affordable)
+{
+  const u64 readers = requested ? requested : affordable;
+  return (u32)std::max<u64>(1, std::min<u64>(std::min<size_t>(threads, files), readers));
+}
+
 // Runs a loop across a fixed set of threads which stay alive from one call to
 // the next, so that a loop entered many times pays for its threads once.
 class ParallelRunner

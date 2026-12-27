@@ -3070,6 +3070,82 @@ int test33() {
   return failed;
 }
 
+// Check the prefix and full hashes on either side of 16 KiB, both when
+// the file is hashed up front and when it is hashed during recovery coding.
+int test34() {
+  const std::string name = "test34_filethreads";
+  std::vector<std::string> inputs;
+  for (size_t size = 16383; size <= 16385; ++size) {
+    inputs.push_back(name + "_" + std::to_string(size) + ".bin");
+    std::ofstream out(inputs.back(), std::ios::binary);
+    out << std::string(size, (char)(size % 127));
+  }
+
+  int failed = 0;
+  for (u32 recovery : {0u, 2u}) {
+    const std::string set = name + std::to_string(recovery);
+    {
+      Par2Creator creator("");
+      creator.SetSourceFiles(inputs);
+      creator.SetBlockSize(4096);
+      creator.SetRecoveryBlockCount(recovery);
+      creator.SetThreadCounts(4, 0);
+
+      Par2Verifier verifier("");
+      verifier.SetThreadCounts(4, 1);
+      if (creator.Create(set) != eSuccess ||
+          verifier.AddPar2File(set + ".par2", true) != eSuccess) {
+        failed = 1;
+      } else {
+        verifier.SetThreadCounts(4, 0);
+        std::vector<Par2FileInfo> files;
+        if (verifier.Verify() != eSuccess || !verifier.GetFileInfo(&files)
+            || files.size() != inputs.size())
+          failed = 1;
+        for (const auto &info : files) {
+          if ((info.hash16k == info.hashfull) != (info.filesize <= 16384)) {
+            std::cerr << "Unexpected file hash for " << info.filename << std::endl;
+            failed = 1;
+          }
+        }
+      }
+    }
+    remove((set + ".par2").c_str());
+    if (auto volumes = DiskFile::FindFiles(".", set + ".*.par2", false))
+      for (const auto &file : *volumes)
+        remove(file.c_str());
+  }
+  for (const auto &file : inputs)
+    remove(file.c_str());
+  return failed;
+}
+
+// Reusing a verifier must not retain an explicit -T when the caller
+// switches back to automatic selection. Each reader uses two scan slots.
+int test35() {
+  struct Scan : Par2Repairer {
+    using Par2Repairer::ApplyMemoryLimit;
+    using Par2Repairer::ApplyThreadCounts;
+    using Par2Repairer::ScanThreads;
+    using Par2Repairer::blocksize;
+  } scan;
+
+  const size_t MiB = 1024 * 1024;
+  scan.blocksize = 2 * MiB;
+  scan.ApplyMemoryLimit(20 * MiB);
+  scan.ApplyThreadCounts(12, 8);
+  if (scan.ScanThreads(32) != 8)
+    return 1;
+  scan.ApplyThreadCounts(12, 0);
+  if (scan.ScanThreads(32) != 5 || scan.ScanThreads(3) != 3)
+    return 1;
+  scan.ApplyMemoryLimit(48 * MiB);
+  if (scan.ScanThreads(32) != 12)
+    return 1;
+  scan.ApplyMemoryLimit(MiB);
+  return scan.ScanThreads(32) != 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3213,6 +3289,15 @@ int main() {
 
   if (test33()) {
     std::cerr << "FAILED: test33" << std::endl;
+    return 1;
+  }
+  if (test34()) {
+    std::cerr << "FAILED: test34" << std::endl;
+    return 1;
+  }
+
+  if (test35()) {
+    std::cerr << "FAILED: test35" << std::endl;
     return 1;
   }
 

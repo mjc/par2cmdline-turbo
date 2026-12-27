@@ -149,10 +149,7 @@ Par2Repairer::~Par2Repairer(void)
 void Par2Repairer::ApplyThreadCounts(const u32 _nthreads, const u32 _filethreads)
 {
   totalthreads = resolve_threads(_nthreads);
-
-  // No more files are read at once than there are threads to hash them with,
-  // and never none whatever the caller asked for
-  filethreads = std::max(1u, std::min(_filethreads != 0 ? _filethreads : filethreads, totalthreads));
+  filethreads = _filethreads;
 }
 
 // The hash table and window table are built from the packets loaded so far and
@@ -1108,12 +1105,13 @@ void Par2Repairer::LoadPacketsFromFiles(const std::vector<std::string> &filename
 
   ProgressMeter<u64> progress(totalsize, phLoading, observer);
   TaskPool *pool = CheckingPool();
-  const size_t budget = scanmemorylimit / FileThreads(files.size());
+  const u32 readers = resolve_file_threads(filethreads, totalthreads, files.size(), totalthreads);
+  const size_t budget = scanmemorylimit / readers;
 
   std::mutex adding;
   size_t added = 0;
 
-  foreach_parallel(files, FileThreads(files.size()), [&](const std::unique_ptr<PacketFile> &file)
+  foreach_parallel(files, readers, [&](const std::unique_ptr<PacketFile> &file)
   {
     if (!IsCancelled() && OpenPacketFile(*file))
     {
@@ -2265,7 +2263,7 @@ bool Par2Repairer::VerifySourceFiles(const std::string &basepath, std::vector<st
   ProgressMeter<u64> progress(mttotalsize, phScanning, observer);
 
   // Start verifying the files
-  foreach_parallel(sortedfiles, FileThreads(sortedfiles.size()), [&](Par2RepairerSourceFile *sourcefile)
+  foreach_parallel(sortedfiles, ScanThreads(sortedfiles.size()), [&](Par2RepairerSourceFile *sourcefile)
   {
     if (IsCancelled())
       return;
@@ -2406,7 +2404,7 @@ bool Par2Repairer::VerifyExtraFiles(const std::vector<std::string> &extrafiles, 
 
     ProgressMeter<u64> progress(mttotalextrasize, phScanning, observer);
 
-    foreach_parallel(extrafiles, FileThreads(extrafiles.size()), [&](const std::string &extrafile)
+    foreach_parallel(extrafiles, ScanThreads(extrafiles.size()), [&](const std::string &extrafile)
     {
       if (IsCancelled())
         return;
@@ -2741,7 +2739,8 @@ bool Par2Repairer::ScanDataFileAligned(DiskFile               *diskfile,   // [i
   std::vector<Hasher*>                  idle;
   std::mutex                            idlemutex;
 
-  for (u32 i = 0; i < blockpool->ThreadCount() + filethreads; ++i)
+  const u32 count = blockpool->ThreadCount() + ScanThreads(totalthreads);
+  for (u32 i = 0; i < count; ++i)
   {
     HasherConfig config;
 
@@ -4067,7 +4066,7 @@ void Par2Repairer::ResetScanBuffers(const size_t filecount, const u64 filesize)
     return;
   }
 
-  const u32 readers = FileThreads(filecount);
+  const u32 readers = ScanThreads(filecount);
   const u32 workers = std::max(1u, totalthreads / readers);
 
   size_t affordable = std::max<size_t>(1, scanmemorylimit / (2 * readers) / (size_t)blocksize);
@@ -4616,7 +4615,7 @@ bool Par2Repairer::VerifyTargetFiles(const std::string &basepath)
   ProgressMeter<u64> progress(mttotalsize, phVerifyingRepair, observer);
 
   // Iterate through each file in the verification list
-  foreach_parallel(verifylist, FileThreads(verifylist.size()), [&](Par2RepairerSourceFile *sourcefile)
+  foreach_parallel(verifylist, ScanThreads(verifylist.size()), [&](Par2RepairerSourceFile *sourcefile)
   {
     if (IsCancelled())
       return;

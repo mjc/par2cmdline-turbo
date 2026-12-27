@@ -147,7 +147,7 @@ protected:
   // Work out what the packets loaded so far describe
   Result PreparePackets(void);
 
-  // Apply the -t and -T thread counts, zero leaving either alone
+  // Apply the -t and -T thread counts, zero restoring the default
   void ApplyThreadCounts(const u32 _nthreads, const u32 _filethreads);
 
   // Apply the -m memory limit, which bounds the buffers a scan reads into
@@ -414,10 +414,12 @@ protected:
   // there are fewer than two threads to run it with
   TaskPool* CheckingPool(void);
 
-  // The number of files to read at once, which is what limits how many are
-  // open at a time rather than how much of the work they get
-  u32                                 FileThreads(size_t filecount) const
-    {return (u32)std::max<size_t>(1, std::min<size_t>(filethreads, filecount));}
+  // Each scan reader needs two buffers holding at least one block each.
+  u32 ScanThreads(size_t files) const
+  {
+    const u64 affordable = blocksize ? scanmemorylimit / 2 / blocksize : totalthreads;
+    return resolve_file_threads(filethreads, totalthreads, files, affordable);
+  }
 
 protected:
   ErrorLog errorlog;  // Why the last operation failed
@@ -445,7 +447,7 @@ protected:
   std::string               basepath;
 
   u32 totalthreads;            // Number of threads the whole repair may use
-  u32 filethreads;             // Number of files to read at once
+  u32 filethreads;             // Requested file readers, zero for automatic
   size_t scanmemorylimit;      // Memory the buffers a scan reads into may use
 
   // The threads which check the blocks of every file being read, the buffers

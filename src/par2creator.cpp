@@ -158,10 +158,7 @@ Result Par2SetCreator::Process(
 void Par2SetCreator::ApplyThreadCounts(const u32 nthreads, const u32 _filethreads)
 {
   totalthreads = resolve_threads(nthreads);
-
-  // No more files are read at once than there are threads to hash them with,
-  // and never none whatever the caller asked for
-  filethreads = std::max(1u, std::min(_filethreads != 0 ? _filethreads : filethreads, totalthreads));
+  filethreads = _filethreads;
 }
 
 // Work out the shape of the set, and check that it can be written
@@ -508,15 +505,33 @@ bool Par2SetCreator::OpenSourceFiles(void)
 {
   std::atomic<bool> openfailed(false);
 
-  //Total size of files for mt-progress line
+  const size_t buffer = Par2CreatorSourceFile::ReadBufferSize(blocksize, deferhashcomputation);
+  const u32 readers = resolve_file_threads(filethreads, totalthreads, extrafiles.size(),
+                                           memorylimit / buffer);
+
+  // A reader hashes a whole file. Start long jobs first so the other
+  // readers need not wait for one large file at the end of the list.
   u64 mttotalsize = 0;
-  for (size_t i=0; i<extrafiles.size(); ++i)
-    mttotalsize += DiskFile::GetFileSize(extrafiles[i]);
+  std::vector<std::pair<u64, size_t> > jobs;
+  jobs.reserve(extrafiles.size());
+  for (size_t i = 0; i < extrafiles.size(); ++i)
+  {
+    const u64 size = DiskFile::GetFileSize(extrafiles[i]);
+    mttotalsize += size;
+    jobs.emplace_back(size, i);
+  }
+
+  if (!deferhashcomputation && readers > 1 && readers < jobs.size())
+    std::stable_sort(jobs.begin(), jobs.end(),
+      [](const std::pair<u64, size_t> &a, const std::pair<u64, size_t> &b) {
+        return a.first > b.first;
+      });
 
   ProgressMeter<u64> progress(mttotalsize, phHashing, observer);
 
-  foreach_parallel(extrafiles, GetFileThreads(), [&](const std::string &extrafile)
+  foreach_parallel(jobs, readers, [&](const std::pair<u64, size_t> &job)
   {
+    const std::string &extrafile = extrafiles[job.second];
     if (openfailed || IsCancelled())
       return;
 

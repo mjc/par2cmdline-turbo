@@ -63,7 +63,9 @@ Memory (in MB) to use (default is half of total physical memory)
 .RB "Number of threads used for main processing (default auto-detected)"
 .TP
 .B \-T<n>, \-\-file\-threads <n>
-.RB "Number of files hashed in parallel (default 2)"
+Number of files hashed in parallel. By default, use up to \-t readers,
+subject to the file count and available buffer memory.
+Use \-T1 to read one file at a time.
 .TP
 .B \-\-
 Treat all following arguments as filenames

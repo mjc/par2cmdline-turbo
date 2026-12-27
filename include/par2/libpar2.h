@@ -684,7 +684,8 @@ public:
   void SetVerbosity(const Verbosity verbosity);
 
   // Threads for the main processing and for hashing files in parallel, the -t
-  // and -T options. Either left zero stays at the default. They are read by
+  // and -T options. Pass zero for the default thread count or for automatic
+  // reader selection within the buffer budget. Counts are read by
   // the next AddPar2File, Verify, VerifyFile or Repair. AddPar2File reads that
   // many of the volumes at once.
   void SetThreadCounts(const u32 nthreads, const u32 filethreads);
@@ -892,7 +893,8 @@ public:
   // Anything below 1MB is taken as 1MB, the least the command line allows.
   void SetMemoryLimit(const size_t memorylimit);
 
-  // The -t and -T equivalents. Either left zero stays at the default.
+  // The -t and -T equivalents. Pass zero for the default thread count or
+  // for automatic reader selection within the buffer budget.
   void SetThreadCounts(const u32 nthreads, const u32 filethreads);
 
   // How much detail of the work the observer is given through OnDetail. None

@@ -521,6 +521,12 @@ int test9() {
   if (test9_helper("par2 create --uniform=0 foo.par2 input1.txt input2.txt"))
     return 1;
 
+  // Omitting -T selects automatic concurrency. An explicit zero is invalid.
+  if (test9_helper("par2 create -T0 foo.par2 input1.txt input2.txt"))
+    return 1;
+  if (test9_helper("par2 repair -T0 foo.par2 input1.txt input2.txt"))
+    return 1;
+
   // an option given twice
   if (test9_helper("par2 create -a foo.par2 -a bar.par2 input1.txt input2.txt"))
     return 1;
@@ -791,7 +797,7 @@ int test10() {
   const size_t default_memorylimit = commandline_for_defaults.GetMemoryLimit();
   const std::string &default_basepath = commandline_for_defaults.GetBasePath();
   const u32 default_nthreads = 0;
-  const u32 default_filethreads = _FILE_THREADS;
+  const u32 default_filethreads = 0;
   std::string default_parfilename = default_basepath + "foo";  // ".par2" is stripped.
   std::vector<std::string> default_extrafiles;
   default_extrafiles.push_back(default_basepath + "input1.txt");
@@ -1475,7 +1481,7 @@ int test11() {
   const size_t default_memorylimit = commandline_for_defaults.GetMemoryLimit();
   const std::string &default_basepath = commandline_for_defaults.GetBasePath();
   const u32 default_nthreads = 0;
-  const u32 default_filethreads = _FILE_THREADS;
+  const u32 default_filethreads = 0;
   std::string default_parfilename = "foo.par2"; // relative path, par2 is NOT stripped.
   std::vector<std::string> default_extrafiles;
   default_extrafiles.push_back(default_basepath + "input1.txt");

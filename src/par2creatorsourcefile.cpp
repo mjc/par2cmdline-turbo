@@ -97,6 +97,8 @@ bool Par2CreatorSourceFile::Open(const std::string &extrafile, u64 blocksize, bo
 
   opened = true;
 
+  const size_t buffersize = (size_t)std::min<u64>(filesize, ReadBufferSize(blocksize, deferhashcomputation));
+
   // Do we want to defer the computation of the full file hash, and
   // the block crc and hashes. This is only permitted if there
   // is sufficient memory available to create all recovery blocks
@@ -104,9 +106,6 @@ bool Par2CreatorSourceFile::Open(const std::string &extrafile, u64 blocksize, bo
   if (deferhashcomputation)
   {
     // Initialise a buffer to read the first 16k of the source file
-    size_t buffersize = 16 * 1024;
-    if (buffersize > filesize)
-      buffersize = (size_t)filesize;
     char *buffer = new char[buffersize];
 
     // Read the data from the file
@@ -149,9 +148,6 @@ bool Par2CreatorSourceFile::Open(const std::string &extrafile, u64 blocksize, bo
   else
   {
     // Initialise a buffer to read the source file
-    size_t buffersize = 1024*1024;
-    if (buffersize > std::min(blocksize,filesize))
-      buffersize = (size_t)std::min(blocksize,filesize);
     char *buffer = new char[buffersize];
 
     // Get ready to start reading source file to compute the hashes and crcs
@@ -159,7 +155,7 @@ bool Par2CreatorSourceFile::Open(const std::string &extrafile, u64 blocksize, bo
     u32 blocknumber = 0;
     u64 need = blocksize;
 
-    FileHasher                 filehasher(backends);
+    FileHasher                 filehasher(backends, filesize > 16384);
     std::unique_ptr<MD5Stream> blockmd5 = NewMD5Stream(backends);
     u32                        blockcrc = 0;
 
