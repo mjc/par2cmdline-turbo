@@ -196,7 +196,10 @@ Result Par1Repairer::Process(const size_t memorylimit,
         // Work out which files are being repaired, create them, and allocate
         // target DataBlocks to them, and remember them for later verification.
         if (!CreateTargetFiles())
+        {
+          DeleteIncompleteTargetFiles();
           return eFileIOError;
+        }
 
         // Work out which data blocks are available, which need to be recreated,
         // and compute the appropriate Reed Solomon matrix.
