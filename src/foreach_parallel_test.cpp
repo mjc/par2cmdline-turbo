@@ -288,51 +288,35 @@ int test9() {
 }
 
 
-// resolve_file_threads scales up when requested is 0, caps large datasets and
-// large files when auto, and honors explicit positive requests up to totalthreads
-// and filecount without applying the large-dataset cap.
+// Only automatic selection is limited by the read buffers. An explicit
+// count is still bounded by the worker count and the number of files.
 int test10() {
-  const u64 GiB = 1024ULL * 1024 * 1024;
-  const u64 MiB = 1024ULL * 1024;
-
-  struct Case {
-    const char *name;
-    u32 requested;
-    u32 totalthreads;
-    size_t filecount;
-    u64 totalbytes;
-    u64 maxfilesize;
-    u32 large_cap;
+  const struct {
+    u32 requested, threads;
+    size_t files;
+    u64 affordable;
     u32 expected;
+  } cases[] = {
+    {0, 12, 32, 128, 12},
+    {0, 32, 20, 128, 20},
+    {0, 12, 32,   5,  5},
+    {0, 12, 32,   0,  1},
+    {0, 12,  0, 128,  1},
+    {8, 12, 32,   5,  8},
+    {1, 12, 32, 128,  1},
+    {8,  4, 32, 128,  4},
+    {8, 12,  3, 128,  3},
   };
 
-  const Case cases[] = {
-    {"auto small scales to threads",          0, 12,  20, 320 * MiB,      16 * MiB,  6, 12},
-    {"auto small bounded by filecount",       0, 32,  20, 320 * MiB,      16 * MiB,  6, 20},
-    {"auto empty filecount",                  0, 12,   0, 0,              0,         6,  1},
-    {"auto zero totalthreads",                0,  0,   4, 0,              0,         6,  1},
-    {"auto just below thresholds",            0, 12, 100, 2 * GiB - 1,   512 * MiB - 1, 6, 12},
-    {"auto large dataset caps at 6",          0, 12, 100, 2 * GiB,        32 * MiB,  6,  6},
-    {"auto large file caps at 6",             0, 12, 100, 1 * GiB,       512 * MiB,  6,  6},
-    {"auto large dataset caps at 4",          0, 12, 100, 2 * GiB,        32 * MiB,  4,  4},
-    {"auto large dataset bounded by files",   0, 12,   2, 2 * GiB,         1 * GiB,  6,  2},
-    {"auto large dataset bounded by threads", 0,  2, 100, 2 * GiB,       512 * MiB,  6,  2},
-    {"explicit bypasses large cap",           8, 12, 100, 2 * GiB,         1 * GiB,  6,  8},
-    {"explicit 1 honored",                    1, 12, 100, 320 * MiB,      16 * MiB,  6,  1},
-    {"explicit bounded by totalthreads",     20, 12, 100, 2 * GiB,         1 * GiB,  6, 12},
-    {"explicit bounded by filecount",        10, 12,   3, 2 * GiB,         1 * GiB,  6,  3},
-  };
-
-  for (const auto &c : cases) {
-    const u32 actual = resolve_file_threads(
-      c.requested, c.totalthreads, c.filecount, c.totalbytes, c.maxfilesize, c.large_cap);
-    if (actual != c.expected) {
-      std::cerr << "test10 (" << c.name << "): got " << actual
-                << ", expected " << c.expected << std::endl;
+  for (const auto &c : cases)
+  {
+    const u32 actual = resolve_file_threads(c.requested, c.threads, c.files, c.affordable);
+    if (actual != c.expected)
+    {
+      std::cerr << "test10: got " << actual << ", expected " << c.expected << std::endl;
       return 1;
     }
   }
-
   return 0;
 }
 

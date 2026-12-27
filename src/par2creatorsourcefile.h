@@ -43,6 +43,12 @@ public:
   Par2CreatorSourceFile(void);
   ~Par2CreatorSourceFile(void);
 
+  // Maximum input buffer per reader. Deferred hashing only needs the prefix.
+  static size_t ReadBufferSize(u64 blocksize, bool deferred)
+  {
+    return deferred ? 16384 : (size_t)std::min<u64>(blocksize, 1024 * 1024);
+  }
+
   // Open the source file and compute the Hashes and CRCs.
   // cancelled asks the read to stop part way through a large file, which is
   // the only way a create of one big file can be stopped while it is hashed.

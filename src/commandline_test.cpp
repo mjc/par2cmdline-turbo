@@ -521,6 +521,12 @@ int test9() {
   if (test9_helper("par2 create --uniform=0 foo.par2 input1.txt input2.txt"))
     return 1;
 
+  // Omitting -T selects automatic concurrency. An explicit zero is invalid.
+  if (test9_helper("par2 create -T0 foo.par2 input1.txt input2.txt"))
+    return 1;
+  if (test9_helper("par2 repair -T0 foo.par2 input1.txt input2.txt"))
+    return 1;
+
   // an option given twice
   if (test9_helper("par2 create -a foo.par2 -a bar.par2 input1.txt input2.txt"))
     return 1;
@@ -791,7 +797,7 @@ int test10() {
   const size_t default_memorylimit = commandline_for_defaults.GetMemoryLimit();
   const std::string &default_basepath = commandline_for_defaults.GetBasePath();
   const u32 default_nthreads = 0;
-  const u32 default_filethreads = _FILE_THREADS;
+  const u32 default_filethreads = 0;
   std::string default_parfilename = default_basepath + "foo";  // ".par2" is stripped.
   std::vector<std::string> default_extrafiles;
   default_extrafiles.push_back(default_basepath + "input1.txt");
@@ -1475,7 +1481,7 @@ int test11() {
   const size_t default_memorylimit = commandline_for_defaults.GetMemoryLimit();
   const std::string &default_basepath = commandline_for_defaults.GetBasePath();
   const u32 default_nthreads = 0;
-  const u32 default_filethreads = _FILE_THREADS;
+  const u32 default_filethreads = 0;
   std::string default_parfilename = "foo.par2"; // relative path, par2 is NOT stripped.
   std::vector<std::string> default_extrafiles;
   default_extrafiles.push_back(default_basepath + "input1.txt");
@@ -2078,126 +2084,6 @@ int test15() {
   return failed;
 }
 
-// Auto file-threads defaults to 0 when -T is omitted, explicit -T is honored,
-// and -T0 is rejected.
-int test16() {
-  const char *in1 = "test16_in1.txt";
-  const char *in2 = "test16_in2.txt";
-  const char *create_par = "test16_create.par2";
-  const char *par = "test16.par2";
-  {
-    std::ofstream(in1, std::ios::binary) << "alpha";
-    std::ofstream(in2, std::ios::binary) << "beta";
-    std::ofstream(par, std::ios::binary) << "stub";
-  }
-
-  int failed = 0;
-
-  // create -t8 leaves filethreads at 0 (auto)
-  {
-    const char *argv[] = {"par2", "create", "-t8", create_par, in1, in2};
-    std::ostringstream sout, serr;
-    CommandLine cmd(sout, serr);
-    if (!cmd.Parse(6, argv) || cmd.GetNumThreads() != 8 || cmd.GetFileThreads() != 0) {
-      std::cout << "test16 create auto failed: nthreads=" << cmd.GetNumThreads()
-                << " filethreads=" << cmd.GetFileThreads() << " err=" << serr.str() << std::endl;
-      failed = 1;
-    }
-  }
-
-  // create -t8 -T3 honors explicit -T
-  {
-    const char *argv[] = {"par2", "create", "-t8", "-T3", create_par, in1, in2};
-    std::ostringstream sout, serr;
-    CommandLine cmd(sout, serr);
-    if (!cmd.Parse(7, argv) || cmd.GetNumThreads() != 8 || cmd.GetFileThreads() != 3) {
-      std::cout << "test16 create explicit failed: nthreads=" << cmd.GetNumThreads()
-                << " filethreads=" << cmd.GetFileThreads() << " err=" << serr.str() << std::endl;
-      failed = 1;
-    }
-  }
-
-  // create -T0 is rejected
-  {
-    const char *argv[] = {"par2", "create", "-T0", create_par, in1, in2};
-    std::ostringstream sout, serr;
-    CommandLine cmd(sout, serr);
-    if (cmd.Parse(6, argv)) {
-      std::cout << "test16 create -T0 should have failed" << std::endl;
-      failed = 1;
-    }
-  }
-
-  // repair -t8 leaves filethreads at 0 (auto)
-  {
-    const char *argv[] = {"par2", "repair", "-t8", par, in1, in2};
-    std::ostringstream sout, serr;
-    CommandLine cmd(sout, serr);
-    if (!cmd.Parse(6, argv) || cmd.GetNumThreads() != 8 || cmd.GetFileThreads() != 0) {
-      std::cout << "test16 repair auto failed: nthreads=" << cmd.GetNumThreads()
-                << " filethreads=" << cmd.GetFileThreads() << " err=" << serr.str() << std::endl;
-      failed = 1;
-    }
-  }
-
-  // repair -t8 -T3 honors explicit -T
-  {
-    const char *argv[] = {"par2", "repair", "-t8", "-T3", par, in1, in2};
-    std::ostringstream sout, serr;
-    CommandLine cmd(sout, serr);
-    if (!cmd.Parse(7, argv) || cmd.GetNumThreads() != 8 || cmd.GetFileThreads() != 3) {
-      std::cout << "test16 repair explicit failed: nthreads=" << cmd.GetNumThreads()
-                << " filethreads=" << cmd.GetFileThreads() << " err=" << serr.str() << std::endl;
-      failed = 1;
-    }
-  }
-
-  // repair -T0 is rejected
-  {
-    const char *argv[] = {"par2", "repair", "-T0", par, in1, in2};
-    std::ostringstream sout, serr;
-    CommandLine cmd(sout, serr);
-    if (cmd.Parse(6, argv)) {
-      std::cout << "test16 repair -T0 should have failed" << std::endl;
-      failed = 1;
-    }
-  }
-
-  // usage mentions auto by default for --file-threads (may wrap across lines)
-  {
-    const char *argv[] = {"par2", "-h"};
-    std::ostringstream sout, serr;
-    CommandLine cmd(sout, serr);
-    if (!cmd.Parse(2, argv)) {
-      std::cout << "test16 help failed" << std::endl;
-      failed = 1;
-    } else {
-      std::string collapsed;
-      bool in_ws = false;
-      for (char ch : sout.str()) {
-        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') {
-          if (!in_ws) {
-            collapsed.push_back(' ');
-            in_ws = true;
-          }
-        } else {
-          collapsed.push_back(ch);
-          in_ws = false;
-        }
-      }
-      if (collapsed.find("auto by default") == std::string::npos) {
-        std::cout << "test16 help text missing auto by default" << std::endl;
-        failed = 1;
-      }
-    }
-  }
-
-  remove(in1);
-  remove(in2);
-  remove(par);
-  return failed;
-}
-
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
 
@@ -2245,10 +2131,6 @@ int main() {
   }
   if (test15()) {
     std::cerr << "FAILED: test15" << std::endl;
-    return 1;
-  }
-  if (test16()) {
-    std::cerr << "FAILED: test16" << std::endl;
     return 1;
   }
 

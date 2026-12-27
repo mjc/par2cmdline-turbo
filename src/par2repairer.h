@@ -147,7 +147,7 @@ protected:
   // Work out what the packets loaded so far describe
   Result PreparePackets(void);
 
-  // Apply the -t and -T thread counts, zero leaving either alone
+  // Apply the -t and -T thread counts, zero restoring the default
   void ApplyThreadCounts(const u32 _nthreads, const u32 _filethreads);
 
   // Apply the -m memory limit, which bounds the buffers a scan reads into
@@ -408,18 +408,18 @@ protected:
 
   // Make the buffers the files being scanned read into, or give them up when
   // no file will have its blocks checked where they are expected to be
-  void ResetScanBuffers(const size_t filecount, const u64 filesize = 0,
-                        const u64 totalbytes = 0, const u64 maxfilesize = 0);
+  void ResetScanBuffers(const size_t filecount, const u64 filesize = 0);
 
   // The pool that checks blocks and packets, made on first use, or null when
   // there are fewer than two threads to run it with
   TaskPool* CheckingPool(void);
 
-  // The number of files to read at once, which is what limits how many are
-  // open at a time rather than how much of the work they get
-  u32                                 FileThreads(size_t filecount, u64 totalbytes = 0, u64 maxfilesize = 0) const
-    {return resolve_file_threads(autofilethreads ? 0 : filethreads,
-                                 totalthreads, filecount, totalbytes, maxfilesize);}
+  // Each scan reader needs two buffers holding at least one block each.
+  u32 ScanThreads(size_t files) const
+  {
+    const u64 affordable = blocksize ? scanmemorylimit / 2 / blocksize : totalthreads;
+    return resolve_file_threads(filethreads, totalthreads, files, affordable);
+  }
 
 protected:
   ErrorLog errorlog;  // Why the last operation failed
@@ -447,8 +447,7 @@ protected:
   std::string               basepath;
 
   u32 totalthreads;            // Number of threads the whole repair may use
-  u32 filethreads;             // Number of files to read at once
-  bool autofilethreads;        // Whether filethreads scales automatically
+  u32 filethreads;             // Requested file readers, zero for automatic
   size_t scanmemorylimit;      // Memory the buffers a scan reads into may use
 
   // The threads which check the blocks of every file being read, the buffers

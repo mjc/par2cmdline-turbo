@@ -153,8 +153,6 @@ protected:
   // part way leaves nothing of the set behind.
   void DeleteIncompleteRecoveryFiles(void);
 
-  u32                                 GetFileThreads(void) const {return filethreads;}
-
 protected:
   // What Process was given, kept for the phases to read
   std::string parfilename;                // The name of the set being created
@@ -172,8 +170,7 @@ protected:
   std::atomic<bool> cancelled; // Set by Cancel from any thread
 
   u32 totalthreads;            // Number of threads the whole create may use
-  u32 filethreads;             // Number of threads for file processing
-  bool autofilethreads;        // Whether filethreads scales automatically
+  u32 filethreads;             // Requested file readers, zero for automatic
 
   u64 blocksize;      // The size of each block.
   size_t chunksize;   // How much of each block will be processed at a

@@ -242,7 +242,7 @@ typedef unsigned int     size_t;
 #  define ALTPATHSEP "\\"
 #endif
 
-// Default number of file threads (0 = auto, scales with -t and caps on large datasets)
+// Zero selects the number of file readers automatically
 #define _FILE_THREADS 0
 
 namespace par2

@@ -3070,104 +3070,80 @@ int test33() {
   return failed;
 }
 
-// Non-deferred creation with <= 16 KiB files reuses hash16k as hashfull, and
-// switching SetThreadCounts between explicit and auto (0) verifies cleanly.
+// Check the prefix and full hashes on either side of 16 KiB, both when
+// the file is hashed up front and when it is hashed during recovery coding.
 int test34() {
   const std::string name = "test34_filethreads";
-  const std::string small_file = name + "_small.bin";
-  const std::string exact_file = name + "_exact16k.bin";
-  const std::string large_file = name + "_large.bin";
-  const std::vector<std::string> inputs = {small_file, exact_file, large_file};
-  const std::vector<std::string> leftovers = {
-    small_file, exact_file, large_file, name + ".par2", name + "_rec.par2"};
-
-  auto write_pattern = [](const std::string &path, size_t len, unsigned seed) {
-    std::vector<char> data(len);
-    for (size_t i = 0; i < len; ++i)
-      data[i] = (char)((i * 37 + seed) & 0xff);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out.write(data.data(), data.size());
-  };
-
-  write_pattern(small_file, 1024, 1);
-  write_pattern(exact_file, 16384, 2);
-  write_pattern(large_file, 20000, 3);
-
-  int failed = 0;
-
-  // Non-deferred path (recoveryblockcount = 0) with auto filethreads (0)
-  {
-    Par2Creator creator("");
-    creator.SetSourceFiles(inputs);
-    creator.SetBlockSize(4096);
-    creator.SetRecoveryBlockCount(0);
-    creator.SetThreadCounts(4, 0);
-    if (creator.Create(name) != eSuccess) {
-      std::cerr << "test34: non-deferred create failed" << std::endl;
-      failed = 1;
-    }
+  std::vector<std::string> inputs;
+  for (size_t size = 16383; size <= 16385; ++size) {
+    inputs.push_back(name + "_" + std::to_string(size) + ".bin");
+    std::ofstream out(inputs.back(), std::ios::binary);
+    out << std::string(size, (char)(size % 127));
   }
 
-  if (!failed) {
-    Par2Verifier verifier("");
-    verifier.SetThreadCounts(4, 1);
-    Result result = verifier.AddPar2File(name + ".par2", true);
-    if (result == eSuccess) {
-      verifier.SetThreadCounts(4, 0);
-      result = verifier.Verify();
-    }
-    std::vector<Par2FileInfo> files;
-    if (result != eSuccess || !verifier.GetFileInfo(&files) || files.size() != 3) {
-      std::cerr << "test34: verify failed with " << result << std::endl;
-      failed = 1;
-    } else {
-      for (const auto &info : files) {
-        const bool expect_same = (info.filesize <= 16384);
-        const bool is_same = (info.hash16k == info.hashfull);
-        if (is_same != expect_same) {
-          std::cerr << "test34: hash mismatch expectation for " << info.filename
-                    << " (size " << info.filesize << ")" << std::endl;
+  int failed = 0;
+  for (u32 recovery : {0u, 2u}) {
+    const std::string set = name + std::to_string(recovery);
+    {
+      Par2Creator creator("");
+      creator.SetSourceFiles(inputs);
+      creator.SetBlockSize(4096);
+      creator.SetRecoveryBlockCount(recovery);
+      creator.SetThreadCounts(4, 0);
+
+      Par2Verifier verifier("");
+      verifier.SetThreadCounts(4, 1);
+      if (creator.Create(set) != eSuccess ||
+          verifier.AddPar2File(set + ".par2", true) != eSuccess) {
+        failed = 1;
+      } else {
+        verifier.SetThreadCounts(4, 0);
+        std::vector<Par2FileInfo> files;
+        if (verifier.Verify() != eSuccess || !verifier.GetFileInfo(&files)
+            || files.size() != inputs.size())
           failed = 1;
+        for (const auto &info : files) {
+          if ((info.hash16k == info.hashfull) != (info.filesize <= 16384)) {
+            std::cerr << "Unexpected file hash for " << info.filename << std::endl;
+            failed = 1;
+          }
         }
       }
     }
+    remove((set + ".par2").c_str());
+    if (auto volumes = DiskFile::FindFiles(".", set + ".*.par2", false))
+      for (const auto &file : *volumes)
+        remove(file.c_str());
   }
-
-  // Create with recovery blocks and switch from explicit to auto filethreads
-  if (!failed) {
-    Par2Creator creator("");
-    creator.SetSourceFiles(inputs);
-    creator.SetBlockSize(4096);
-    creator.SetRecoveryBlockCount(2);
-    creator.SetThreadCounts(4, 2);
-    if (creator.Create(name + "_rec") != eSuccess) {
-      std::cerr << "test34: recovery create failed" << std::endl;
-      failed = 1;
-    } else {
-      Par2Verifier verifier("");
-      verifier.SetThreadCounts(4, 2);
-      Result result = verifier.AddPar2File(name + "_rec.par2", true);
-      if (result == eSuccess) {
-        verifier.SetThreadCounts(4, 0);
-        result = verifier.Verify();
-      }
-      if (result != eSuccess) {
-        std::cerr << "test34: recovery verify failed with " << result << std::endl;
-        failed = 1;
-      }
-    }
-  }
-
-  for (const auto &leftover : leftovers)
-    remove(leftover.c_str());
-
-  // Clean up any generated volume files for name_rec
-  if (auto files = DiskFile::FindFiles(".", name + "_rec.*.par2", false)) {
-    for (const auto &f : *files)
-      remove(f.c_str());
-  }
-
+  for (const auto &file : inputs)
+    remove(file.c_str());
   return failed;
+}
+
+// Reusing a verifier must not retain an explicit -T when the caller
+// switches back to automatic selection. Each reader uses two scan slots.
+int test35() {
+  struct Scan : Par2Repairer {
+    using Par2Repairer::ApplyMemoryLimit;
+    using Par2Repairer::ApplyThreadCounts;
+    using Par2Repairer::ScanThreads;
+    using Par2Repairer::blocksize;
+  } scan;
+
+  const size_t MiB = 1024 * 1024;
+  scan.blocksize = 2 * MiB;
+  scan.ApplyMemoryLimit(20 * MiB);
+  scan.ApplyThreadCounts(12, 8);
+  if (scan.ScanThreads(32) != 8)
+    return 1;
+  scan.ApplyThreadCounts(12, 0);
+  if (scan.ScanThreads(32) != 5 || scan.ScanThreads(3) != 3)
+    return 1;
+  scan.ApplyMemoryLimit(48 * MiB);
+  if (scan.ScanThreads(32) != 12)
+    return 1;
+  scan.ApplyMemoryLimit(MiB);
+  return scan.ScanThreads(32) != 1;
 }
 
 int main() {
@@ -3317,6 +3293,11 @@ int main() {
   }
   if (test34()) {
     std::cerr << "FAILED: test34" << std::endl;
+    return 1;
+  }
+
+  if (test35()) {
+    std::cerr << "FAILED: test35" << std::endl;
     return 1;
   }
 

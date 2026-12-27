@@ -79,7 +79,7 @@ static void AddOptions(cxxopts::Options &parser)
     ("q,quiet", "Be more quiet (-q -q gives silence)")
     ("m,memory", "Memory (in MB) to use (default is half of total physical memory)", cxxopts::value<std::string>(), "<n>")
     ("t,threads", "Number of threads used for main processing (" + std::to_string(default_threads()) + " detected)", cxxopts::value<std::string>(), "<n>")
-    ("T,file-threads", "Number of files hashed in parallel (auto by default; scales with -t)", cxxopts::value<std::string>(), "<n>")
+    ("T,file-threads", "Files hashed in parallel (default automatic, up to -t)", cxxopts::value<std::string>(), "<n>")
     ("h,help", "Show this help")
     ("V,version", "Show version (-V -V adds the copyright)");
 

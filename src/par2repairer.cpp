@@ -60,8 +60,7 @@ Par2Repairer::Par2Repairer(const Backends &backends)
 , searchpath()
 , basepath()
 , totalthreads(default_threads())
-, filethreads(default_threads())
-, autofilethreads(_FILE_THREADS == 0)
+, filethreads(_FILE_THREADS)
 , scanmemorylimit(0)
 , blockpool()
 , activereaders(0)
@@ -150,11 +149,7 @@ Par2Repairer::~Par2Repairer(void)
 void Par2Repairer::ApplyThreadCounts(const u32 _nthreads, const u32 _filethreads)
 {
   totalthreads = resolve_threads(_nthreads);
-  autofilethreads = (_filethreads == 0);
-
-  // No more files are read at once than there are threads to hash them with,
-  // and never none whatever the caller asked for
-  filethreads = resolve_file_threads(_filethreads, totalthreads, totalthreads);
+  filethreads = _filethreads;
 }
 
 // The hash table and window table are built from the packets loaded so far and
@@ -382,14 +377,7 @@ Result Par2Repairer::VerifyFiles(const std::string &basepath,
     return eLogicError;
   }
 
-  u64 maxfilesize = 0;
-  for (const Par2RepairerSourceFile *sf : sourcefiles)
-  {
-    if (sf && sf->GetDescriptionPacket())
-      maxfilesize = std::max(maxfilesize, sf->GetDescriptionPacket()->FileSize());
-  }
-
-  ResetScanBuffers(std::max(sourcefiles.size(), extrafiles.size()), 0, totaldatasize, maxfilesize);
+  ResetScanBuffers(std::max(sourcefiles.size(), extrafiles.size()));
 
   // Attempt to verify all of the source files
   if (!VerifySourceFiles(basepath, extrafiles) || IsCancelled())
@@ -587,6 +575,8 @@ Result Par2Repairer::RepairFiles(const size_t memorylimit, const std::string &ba
     if (verifyafter)
     {
       // Verify that all of the reconstructed target files are now correct
+      ResetScanBuffers(verifylist.size());
+
       if (!VerifyTargetFiles(basepath) && !IsCancelled())
       {
         // Delete all of the partly reconstructed files
@@ -1095,7 +1085,6 @@ void Par2Repairer::LoadPacketsFromFiles(const std::vector<std::string> &filename
   std::set<std::string> listed;
 
   u64 totalsize = 0;
-  u64 maxfilesize = 0;
 
   for (const std::string &filename : filenames)
   {
@@ -1106,9 +1095,7 @@ void Par2Repairer::LoadPacketsFromFiles(const std::vector<std::string> &filename
     std::unique_ptr<PacketFile> file(new PacketFile);
     file->filename = filename;
     file->diskfile = diskFileMap.Find(filename);
-    const u64 fsz = DiskFile::GetFileSize(filename);
-    totalsize += fsz;
-    maxfilesize = std::max(maxfilesize, fsz);
+    totalsize += DiskFile::GetFileSize(filename);
 
     files.push_back(std::move(file));
   }
@@ -1118,7 +1105,7 @@ void Par2Repairer::LoadPacketsFromFiles(const std::vector<std::string> &filename
 
   ProgressMeter<u64> progress(totalsize, phLoading, observer);
   TaskPool *pool = CheckingPool();
-  const u32 readers = FileThreads(files.size(), totalsize, maxfilesize);
+  const u32 readers = resolve_file_threads(filethreads, totalthreads, files.size(), totalthreads);
   const size_t budget = scanmemorylimit / readers;
 
   std::mutex adding;
@@ -2237,7 +2224,6 @@ bool Par2Repairer::VerifySourceFiles(const std::string &basepath, std::vector<st
   std::vector<Par2RepairerSourceFile*>::iterator sf = sourcefiles.begin();
 
   u64 mttotalsize = 0;
-  u64 maxfilesize = 0;
 
   while (sf != sourcefiles.end())
   {
@@ -2248,10 +2234,7 @@ bool Par2Repairer::VerifySourceFiles(const std::string &basepath, std::vector<st
       sortedfiles.push_back(sourcefile);
       // Total filesizes for mt-progress line
       sourcefile->SetDiskFileSize();
-      const u64 fsz = sourcefile->DiskFileSize();
-      mttotalsize += fsz;
-      if (fsz > maxfilesize)
-        maxfilesize = fsz;
+      mttotalsize += sourcefile->DiskFileSize();
      }
     else
     {
@@ -2276,26 +2259,11 @@ bool Par2Repairer::VerifySourceFiles(const std::string &basepath, std::vector<st
     ++sf;
   }
 
-  const u32 verify_filethreads = FileThreads(sortedfiles.size(), mttotalsize, maxfilesize);
   std::sort(sortedfiles.begin(), sortedfiles.end(), SortSourceFilesByFileName);
-  if (verify_filethreads > 1)
-  {
-    const u64 sort_threshold = std::max<u64>(blocksize, FILE_SORT_MIN_THRESHOLD);
-    std::stable_sort(sortedfiles.begin(), sortedfiles.end(),
-      [sort_threshold](Par2RepairerSourceFile *low, Par2RepairerSourceFile *high) {
-        const u64 ls = low->DiskFileSize();
-        const u64 hs = high->DiskFileSize();
-        const bool l_big = ls >= sort_threshold;
-        const bool h_big = hs >= sort_threshold;
-        if (l_big != h_big)
-          return l_big;
-        return l_big && (ls > hs);
-      });
-  }
   ProgressMeter<u64> progress(mttotalsize, phScanning, observer);
 
   // Start verifying the files
-  foreach_parallel(sortedfiles, verify_filethreads, [&](Par2RepairerSourceFile *sourcefile)
+  foreach_parallel(sortedfiles, ScanThreads(sortedfiles.size()), [&](Par2RepairerSourceFile *sourcefile)
   {
     if (IsCancelled())
       return;
@@ -2431,17 +2399,12 @@ bool Par2Repairer::VerifyExtraFiles(const std::vector<std::string> &extrafiles, 
   {
     // Total size of extra files for mt-progress line
     u64 mttotalextrasize = 0;
-    u64 maxextrasize = 0;
     for (size_t i=0; i<extrafiles.size(); ++i)
-    {
-      const u64 fsz = DiskFile::GetFileSize(extrafiles[i]);
-      mttotalextrasize += fsz;
-      maxextrasize = std::max(maxextrasize, fsz);
-    }
+      mttotalextrasize += DiskFile::GetFileSize(extrafiles[i]);
 
     ProgressMeter<u64> progress(mttotalextrasize, phScanning, observer);
 
-    foreach_parallel(extrafiles, FileThreads(extrafiles.size(), mttotalextrasize, maxextrasize), [&](const std::string &extrafile)
+    foreach_parallel(extrafiles, ScanThreads(extrafiles.size()), [&](const std::string &extrafile)
     {
       if (IsCancelled())
         return;
@@ -2776,7 +2739,8 @@ bool Par2Repairer::ScanDataFileAligned(DiskFile               *diskfile,   // [i
   std::vector<Hasher*>                  idle;
   std::mutex                            idlemutex;
 
-  for (u32 i = 0; i < blockpool->ThreadCount() + filethreads; ++i)
+  const u32 count = blockpool->ThreadCount() + ScanThreads(totalthreads);
+  for (u32 i = 0; i < count; ++i)
   {
     HasherConfig config;
 
@@ -4091,8 +4055,7 @@ Result Par2Repairer::SolveRegion(RepairRegion &region, Processor *offeredto)
 // take more than the memory limit between them, and never fewer than one each.
 // The buffers are given up before a repair allocates the ones it works
 // through, so the two never hold that memory at the same time.
-void Par2Repairer::ResetScanBuffers(const size_t filecount, const u64 filesize,
-                                    const u64 totalbytes, const u64 maxfilesize)
+void Par2Repairer::ResetScanBuffers(const size_t filecount, const u64 filesize)
 {
   // The blocks of a file are only checked where they are expected to be when
   // there are verification packets to check them against and more than one
@@ -4103,7 +4066,7 @@ void Par2Repairer::ResetScanBuffers(const size_t filecount, const u64 filesize,
     return;
   }
 
-  const u32 readers = FileThreads(filecount, totalbytes, maxfilesize);
+  const u32 readers = ScanThreads(filecount);
   const u32 workers = std::max(1u, totalthreads / readers);
 
   size_t affordable = std::max<size_t>(1, scanmemorylimit / (2 * readers) / (size_t)blocksize);
@@ -4641,24 +4604,18 @@ bool Par2Repairer::VerifyTargetFiles(const std::string &basepath)
   std::sort(verifylist.begin(), verifylist.end(), SortSourceFilesByFileName);
 
   u64 mttotalsize = 0;
-  u64 verifymaxfilesize = 0;
 
   for (size_t i=0; i<verifylist.size(); ++i)
   {
     if (verifylist[i])
-    {
-      const u64 fsz = VerifiesInPlace(verifylist[i])
-                      ? RewrittenBytes(verifylist[i], blocksize)
-                      : verifylist[i]->GetDescriptionPacket()->FileSize();
-      mttotalsize += fsz;
-      verifymaxfilesize = std::max(verifymaxfilesize, fsz);
-    }
+      mttotalsize += VerifiesInPlace(verifylist[i])
+                     ? RewrittenBytes(verifylist[i], blocksize)
+                     : verifylist[i]->GetDescriptionPacket()->FileSize();
   }
-  ResetScanBuffers(verifylist.size(), 0, mttotalsize, verifymaxfilesize);
   ProgressMeter<u64> progress(mttotalsize, phVerifyingRepair, observer);
 
   // Iterate through each file in the verification list
-  foreach_parallel(verifylist, FileThreads(verifylist.size(), mttotalsize, verifymaxfilesize), [&](Par2RepairerSourceFile *sourcefile)
+  foreach_parallel(verifylist, ScanThreads(verifylist.size()), [&](Par2RepairerSourceFile *sourcefile)
   {
     if (IsCancelled())
       return;
