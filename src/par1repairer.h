@@ -91,7 +91,7 @@ protected:
   // Verify that all of the reconstructed target files are now correct
   bool VerifyTargetFiles(void);
 
-  // Delete all of the partly reconstructed files
+  // Delete incomplete replacements and restore the damaged files
   bool DeleteIncompleteTargetFiles(void);
 
   // list the files needing verification
@@ -126,7 +126,7 @@ protected:
   u32                       missingfilecount;
 
   std::list<Par1RepairerSourceFile*> verifylist;
-  std::vector<DiskFile*>             backuplist;   // Those source files backups
+  std::map<DiskFile*, std::string>   backups;       // Numbered backup to original name
   std::list<std::string>             parlist;      // list of par files
 
   std::vector<DataBlock*>   inputblocks;             // Which DataBlocks will be read from disk

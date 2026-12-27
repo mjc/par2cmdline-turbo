@@ -55,7 +55,7 @@ Par1Repairer::Par1Repairer(std::ostream &sout, std::ostream &serr, const NoiseLe
 , damagedfilecount(0)
 , missingfilecount(0)
 , verifylist()
-, backuplist()
+, backups()
 , parlist()
 , inputblocks()
 , outputblocks()
@@ -188,7 +188,10 @@ Result Par1Repairer::Process(const size_t memorylimit,
 
       // Rename any damaged or missnamed target files.
       if (!RenameTargetFiles())
+      {
+        DeleteIncompleteTargetFiles();
         return eFileIOError;
+      }
 
       // Are we still missing any files
       if (completefilecount<sourcefiles.size())
@@ -258,6 +261,7 @@ Result Par1Repairer::Process(const size_t memorylimit,
       // Are all of the target files now complete?
       if (completefilecount<sourcefiles.size())
       {
+        DeleteIncompleteTargetFiles();
         serr << "Repair Failed." << std::endl;
         return eRepairFailed;
       }
@@ -1039,17 +1043,16 @@ bool Par1Repairer::RenameTargetFiles(void)
     {
       DiskFile *targetfile = sourcefile->GetTargetFile();
 
-      // Rename it
+      const std::string original = targetfile->FileName();
       diskfilemap.Remove(targetfile);
-
-      if (!targetfile->Rename())
-        return false;
-
-      backuplist.push_back(targetfile);
-
+      const bool renamed = targetfile->Rename();
       bool success = diskfilemap.Insert(targetfile);
       assert(success);
       (void)success;
+
+      if (!renamed)
+        return false;
+      backups.emplace(targetfile, original);
 
       // We no longer have a target file
       sourcefile->SetTargetExists(false);
@@ -1074,11 +1077,17 @@ bool Par1Repairer::RenameTargetFiles(void)
 
       // Rename it
       diskfilemap.Remove(targetfile);
-      if (!targetfile->Rename(sourcefile->FileName()))
-        return false;
+      const bool renamed = targetfile->Rename(sourcefile->FileName());
       bool success = diskfilemap.Insert(targetfile);
       assert(success);
       (void)success;
+
+      if (!renamed)
+        return false;
+
+      // A file set aside above may be a complete copy of this other file.
+      // Once moved into place it must neither be restored nor purged.
+      backups.erase(targetfile);
 
       // This file is now the target file
       sourcefile->SetTargetExists(true);
@@ -1387,7 +1396,7 @@ bool Par1Repairer::VerifyTargetFiles(void)
   return finalresult;
 }
 
-// Delete all of the partly reconstructed files
+// Delete incomplete replacements before putting back their originals.
 bool Par1Repairer::DeleteIncompleteTargetFiles(void)
 {
   std::list<Par1RepairerSourceFile*>::iterator sf = verifylist.begin();
@@ -1396,7 +1405,7 @@ bool Par1Repairer::DeleteIncompleteTargetFiles(void)
   while (sf != verifylist.end())
   {
     Par1RepairerSourceFile *sourcefile = *sf;
-    if (sourcefile->GetTargetExists())
+    if (sourcefile->GetTargetExists() && sourcefile->GetTargetFile() != sourcefile->GetCompleteFile())
     {
       DiskFile *targetfile = sourcefile->GetTargetFile();
 
@@ -1418,35 +1427,46 @@ bool Par1Repairer::DeleteIncompleteTargetFiles(void)
     ++sf;
   }
 
+  for (const auto &entry : backups)
+  {
+    DiskFile *backup = entry.first;
+    const std::string &original = entry.second;
+    if (diskfilemap.Find(original))
+      continue;
+
+    if (backup->IsOpen())
+      backup->Close();
+    diskfilemap.Remove(backup);
+    backup->RestoreBackup(original);
+    bool success = diskfilemap.Insert(backup);
+    assert(success);
+    (void)success;
+  }
+
   return true;
 }
 
 bool Par1Repairer::RemoveBackupFiles(void)
 {
-  std::vector<DiskFile*>::iterator bf = backuplist.begin();
-
-  if (noiselevel > nlSilent
-      && bf != backuplist.end())
+  if (noiselevel > nlSilent && !backups.empty())
   {
     sout << "\nPurge backup files." << std::endl;
   }
 
-  // Iterate through each file in the backuplist
-  while (bf != backuplist.end())
+  for (const auto &entry : backups)
   {
+    DiskFile *backup = entry.first;
     if (noiselevel > nlSilent)
     {
       std::string name;
       std::string path;
-      DiskFile::SplitFilename((*bf)->FileName(), path, name);
+      DiskFile::SplitFilename(backup->FileName(), path, name);
       sout << "Remove \"" << name << "\"." << std::endl;
     }
 
-    if ((*bf)->IsOpen())
-      (*bf)->Close();
-    (*bf)->Delete();
-
-    ++bf;
+    if (backup->IsOpen())
+      backup->Close();
+    backup->Delete();
   }
 
   return true;

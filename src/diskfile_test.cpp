@@ -405,6 +405,16 @@ int test2() {
       return 1;
     }
 
+    // Something else has taken the original name since the rename.
+    std::ofstream("input2.txt", std::ios::binary) << "new";
+    if (diskfile.RestoreBackup("input2.txt") || diskfile.FileName() != "input3.txt" ||
+        DiskFile::GetFileSize("input2.txt") != 3 ||
+        DiskFile::GetFileSize("input3.txt") != strlen(input2_contents)) {
+      std::cerr << "Restoring a backup changed an occupied name or lost the backup" << std::endl;
+      return 1;
+    }
+    remove("input2.txt");
+
     /*
     // read again
     if (!diskfile.Read(0, buffer, buffer_len - 1)) {

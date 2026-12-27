@@ -1471,6 +1471,37 @@ bool DiskFile::Rename(std::string _filename, std::string &reason)
   return MoveTo(_filename, reason);
 }
 
+bool DiskFile::RestoreBackup(std::string original)
+{
+#ifdef _WIN32
+  // MoveFileW already refuses to replace an existing destination.
+  return Rename(original);
+#else
+  assert(fd < 0);
+#ifdef HAVE_RENAMEAT2_NOREPLACE
+  if (::renameat2(AT_FDCWD, filename.c_str(), AT_FDCWD, original.c_str(), RENAME_NOREPLACE) == 0)
+  {
+    filename.swap(original);
+    return true;
+  }
+  if (errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP)
+#endif
+  {
+    // A check followed by rename could overwrite a file created in between.
+    // Claim the original name before removing the only copy of the backup.
+    if (::link(filename.c_str(), original.c_str()) == 0 && ::unlink(filename.c_str()) == 0)
+    {
+      filename.swap(original);
+      return true;
+    }
+  }
+
+  const int error = errno;
+  Failure(*this, ecFileRenameFailed, filename) << "Could not move " << filename << " back to " << original << ": " << strerror(error);
+  return false;
+#endif
+}
+
 DiskFileMap::DiskFileMap(void)
 {
 }

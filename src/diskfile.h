@@ -110,6 +110,9 @@ public:
   // it. A directory it could not create is still recorded.
   bool Rename(std::string filename, std::string &reason);
 
+  // Move a numbered backup back only if its original name is still free.
+  bool RestoreBackup(std::string original);
+
   // Delete the file
   bool Delete(void);
 

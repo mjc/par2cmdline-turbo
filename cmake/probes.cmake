@@ -63,6 +63,11 @@ if(NOT WIN32)
 #include <fcntl.h>
 int main() { return fallocate(-1, 0, 0, 0); }
 " HAVE_FALLOCATE)
+  check_cxx_source_compiles("
+#include <fcntl.h>
+#include <stdio.h>
+int main() { return renameat2(AT_FDCWD, \"a\", AT_FDCWD, \"b\", RENAME_NOREPLACE); }
+" HAVE_RENAMEAT2_NOREPLACE)
   cmake_pop_check_state()
 endif()
 
