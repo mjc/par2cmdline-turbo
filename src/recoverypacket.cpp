@@ -74,17 +74,28 @@ void RecoveryPacket::Create(DiskFile      *_diskfile,
   datablock.SetLength(_blocksize);
 }
 
+// Update the packet hash with recovery data
+void RecoveryPacket::UpdateHash(size_t size, const void *buffer)
+{
+  md5->Update(buffer, size);
+}
+
+// Write recovery data to the data block on disk
+bool RecoveryPacket::WriteBlockData(u64 position,
+                                    size_t size,
+                                    const void *buffer)
+{
+  size_t wrote;
+  return datablock.WriteData(position, size, buffer, wrote);
+}
+
 // Write data from the buffer to the data block on disk
 bool RecoveryPacket::WriteData(u64 position,
                                size_t size,
                                const void *buffer)
 {
-  // Update the packet hash
-  md5->Update(buffer, size);
-
-  // Write the data to the data block
-  size_t wrote;
-  return datablock.WriteData(position, size, buffer, wrote);
+  UpdateHash(size, buffer);
+  return WriteBlockData(position, size, buffer);
 }
 
 // Write the header of the packet to disk

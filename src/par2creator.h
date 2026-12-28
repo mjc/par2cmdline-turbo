@@ -180,7 +180,8 @@ protected:
   size_t chunksize;   // How much of each block will be processed at a
                       // time (due to memory constraints).
 
-  void *transferbuffer; // chunksize * NUM_TRANSFER_BUFFERS
+  void *transferbuffer; // chunksize * transferbuffercount
+  u32 transferbuffercount;
   void *outputbuffer; // chunksize
   std::vector<u16> factors; // A column of the RS matrix for each transfer buffer
   std::unique_ptr<Processor> processor; // Multiplies the input blocks by the RS matrix
@@ -236,6 +237,17 @@ bool ComputeRecoveryFileCount(std::string *error,
 			      u32 recoveryblockcount,
 			      u64 largestfilesize,
 			      u64 blocksize);
+
+// Work out the total size of the PAR2 files which hold this many recovery blocks,
+// when one copy of the critical packets comes to criticalpacketsize.
+bool ComputeRecoveryFilesSize(std::string *error,
+			      u64 *size,
+			      Scheme recoveryfilescheme,
+			      u32 recoveryfilecount,
+			      u32 recoveryblockcount,
+			      u64 largestfilesize,
+			      u64 blocksize,
+			      u64 criticalpacketsize);
 
 // Work out the block size which divides files of these sizes into blockcount
 // blocks, or as near to that as a multiple of 4 allows.

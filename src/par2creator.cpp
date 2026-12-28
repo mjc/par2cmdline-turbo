@@ -42,6 +42,7 @@ Par2SetCreator::Par2SetCreator(Backends backends)
 , blocksize(0)
 , chunksize(0)
 , transferbuffer(0)
+, transferbuffercount(NUM_TRANSFER_BUFFERS)
 , outputbuffer(0)
 
 , sourcefilecount(0)
@@ -659,118 +660,167 @@ public:
   u32 count;
 };
 
+// Decide which recovery blocks to place in each recovery file. After those comes
+// an extra file with no recovery blocks.
+static std::vector<FileAllocation> AllocateRecoveryBlocks(Scheme recoveryfilescheme,
+                                                          u32 recoveryfilecount,
+                                                          u32 recoveryblockcount,
+                                                          u32 firstrecoveryblock,
+                                                          u64 largestfilesize,
+                                                          u64 blocksize)
+{
+  std::vector<FileAllocation> fileallocations(recoveryfilecount+1);
+
+  // Decide how many recovery blocks to place in each file
+  u32 exponent = firstrecoveryblock;
+  if (recoveryfilecount > 0)
+  {
+    switch (recoveryfilescheme)
+    {
+    case scUnknown:
+      {
+        assert(false);
+      }
+      break;
+    case scUniform:
+      {
+        // Files will have roughly the same number of recovery blocks each.
+
+        u32 base      = recoveryblockcount / recoveryfilecount;
+        u32 remainder = recoveryblockcount % recoveryfilecount;
+
+        for (u32 filenumber=0; filenumber<recoveryfilecount; filenumber++)
+        {
+          fileallocations[filenumber].exponent = exponent;
+          fileallocations[filenumber].count = (filenumber<remainder) ? base+1 : base;
+          exponent += fileallocations[filenumber].count;
+        }
+      }
+      break;
+
+    case scVariable:
+      {
+        // Files will have recovery blocks allocated in an exponential fashion.
+
+        // Work out how many blocks to place in the smallest file
+        u32 lowblockcount = 1;
+        u32 maxrecoveryblocks = (1 << recoveryfilecount) - 1;
+        while (maxrecoveryblocks < recoveryblockcount)
+        {
+          lowblockcount <<= 1;
+          maxrecoveryblocks <<= 1;
+        }
+
+        // Allocate the blocks.
+        u32 blocks = recoveryblockcount;
+        for (u32 filenumber=0; filenumber<recoveryfilecount; filenumber++)
+        {
+          u32 number = std::min(lowblockcount, blocks);
+          fileallocations[filenumber].exponent = exponent;
+          fileallocations[filenumber].count = number;
+          exponent += number;
+          blocks -= number;
+          lowblockcount <<= 1;
+        }
+      }
+      break;
+
+    case scLimited:
+      {
+        // Files will be allocated in an exponential fashion but the
+        // Maximum file size will be limited.
+
+        u32 largest = (u32)((largestfilesize + blocksize-1) / blocksize);
+        u32 filenumber = recoveryfilecount;
+        u32 blocks = recoveryblockcount;
+
+        exponent = firstrecoveryblock + recoveryblockcount;
+
+        // Allocate uniformly at the top
+        while (blocks >= 2*largest && filenumber > 0)
+        {
+          filenumber--;
+          exponent -= largest;
+          blocks -= largest;
+
+          fileallocations[filenumber].exponent = exponent;
+          fileallocations[filenumber].count = largest;
+        }
+        assert(blocks > 0 && filenumber > 0);
+
+        exponent = firstrecoveryblock;
+        u32 count = 1;
+        u32 files = filenumber;
+
+        // Allocate exponentially at the bottom
+        for (filenumber=0; filenumber<files; filenumber++)
+        {
+          u32 number = std::min(count, blocks);
+          fileallocations[filenumber].exponent = exponent;
+          fileallocations[filenumber].count = number;
+
+          exponent += number;
+          blocks -= number;
+          count <<= 1;
+        }
+      }
+      break;
+    }
+  }
+
+  // There will be an extra file with no recovery blocks.
+  fileallocations[recoveryfilecount].exponent = exponent;
+  fileallocations[recoveryfilecount].count = 0;
+
+  return fileallocations;
+}
+
+// How many copies of each critical packet go in a file with this many recovery blocks
+static u32 CriticalPacketCopies(u32 recoveryblockcount)
+{
+  u32 copies = 1;
+  while (recoveryblockcount >>= 1)
+    copies++;
+  return copies;
+}
+
+bool ComputeRecoveryFilesSize(std::string *error,
+                              u64 *size,
+                              Scheme recoveryfilescheme,
+                              u32 recoveryfilecount,
+                              u32 recoveryblockcount,
+                              u64 largestfilesize,
+                              u64 blocksize,
+                              u64 criticalpacketsize)
+{
+  if (!ComputeRecoveryFileCount(error, &recoveryfilecount, recoveryfilescheme, recoveryblockcount, largestfilesize, blocksize))
+    return false;
+
+  // Each file has one creator packet, whatever else is in it
+  CreatorPacket creatorpacket;
+  creatorpacket.Create(MD5Hash(), *NewMD5Stream(Backends()));
+
+  *size = recoveryblockcount * (sizeof(RECOVERYBLOCKPACKET) + blocksize);
+  for (const FileAllocation &file : AllocateRecoveryBlocks(recoveryfilescheme, recoveryfilecount, recoveryblockcount, 0, largestfilesize, blocksize))
+    *size += CriticalPacketCopies(file.count) * criticalpacketsize + creatorpacket.PacketLength();
+
+  return true;
+}
+
 // Create all of the output files and allocate all packets to appropriate file offsets.
 bool Par2SetCreator::InitialiseOutputFiles(void)
 {
   // Allocate the recovery packets
   recoverypackets.resize(recoveryblockcount);
 
-  // Choose filenames and decide which recovery blocks to place in each file
-  std::vector<FileAllocation> fileallocations;
-  fileallocations.resize(recoveryfilecount+1); // One extra file with no recovery blocks
+  // Decide which recovery blocks to place in each file, and choose filenames
+  std::vector<FileAllocation> fileallocations = AllocateRecoveryBlocks(recoveryfilescheme,
+                                                                       recoveryfilecount,
+                                                                       recoveryblockcount,
+                                                                       firstrecoveryblock,
+                                                                       largestfilesize,
+                                                                       blocksize);
   {
-    // Decide how many recovery blocks to place in each file
-    u32 exponent = firstrecoveryblock;
-    if (recoveryfilecount > 0)
-    {
-      switch (recoveryfilescheme)
-      {
-      case scUnknown:
-        {
-          assert(false);
-          return false;
-        }
-        break;
-      case scUniform:
-        {
-          // Files will have roughly the same number of recovery blocks each.
-
-          u32 base      = recoveryblockcount / recoveryfilecount;
-          u32 remainder = recoveryblockcount % recoveryfilecount;
-
-          for (u32 filenumber=0; filenumber<recoveryfilecount; filenumber++)
-          {
-            fileallocations[filenumber].exponent = exponent;
-            fileallocations[filenumber].count = (filenumber<remainder) ? base+1 : base;
-            exponent += fileallocations[filenumber].count;
-          }
-        }
-        break;
-
-      case scVariable:
-        {
-          // Files will have recovery blocks allocated in an exponential fashion.
-
-          // Work out how many blocks to place in the smallest file
-          u32 lowblockcount = 1;
-          u32 maxrecoveryblocks = (1 << recoveryfilecount) - 1;
-          while (maxrecoveryblocks < recoveryblockcount)
-          {
-            lowblockcount <<= 1;
-            maxrecoveryblocks <<= 1;
-          }
-
-          // Allocate the blocks.
-          u32 blocks = recoveryblockcount;
-          for (u32 filenumber=0; filenumber<recoveryfilecount; filenumber++)
-          {
-            u32 number = std::min(lowblockcount, blocks);
-            fileallocations[filenumber].exponent = exponent;
-            fileallocations[filenumber].count = number;
-            exponent += number;
-            blocks -= number;
-            lowblockcount <<= 1;
-          }
-        }
-        break;
-
-      case scLimited:
-        {
-          // Files will be allocated in an exponential fashion but the
-          // Maximum file size will be limited.
-
-          u32 largest = (u32)((largestfilesize + blocksize-1) / blocksize);
-          u32 filenumber = recoveryfilecount;
-          u32 blocks = recoveryblockcount;
-
-          exponent = firstrecoveryblock + recoveryblockcount;
-
-          // Allocate uniformly at the top
-          while (blocks >= 2*largest && filenumber > 0)
-          {
-            filenumber--;
-            exponent -= largest;
-            blocks -= largest;
-
-            fileallocations[filenumber].exponent = exponent;
-            fileallocations[filenumber].count = largest;
-          }
-          assert(blocks > 0 && filenumber > 0);
-
-          exponent = firstrecoveryblock;
-          u32 count = 1;
-          u32 files = filenumber;
-
-          // Allocate exponentially at the bottom
-          for (filenumber=0; filenumber<files; filenumber++)
-          {
-            u32 number = std::min(count, blocks);
-            fileallocations[filenumber].exponent = exponent;
-            fileallocations[filenumber].count = number;
-
-            exponent += number;
-            blocks -= number;
-            count <<= 1;
-          }
-        }
-        break;
-      }
-    }
-
-     // There will be an extra file with no recovery blocks.
-    fileallocations[recoveryfilecount].exponent = exponent;
-    fileallocations[recoveryfilecount].count = 0;
-
     // Determine digit widths for recovery filenames
     u32 digitsLow = 1, digitsCount = 1;
     {
@@ -868,12 +918,7 @@ bool Par2SetCreator::InitialiseOutputFiles(void)
         }
         else
         {
-          // How many copies of each critical packet
-          u32 copies = 0;
-          for (u32 t=count; t>0; t>>=1)
-          {
-            copies++;
-          }
+          const u32 copies = CriticalPacketCopies(count);
 
           // Get ready to iterate through the critical packets
           u64 packetCount = 0;
@@ -951,7 +996,19 @@ void Par2SetCreator::DeleteIncompleteRecoveryFiles(void)
 // Allocate memory buffers for reading and writing data to disk.
 bool Par2SetCreator::AllocateBuffers(void)
 {
-  transferbuffer = AllocateBytes(chunksize * NUM_TRANSFER_BUFFERS);
+  // Size the transfer ring for sequential read-ahead prefetch on large chunks
+  // (>= 2 MiB): at least 3 slots (4 preferred) are needed so the reader thread
+  // can prefetch ahead without blocking the just-submitted processor input.
+  transferbuffercount = NUM_TRANSFER_BUFFERS;
+  if (chunksize >= 2 * 1024 * 1024 && totalthreads >= 2)
+  {
+    if (memorylimit == 0 || (u64)chunksize * 4 <= memorylimit)
+      transferbuffercount = 4;
+    else if ((u64)chunksize * 3 <= memorylimit)
+      transferbuffercount = 3;
+  }
+
+  transferbuffer = AllocateBytes(chunksize * transferbuffercount);
   outputbuffer = AllocateBytes(chunksize);
 
   if (transferbuffer == NULL || outputbuffer == NULL)
@@ -1007,6 +1064,141 @@ bool Par2SetCreator::ComputeRSMatrix(void)
   return true;
 }
 
+namespace
+{
+
+// Overlaps sequential source DataBlock reads across the NUM_TRANSFER_BUFFERS
+// ring with downstream hashing and RS processing.
+struct SequentialBlockPrefetch
+{
+  std::mutex mtx;
+  std::condition_variable cv;
+  u32 loaded = 0;
+  u32 retired = 0;
+  bool read_ok = true;
+  bool stop = false;
+  DiskFile *failed_open_file = NULL;
+  std::thread reader;
+
+  ~SequentialBlockPrefetch(void)
+  {
+    stop_and_join();
+  }
+
+  void start(std::vector<DataBlock> &blocks, u32 ring_size, u64 blockoffset, size_t blocklength,
+             void *transferbuffer, size_t chunksize, const std::atomic<bool> *cancelled)
+  {
+    const u32 blockcount = (u32)blocks.size();
+    reader = std::thread([this, &blocks, blockcount, ring_size, blockoffset, blocklength,
+                          transferbuffer, chunksize, cancelled]() {
+      DiskFile *reader_lastopenfile = NULL;
+      for (u32 rb = 0; rb < blockcount; ++rb)
+      {
+        {
+          std::unique_lock<std::mutex> lk(mtx);
+          cv.wait(lk, [&]() { return stop || (rb - retired < ring_size); });
+          if (stop)
+            break;
+        }
+
+        if (cancelled && cancelled->load(std::memory_order_relaxed))
+        {
+          if (reader_lastopenfile != NULL)
+          {
+            reader_lastopenfile->Close();
+            reader_lastopenfile = NULL;
+          }
+          {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+          }
+          cv.notify_all();
+          return;
+        }
+
+        DataBlock *sb = &blocks[rb];
+        if (reader_lastopenfile != sb->GetDiskFile())
+        {
+          if (reader_lastopenfile != NULL)
+            reader_lastopenfile->Close();
+          reader_lastopenfile = sb->GetDiskFile();
+          if (!reader_lastopenfile->Open())
+          {
+            DiskFile *bad = reader_lastopenfile;
+            reader_lastopenfile = NULL;
+            {
+              std::lock_guard<std::mutex> lk(mtx);
+              failed_open_file = bad;
+              read_ok = false;
+            }
+            cv.notify_all();
+            return;
+          }
+        }
+
+        const u32 slot = rb % ring_size;
+        void *dst = (u8*)transferbuffer + chunksize * slot;
+        if (!sb->ReadData(blockoffset, blocklength, dst))
+        {
+          if (reader_lastopenfile != NULL)
+          {
+            reader_lastopenfile->Close();
+            reader_lastopenfile = NULL;
+          }
+          {
+            std::lock_guard<std::mutex> lk(mtx);
+            read_ok = false;
+          }
+          cv.notify_all();
+          return;
+        }
+
+        {
+          std::lock_guard<std::mutex> lk(mtx);
+          loaded = rb + 1;
+        }
+        cv.notify_all();
+      }
+      if (reader_lastopenfile != NULL)
+        reader_lastopenfile->Close();
+    });
+  }
+
+  bool wait_ready(u32 idx)
+  {
+    std::unique_lock<std::mutex> lk(mtx);
+    cv.wait(lk, [&]() { return stop || !read_ok || loaded > idx; });
+    return !stop && read_ok && loaded > idx;
+  }
+
+  void mark_retired(u32 count)
+  {
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      retired = count;
+    }
+    cv.notify_one();
+  }
+
+  void request_stop(void)
+  {
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      stop = true;
+    }
+    cv.notify_all();
+  }
+
+  void stop_and_join(void)
+  {
+    request_stop();
+    if (reader.joinable())
+      reader.join();
+  }
+};
+
+} // namespace
+
 // Read source data, process it through the RS matrix and write it to disk.
 bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMeter<u64> &progress)
 {
@@ -1030,11 +1222,12 @@ bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMe
   // The matrix column for one input block, unused when the processor has its
   // own. There is one for each transfer buffer, so that a column lasts as long
   // as the block it belongs to.
-  factors.resize(ownfactors ? 0 : (size_t)recoveryblockcount * NUM_TRANSFER_BUFFERS);
+  const u32 ring_size = transferbuffercount;
+  factors.resize(ownfactors ? 0 : (size_t)recoveryblockcount * ring_size);
 
   // Every buffer starts free
-  std::future<void> bufferfree[NUM_TRANSFER_BUFFERS];
-  for (u32 buffer=0; buffer<NUM_TRANSFER_BUFFERS; buffer++)
+  std::vector<std::future<void> > bufferfree(ring_size);
+  for (u32 buffer=0; buffer<ring_size; buffer++)
   {
     std::promise<void> free;
     free.set_value();
@@ -1054,6 +1247,20 @@ bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMe
   DiskFile *lastopenfile = NULL;
   bool failed = false;
 
+  // Overlap large sequential source-block reads with hashing and RS processing
+  // across the transfer ring (requires >= 3 slots so retirement never blocks
+  // the just-submitted processor input).
+  const bool use_input_prefetch = (ring_size >= 3) &&
+                                  (blocklength >= 2 * 1024 * 1024) &&
+                                  (sourceblockcount >= 4) &&
+                                  (totalthreads >= 2);
+  SequentialBlockPrefetch in_prefetch;
+  if (use_input_prefetch)
+  {
+    in_prefetch.start(sourceblocks, ring_size, blockoffset, blocklength,
+                      transferbuffer, chunksize, &cancelled);
+  }
+
   // For each input block
   for ((sourceblock=sourceblocks.begin()),(inputblock=0);
        sourceblock != sourceblocks.end();
@@ -1062,34 +1269,50 @@ bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMe
     if (IsCancelled())
       break;
 
-    // Are we reading from a new file?
-    if (lastopenfile != (*sourceblock).GetDiskFile())
+    void *inputbuffer = NULL;
+    if (use_input_prefetch)
     {
-      // Close the last file
-      if (lastopenfile != NULL)
+      if (!in_prefetch.wait_ready(inputblock))
       {
-        lastopenfile->Close();
-      }
-
-      // Open the new file
-      lastopenfile = (*sourceblock).GetDiskFile();
-      if (!lastopenfile->Open())
-      {
-        errorlog.RecordIfNone(ecFileOpenFailed, "Could not reopen the source file", lastopenfile->FileName());
+        if (in_prefetch.failed_open_file != NULL)
+          errorlog.RecordIfNone(ecFileOpenFailed, "Could not reopen the source file", in_prefetch.failed_open_file->FileName());
         failed = true;
         break;
       }
+      bufferindex = inputblock % ring_size;
+      inputbuffer = &((u8*)transferbuffer)[chunksize * bufferindex];
     }
-
-    // Wait for the next input buffer to come free
-    void *inputbuffer = &((u8*)transferbuffer)[chunksize * bufferindex];
-    bufferfree[bufferindex].get();
-
-    // Read data from the current input block
-    if (!sourceblock->ReadData(blockoffset, blocklength, inputbuffer))
+    else
     {
-      failed = true;
-      break;
+      // Are we reading from a new file?
+      if (lastopenfile != (*sourceblock).GetDiskFile())
+      {
+        // Close the last file
+        if (lastopenfile != NULL)
+        {
+          lastopenfile->Close();
+        }
+
+        // Open the new file
+        lastopenfile = (*sourceblock).GetDiskFile();
+        if (!lastopenfile->Open())
+        {
+          errorlog.RecordIfNone(ecFileOpenFailed, "Could not reopen the source file", lastopenfile->FileName());
+          failed = true;
+          break;
+        }
+      }
+
+      // Wait for the next input buffer to come free
+      inputbuffer = &((u8*)transferbuffer)[chunksize * bufferindex];
+      bufferfree[bufferindex].get();
+
+      // Read data from the current input block
+      if (!sourceblock->ReadData(blockoffset, blocklength, inputbuffer))
+      {
+        failed = true;
+        break;
+      }
     }
 
     if (deferhashcomputation)
@@ -1111,7 +1334,21 @@ bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMe
 
     processor->WaitForAdd();
     bufferfree[bufferindex] = processor->AddInput(inputbuffer, blocklength, inputblock, column);
-    bufferindex = (bufferindex + 1) % NUM_TRANSFER_BUFFERS;
+
+    if (use_input_prefetch)
+    {
+      if (inputblock >= (u32)(ring_size - 2))
+      {
+        const u32 retire_blk = inputblock - (u32)(ring_size - 2);
+        const u32 retire_slot = retire_blk % ring_size;
+        bufferfree[retire_slot].get();
+        in_prefetch.mark_retired(retire_blk + 1);
+      }
+    }
+    else
+    {
+      bufferindex = (bufferindex + 1) % ring_size;
+    }
 
     progress.Add(blocklength);
 
@@ -1123,7 +1360,13 @@ bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMe
     }
   }
 
+  if (use_input_prefetch)
+    in_prefetch.request_stop();
+
   processor->EndInput();
+
+  if (use_input_prefetch)
+    in_prefetch.stop_and_join();
 
   // Close the last file
   if (lastopenfile != NULL)
@@ -1138,27 +1381,126 @@ bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMe
   for (std::future<void> &processed : bufferfree)
     ThrowIfFailed(processed);
 
-  // For each output block
-  for (u32 outputblock=0; outputblock<recoveryblockcount;outputblock++)
+  // After EndInput(), transferbuffer is idle and can double-buffer recovery
+  // output when PeekOutput returns NULL, overlapping GetOutput + UpdateHash
+  // with disk writes on a background thread.
+  const bool use_overlapped_out = (ring_size >= 2) &&
+                                  (recoveryblockcount >= 2) &&
+                                  (totalthreads >= 2) &&
+                                  (blocklength >= 256 * 1024);
+  if (use_overlapped_out)
   {
-    if (IsCancelled())
-      return false;
+    const u32 half_batch = (ring_size / 2) > 0 ? (ring_size / 2) : 1;
+    std::vector<const void*> writebufs(half_batch, NULL);
 
-    // Take the accumulated output block from the processor
-    const void *outbuf = processor->PeekOutput(outputblock);
-    if (outbuf == NULL)
+    std::thread writer_th;
+    struct WriterJoinGuard
     {
-      if (!processor->GetOutput(outputblock, outputbuffer))
+      std::thread &th;
+      ~WriterJoinGuard()
       {
-        errorlog.Record(ecProcessorFailed, "The processor could not return the recovery data");
-        return false;
+        if (th.joinable())
+          th.join();
       }
-      outbuf = outputbuffer;
+    } writer_guard{writer_th};
+    bool writer_ok = true;
+
+    for (u32 start = 0; start < recoveryblockcount; start += half_batch)
+    {
+      if (IsCancelled())
+        return false;
+
+      const u32 cnt = std::min<u32>(half_batch, recoveryblockcount - start);
+      const u32 buf_group = (start / half_batch) & 1;
+      const u32 slot_base = buf_group * half_batch;
+
+      for (u32 i = 0; i < cnt; ++i)
+      {
+        if (IsCancelled())
+          return false;
+
+        const u32 outputblock = start + i;
+        const void *outbuf = processor->PeekOutput(outputblock);
+        if (outbuf == NULL)
+        {
+          void *slot = &((u8*)transferbuffer)[chunksize * (slot_base + i)];
+          if (!processor->GetOutput(outputblock, slot))
+          {
+            errorlog.Record(ecProcessorFailed, "The processor could not return the recovery data");
+            return false;
+          }
+          outbuf = slot;
+        }
+        writebufs[i] = outbuf;
+      }
+
+      for (u32 i = 0; i < cnt; ++i)
+      {
+        if (IsCancelled())
+          return false;
+
+        recoverypackets[start + i].UpdateHash(blocklength, writebufs[i]);
+      }
+
+      if (writer_th.joinable())
+      {
+        writer_th.join();
+        if (!writer_ok)
+          return false;
+      }
+
+      if (IsCancelled())
+        return false;
+
+      std::vector<const void*> batch_bufs = writebufs;
+      writer_th = std::thread([this, &writer_ok, start, cnt, blockoffset, blocklength, batch_bufs]() {
+        for (u32 i = 0; i < cnt; ++i)
+        {
+          if (IsCancelled())
+          {
+            writer_ok = false;
+            return;
+          }
+          if (!recoverypackets[start + i].WriteBlockData(blockoffset, blocklength, batch_bufs[i]))
+          {
+            writer_ok = false;
+            return;
+          }
+        }
+      });
     }
 
-    // Write the data to the recovery packet
-    if (!recoverypackets[outputblock].WriteData(blockoffset, blocklength, outbuf))
-      return false;
+    if (writer_th.joinable())
+    {
+      writer_th.join();
+      if (!writer_ok)
+        return false;
+    }
+  }
+  else
+  {
+    // For each output block
+    for (u32 outputblock=0; outputblock<recoveryblockcount;outputblock++)
+    {
+      if (IsCancelled())
+        return false;
+
+      // Take the accumulated output block from the processor
+      const void *outbuf = processor->PeekOutput(outputblock);
+      if (outbuf == NULL)
+      {
+        if (!processor->GetOutput(outputblock, outputbuffer))
+        {
+          errorlog.Record(ecProcessorFailed, "The processor could not return the recovery data");
+          return false;
+        }
+        outbuf = outputbuffer;
+      }
+
+      // Write the data to the recovery packet
+      if (!recoverypackets[outputblock].WriteData(blockoffset, blocklength, outbuf))
+        return false;
+    }
   }
 
   return true;
