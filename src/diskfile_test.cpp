@@ -22,11 +22,13 @@
 #include <iterator>
 #include <memory>
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utime.h>
 #endif
 
 #include "libpar2internal.h"
+#include <par2/libpar2.h>
 
 using namespace par2;
 
@@ -1042,6 +1044,95 @@ int test10() {
   return ok ? 0 : 1;
 }
 
+// POSIX DiskFile::Open must reject directories.
+int test11() {
+#ifndef _WIN32
+  const std::string base = "test11_dir";
+  const std::string sub = base + "/sub";
+  const std::string foo = base + "/foo";
+  const std::string foo1 = base + "/foo.1";
+  const std::string important = foo + "/important.txt";
+  const std::string set_path = base + "/set.par2";
+  const std::string vol_path = base + "/set.vol0+8.par2";
+  const std::string out_path = base + "/out.par2";
+  const std::string out_vol = base + "/out.vol0+1.par2";
+
+  auto cleanup = [&]() {
+    remove(important.c_str());
+    remove((foo1 + "/important.txt").c_str());
+    rmdir(foo1.c_str());
+    remove(foo.c_str());
+    rmdir(foo.c_str());
+    rmdir(sub.c_str());
+    remove(set_path.c_str());
+    remove(vol_path.c_str());
+    remove(out_path.c_str());
+    remove(out_vol.c_str());
+    rmdir(base.c_str());
+  };
+  auto fail = [&](const char *message) {
+    std::cout << message << std::endl;
+    cleanup();
+    return 1;
+  };
+
+  cleanup();
+  if (mkdir(base.c_str(), 0755) != 0 || mkdir(sub.c_str(), 0755) != 0)
+    return fail("test11: failed to create test directories");
+
+  // Direct Open on a directory must fail.
+  {
+    DiskFile df(0);
+    if (df.Open(sub) || df.IsOpen() || df.Exists()) {
+      if (df.IsOpen())
+        df.Close();
+      return fail("DiskFile::Open succeeded on a directory");
+    }
+  }
+
+  // Par2Creator must reject a directory source.
+  {
+    Par2Creator creator(base);
+    creator.SetSourceFiles({sub});
+    creator.SetBlockSize(512);
+    creator.SetRecoveryBlockCount(1);
+    creator.SetRecoveryFileScheme(scUniform, 1);
+    if (creator.Create(out_path) == eSuccess)
+      return fail("Par2Creator::Create succeeded for a directory source");
+  }
+
+  // Par2Verifier::Repair must leave directory foo/ intact.
+  std::string pattern(4096, 'x');
+  for (size_t i = 0; i < pattern.size(); ++i)
+    pattern[i] = static_cast<char>((i * 37u + 11u) & 0xffu);
+  std::ofstream(foo.c_str(), std::ofstream::binary) << pattern;
+
+  Par2Creator creator(base);
+  creator.SetSourceFiles({foo});
+  creator.SetBlockSize(512);
+  creator.SetRecoveryBlockCount(8);
+  creator.SetRecoveryFileScheme(scUniform, 1);
+  if (creator.Create(set_path) != eSuccess)
+    return fail("test11: failed to create recovery set");
+
+  if (remove(foo.c_str()) != 0 || mkdir(foo.c_str(), 0755) != 0)
+    return fail("test11: failed to replace foo with directory");
+  std::ofstream(important.c_str(), std::ofstream::binary) << "keep";
+
+  Par2Verifier verifier(base);
+  const Result add_rc = verifier.AddPar2File(set_path, true);
+  const Result verify_rc = (add_rc == eSuccess) ? verifier.Verify() : add_rc;
+  const Result repair_rc = (verify_rc == eRepairPossible) ? verifier.Repair(true) : verify_rc;
+
+  if (repair_rc == eSuccess || !DiskFile::DirectoryExists(foo) ||
+      DiskFile::DirectoryExists(foo1) || !DiskFile::FileExists(important))
+    return fail("Repair did not leave directory foo/ intact");
+
+  cleanup();
+#endif
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -1081,6 +1172,10 @@ int main() {
   }
   if (test10()) {
     std::cerr << "FAILED: test10" << std::endl;
+    return 1;
+  }
+  if (test11()) {
+    std::cerr << "FAILED: test11" << std::endl;
     return 1;
   }
 
