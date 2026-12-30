@@ -103,6 +103,51 @@ int test5() {
 }
 
 // ComputeRecoveryBlockCount
+// u32 overflow on firstblock + *recoveryblockcount must not bypass the 65536 cap.
+int test5_firstblock_overflow() {
+  int failed = 0;
+  std::ostringstream sink;
+
+  u32 recoveryblockcount = 32;
+  bool success = CommandLine::ComputeRecoveryBlockCount(sink,
+							&recoveryblockcount,
+							100,
+							4,
+							0xFFFFFFF0u,
+							scVariable,
+							0,
+							true,
+							0,
+							0,
+							40,
+							0);
+  if (success) {
+    std::cerr << "ComputeRecoveryBlockCount should reject firstblock=0xFFFFFFF0 + count=32 (u32 overflow)" << std::endl;
+    failed = 1;
+  }
+
+  recoveryblockcount = 1;
+  success = CommandLine::ComputeRecoveryBlockCount(sink,
+							&recoveryblockcount,
+							100,
+							4,
+							0xFFFFFFFFu,
+							scVariable,
+							0,
+							true,
+							0,
+							0,
+							40,
+							0);
+  if (success) {
+    std::cerr << "ComputeRecoveryBlockCount should reject firstblock=0xFFFFFFFF + count=1 (u32 overflow)" << std::endl;
+    failed = 1;
+  }
+
+  return failed;
+}
+
+// ComputeRecoveryBlockCount
 // redundancy > 0
 int test6() {
   u32 recoveryblockcount = 0;
@@ -2138,64 +2183,32 @@ int test18() {
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
 
+  int failed = 0;
+  auto run = [&](const char *name, int (*fn)()) {
+    if (fn()) {
+      std::cerr << "FAILED: " << name << std::endl;
+      failed = 1;
+    }
+  };
 
-  if (test5()) {
-    std::cerr << "FAILED: test5" << std::endl;
-    return 1;
-  }
-  if (test6()) {
-    std::cerr << "FAILED: test6" << std::endl;
-    return 1;
-  }
-  if (test7()) {
-    std::cerr << "FAILED: test7" << std::endl;
-    return 1;
-  }
-  if (test8()) {
-    std::cerr << "FAILED: test8" << std::endl;
-    return 1;
-  }
+  run("test5", test5);
+  run("test5_firstblock_overflow", test5_firstblock_overflow);
+  run("test6", test6);
+  run("test7", test7);
+  run("test8", test8);
+  run("test9", test9);
+  run("test10", test10);
+  run("test11", test11);
+  run("test12", test12);
+  run("test13", test13);
+  run("test14", test14);
+  run("test15", test15);
+  run("test16", test16);
+  run("test17", test17);
+  run("test18", test18);
 
-  if (test9()) {
-    std::cerr << "FAILED: test9" << std::endl;
+  if (failed)
     return 1;
-  }
-  if (test10()) {
-    std::cerr << "FAILED: test10" << std::endl;
-    return 1;
-  }
-  if (test11()) {
-    std::cerr << "FAILED: test11" << std::endl;
-    return 1;
-  }
-  if (test12()) {
-    std::cerr << "FAILED: test12" << std::endl;
-    return 1;
-  }
-  if (test13()) {
-    std::cerr << "FAILED: test13" << std::endl;
-    return 1;
-  }
-  if (test14()) {
-    std::cerr << "FAILED: test14" << std::endl;
-    return 1;
-  }
-  if (test15()) {
-    std::cerr << "FAILED: test15" << std::endl;
-    return 1;
-  }
-  if (test16()) {
-    std::cerr << "FAILED: test16" << std::endl;
-    return 1;
-  }
-  if (test17()) {
-    std::cerr << "FAILED: test17" << std::endl;
-    return 1;
-  }
-  if (test18()) {
-    std::cerr << "FAILED: test18" << std::endl;
-    return 1;
-  }
 
   std::cout << "SUCCESS: commandline_test complete." << std::endl;
 

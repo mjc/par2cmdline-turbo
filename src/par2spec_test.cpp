@@ -38,6 +38,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1976,6 +1977,499 @@ bool TestCrc32Differential()
   return true;
 }
 
+struct WarningCapture : public Par2Observer
+{
+  std::vector<Par2Warning> warnings;
+
+  void OnWarning(const Par2Warning &warning) override
+  {
+    warnings.push_back(warning);
+  }
+};
+
+bool HasDotDotWarning(const std::vector<Par2Warning> &warnings)
+{
+  for (const Par2Warning &w : warnings)
+  {
+    if (w.message.find("..") != std::string::npos)
+      return true;
+  }
+  return false;
+}
+
+bool HasBareDotDotSegment(const std::string &path)
+{
+  size_t start = 0;
+  while (start <= path.size())
+  {
+    size_t end = start;
+    while (end < path.size() && path[end] != '/' && path[end] != '\\')
+      ++end;
+    if (path.substr(start, end - start) == "..")
+      return true;
+    if (end == path.size())
+      break;
+    start = end + 1;
+  }
+  return false;
+}
+
+bool FillPacketHeader(const std::vector<u8> &raw, PACKET_HEADER &header)
+{
+  if (raw.size() < sizeof(PACKET_HEADER))
+    return false;
+  std::memcpy(&header, raw.data(), sizeof(PACKET_HEADER));
+  return true;
+}
+
+std::vector<u8> BuildRecoveryPacket(const Digest &setid, u32 exponent, const std::vector<u8> &data)
+{
+  std::vector<u8> body;
+  AppendLe32(body, exponent);
+  AppendVec(body, data);
+  return BuildRawPacket(kTypeRecvSlic, setid, body);
+}
+
+std::vector<u8> BuildRawFileDescPacket(const Digest &setid, const Digest &fileid,
+                                       const Digest &hashfull, const Digest &hash16k,
+                                       u64 filelen, const std::vector<u8> &name_bytes)
+{
+  std::vector<u8> body;
+  AppendBytes(body, fileid.data(), 16);
+  AppendBytes(body, hashfull.data(), 16);
+  AppendBytes(body, hash16k.data(), 16);
+  AppendLe64(body, filelen);
+  AppendVec(body, name_bytes);
+  return BuildRawPacket(kTypeFileDesc, setid, body);
+}
+
+std::vector<u8> BuildRawUnicodeNamePacket(const Digest &setid, const Digest &fileid,
+                                          const std::vector<u8> &name_bytes)
+{
+  std::vector<u8> body;
+  AppendBytes(body, fileid.data(), 16);
+  AppendVec(body, name_bytes);
+  return BuildRawPacket(kTypeUniFileN, setid, body);
+}
+
+// 10. Recovery Slice exponent >= 65536 must be rejected cleanly end-to-end.
+bool TestRecoveryExponentOutOfRange()
+{
+  const std::string src = "spec_exp_src.bin";
+  const std::string par = "spec_exp_oob.par2";
+  const std::vector<u8> orig = MakeBytes(8, 1101);
+  std::vector<u8> damaged = orig;
+  damaged[0] ^= 0xFFu;
+
+  std::vector<std::string> cleanup = {src, par};
+  if (!WriteBinaryFile(src, damaged))
+  {
+    std::cerr << "failed writing damaged source file for exponent test" << std::endl;
+    return false;
+  }
+
+  Digest dummy{};
+  const FileDescSpec desc = BuildFileDesc(dummy, src, orig);
+  const std::vector<u8> main_body = BuildMainBody(4, 1, {desc.fileid});
+  const Digest setid = RefMd5(main_body);
+
+  const std::vector<u8> recovery_data = {0x11, 0x22, 0x33, 0x44};
+  std::vector<u8> stream;
+  AppendVec(stream, BuildRawPacket(kTypeMain, setid, main_body));
+  AppendVec(stream, BuildFileDesc(setid, src, orig).packet);
+  AppendVec(stream, BuildIfscPacket(setid, desc.fileid, orig, 4));
+  AppendVec(stream, BuildRecoveryPacket(setid, 65536u, recovery_data));
+
+  if (!WriteBinaryFile(par, stream))
+  {
+    std::cerr << "failed writing PAR2 file for exponent test" << std::endl;
+    RemoveFiles(cleanup);
+    return false;
+  }
+
+  Par2Verifier verifier(".");
+  const Result add_res = verifier.AddPar2File(par, true);
+  if (add_res != eSuccess)
+  {
+    std::cerr << "AddPar2File failed unexpectedly for exponent=65536: " << add_res << std::endl;
+    RemoveFiles(cleanup);
+    return false;
+  }
+
+  const Result verify_res = verifier.Verify();
+  Result repair_res = eSuccess;
+  bool ok = true;
+  if (verify_res == eRepairPossible)
+  {
+    repair_res = verifier.Repair();
+    std::cerr << "exponent=65536 was accepted: Verify()=" << verify_res
+              << " Repair()=" << repair_res << std::endl;
+    ok = false;
+  }
+  else if (verify_res != eRepairNotPossible)
+  {
+    std::cerr << "unexpected Verify() result for exponent=65536: " << verify_res << std::endl;
+    ok = false;
+  }
+
+  for (const std::string &backup : verifier.GetBackupFiles())
+    RemoveFile(backup);
+  RemoveFiles(cleanup);
+  return ok;
+}
+
+// 11. Bare ".." path segments must be escaped and warned about.
+bool TestFilenameDotDotEscaping()
+{
+  const std::vector<std::string> inputs = {"..", "dir/..", "dir\\.."};
+  bool ok = true;
+
+  for (const std::string &input : inputs)
+  {
+    {
+      WarningCapture obs;
+      ErrorLog log;
+      log.SetObserver(&obs);
+      const std::string local = DescriptionPacket::TranslateFilenameFromPar2ToLocal(input, &log);
+      if (HasBareDotDotSegment(local) || !HasDotDotWarning(obs.warnings))
+      {
+        std::cerr << "TranslateFilenameFromPar2ToLocal(\"" << input << "\") -> \""
+                  << local << "\" dotdot_warning="
+                  << (HasDotDotWarning(obs.warnings) ? "true" : "false")
+                  << " warning_count=" << obs.warnings.size() << std::endl;
+        ok = false;
+      }
+    }
+
+    {
+      WarningCapture obs;
+      ErrorLog log;
+      log.SetObserver(&obs);
+      const std::string par2_name = DescriptionPacket::TranslateFilenameFromLocalToPar2(input, &log);
+      if (!HasDotDotWarning(obs.warnings))
+      {
+        std::cerr << "TranslateFilenameFromLocalToPar2(\"" << input << "\") -> \""
+                  << par2_name << "\" dotdot_warning=false"
+                  << " warning_count=" << obs.warnings.size() << std::endl;
+        ok = false;
+      }
+    }
+
+    {
+      DescriptionPacket *desc = new DescriptionPacket;
+      if (!desc->Create(input, 4))
+      {
+        delete desc;
+        std::cerr << "DescriptionPacket::Create(\"" << input << "\", 4) failed" << std::endl;
+        ok = false;
+        continue;
+      }
+      Par2RepairerSourceFile sf(desc, 0);
+      FilenameMatcher matcher;
+      WarningCapture obs;
+      ErrorLog log;
+      log.SetObserver(&obs);
+      sf.ComputeTargetFileName("", matcher, &log);
+      const std::string target = sf.TargetFileName();
+      if (HasBareDotDotSegment(target) || !HasDotDotWarning(obs.warnings))
+      {
+        std::cerr << "ComputeTargetFileName(\"" << input << "\") -> \""
+                  << target << "\" dotdot_warning="
+                  << (HasDotDotWarning(obs.warnings) ? "true" : "false")
+                  << " warning_count=" << obs.warnings.size() << std::endl;
+        ok = false;
+      }
+    }
+  }
+
+  return ok;
+}
+
+// 12. DescriptionPacket::Load must reject all-zero and embedded-NUL names, and
+//     DescriptionPacket::Create("", 0) must return false.
+bool TestDescriptionPacketInvalidNames()
+{
+  const std::string path = "spec_desc_invalid.par2";
+  const Digest setid = RefMd5("spec_desc_invalid");
+  const Digest empty_md5 = RefMd5("");
+  const Digest fileid = RefMd5("spec_desc_file");
+  bool ok = true;
+
+  auto check_load_rejected = [&](const std::string &label, const std::vector<u8> &name_bytes) {
+    const std::vector<u8> raw = BuildRawFileDescPacket(setid, fileid, empty_md5, empty_md5, 0, name_bytes);
+    if (!WriteBinaryFile(path, raw))
+    {
+      std::cerr << "failed writing DescriptionPacket case \"" << label << "\"" << std::endl;
+      ok = false;
+      return;
+    }
+    DiskFile df;
+    PACKET_HEADER hdr;
+    if (!df.Open(path) || !FillPacketHeader(raw, hdr))
+    {
+      df.Close();
+      RemoveFile(path);
+      std::cerr << "failed opening DescriptionPacket case \"" << label << "\"" << std::endl;
+      ok = false;
+      return;
+    }
+    DescriptionPacket pkt;
+    const bool loaded = pkt.Load(&df, 0, hdr);
+    df.Close();
+    RemoveFile(path);
+    if (loaded)
+    {
+      std::cerr << "DescriptionPacket::Load unexpectedly accepted " << label
+                << " (len=" << raw.size() << ")" << std::endl;
+      ok = false;
+    }
+  };
+
+  check_load_rejected("all-zero name", {0, 0, 0, 0});
+  check_load_rejected("embedded-NUL name", {'a', 0, 'b', 0});
+
+  DescriptionPacket created;
+  if (created.Create("", 0))
+  {
+    const size_t len = created.PacketLength();
+    bool roundtrip_loaded = false;
+    const std::string rt_path = "spec_desc_empty_rt.par2";
+    DiskFile out;
+    if (out.Create(rt_path, len))
+    {
+      if (created.WritePacket(out, 0) && out.Close())
+      {
+        std::vector<u8> bytes;
+        PACKET_HEADER hdr;
+        DiskFile in;
+        if (ReadBinaryFile(rt_path, bytes) && FillPacketHeader(bytes, hdr) && in.Open(rt_path))
+        {
+          DescriptionPacket loaded;
+          roundtrip_loaded = loaded.Load(&in, 0, hdr);
+          in.Close();
+        }
+      }
+      else
+      {
+        out.Close();
+      }
+    }
+    RemoveFile(rt_path);
+    std::cerr << "DescriptionPacket::Create(\"\", 0) unexpectedly returned true"
+              << " (len=" << len << ", load_roundtrip="
+              << (roundtrip_loaded ? "true" : "false") << ")" << std::endl;
+    ok = false;
+  }
+
+  return ok;
+}
+
+// 13. UnicodeFilenamePacket::Create must reject embedded and trailing NUL bytes.
+bool TestUnicodeFilenamePacketNulBytes()
+{
+  const struct Case
+  {
+    const char *label;
+    std::string input;
+  } cases[] = {
+    {"embedded NUL", std::string("a\0b", 3)},
+    {"trailing NUL", std::string("a\0", 2)},
+    {"single NUL", std::string("\0", 1)}
+  };
+
+  const std::string rt_path = "spec_uni_nul_rt.par2";
+  const Digest setid = RefMd5("spec_uni_nul");
+  MD5Hash setid_hash;
+  std::memcpy(setid_hash.hash, setid.data(), 16);
+  std::unique_ptr<MD5Stream> md5(NewMD5Stream(Backends()));
+  bool ok = true;
+
+  for (const Case &c : cases)
+  {
+    UnicodeFilenamePacket pkt;
+    if (pkt.Create(c.input))
+    {
+      pkt.FinishPacket(setid_hash, *md5);
+      std::string loaded_name;
+      bool loaded_ok = false;
+      DiskFile out;
+      if (out.Create(rt_path, pkt.PacketLength()))
+      {
+        if (pkt.WritePacket(out, 0) && out.Close())
+        {
+          std::vector<u8> bytes;
+          PACKET_HEADER hdr;
+          DiskFile in;
+          if (ReadBinaryFile(rt_path, bytes) && FillPacketHeader(bytes, hdr) && in.Open(rt_path))
+          {
+            UnicodeFilenamePacket loaded;
+            loaded_ok = loaded.Load(&in, 0, hdr);
+            if (loaded_ok)
+              loaded_name = loaded.FileName();
+            in.Close();
+          }
+        }
+        else
+        {
+          out.Close();
+        }
+      }
+      RemoveFile(rt_path);
+      std::cerr << "UnicodeFilenamePacket::Create unexpectedly accepted " << c.label
+                << " (load_ok=" << (loaded_ok ? "true" : "false")
+                << ", loaded_len=" << loaded_name.size() << ")" << std::endl;
+      ok = false;
+    }
+  }
+
+  return ok;
+}
+
+// 14. Direct Load() must enforce header.length % 4 == 0, matching PacketReader/Par2Verifier.
+bool TestDirectLoadAlignmentChecks()
+{
+  const std::string src = "spec_align_src.bin";
+  const std::string bad_path = "spec_align_bad.par2";
+  const std::string e2e_path = "spec_align_e2e.par2";
+  const std::vector<u8> content = MakeBytes(512, 1401);
+  std::vector<std::string> cleanup = {src, bad_path, e2e_path};
+
+  if (!WriteBinaryFile(src, content))
+  {
+    std::cerr << "failed writing source file for alignment test" << std::endl;
+    return false;
+  }
+
+  Digest dummy{};
+  const FileDescSpec desc = BuildFileDesc(dummy, src, content);
+  const std::vector<u8> main_body = BuildMainBody(512, 1, {desc.fileid});
+  const Digest setid = RefMd5(main_body);
+  const Digest empty_md5 = RefMd5("");
+
+  auto good_set_stream = [&]() {
+    std::vector<u8> s;
+    AppendVec(s, BuildRawPacket(kTypeMain, setid, main_body));
+    AppendVec(s, BuildFileDesc(setid, src, content).packet);
+    AppendVec(s, BuildIfscPacket(setid, desc.fileid, content, 512));
+    return s;
+  };
+
+  struct Case
+  {
+    const char *label;
+    std::vector<u8> packet;
+    std::function<bool(DiskFile &, PACKET_HEADER &)> direct_load;
+  };
+
+  const std::vector<Case> cases = {
+    {"UnicodeFilenamePacket len 83",
+     BuildRawUnicodeNamePacket(setid, desc.fileid, {'a', 0, 0xFF}),
+     [](DiskFile &df, PACKET_HEADER &h) { UnicodeFilenamePacket p; return p.Load(&df, 0, h); }},
+    {"UnicodeFilenamePacket len 81",
+     BuildRawUnicodeNamePacket(setid, desc.fileid, {'a'}),
+     [](DiskFile &df, PACKET_HEADER &h) { UnicodeFilenamePacket p; return p.Load(&df, 0, h); }},
+    {"DescriptionPacket len 121",
+     BuildRawFileDescPacket(setid, desc.fileid, empty_md5, empty_md5, 0, {'a'}),
+     [](DiskFile &df, PACKET_HEADER &h) { DescriptionPacket p; return p.Load(&df, 0, h); }},
+    {"DescriptionPacket len 123",
+     BuildRawFileDescPacket(setid, desc.fileid, empty_md5, empty_md5, 0, {'a', 'b', 'c'}),
+     [](DiskFile &df, PACKET_HEADER &h) { DescriptionPacket p; return p.Load(&df, 0, h); }},
+    {"CreatorPacket len 65",
+     BuildRawPacket(kTypeCreator, setid, {'a'}),
+     [](DiskFile &df, PACKET_HEADER &h) { CreatorPacket p; return p.Load(&df, 0, h); }},
+    {"CreatorPacket len 67",
+     BuildRawPacket(kTypeCreator, setid, {'a', 'b', 'c'}),
+     [](DiskFile &df, PACKET_HEADER &h) { CreatorPacket p; return p.Load(&df, 0, h); }},
+    {"RecoveryPacket len 69",
+     BuildRecoveryPacket(setid, 0, {0x42}),
+     [](DiskFile &df, PACKET_HEADER &h) { RecoveryPacket p; return p.Load(&df, 0, h); }},
+    {"RecoveryPacket len 71",
+     BuildRecoveryPacket(setid, 0, {0x42, 0x43, 0x44}),
+     [](DiskFile &df, PACKET_HEADER &h) { RecoveryPacket p; return p.Load(&df, 0, h); }}
+  };
+
+  bool ok = true;
+  const Backends backends;
+  std::atomic<bool> cancelled(false);
+  ProgressMeter<u64> progress(0, phLoading);
+
+  for (const Case &c : cases)
+  {
+    if ((c.packet.size() % 4) == 0)
+    {
+      std::cerr << "alignment test setup error: " << c.label
+                << " has aligned length " << c.packet.size() << std::endl;
+      ok = false;
+      continue;
+    }
+
+    if (!WriteBinaryFile(bad_path, c.packet))
+    {
+      std::cerr << "failed writing alignment case: " << c.label << std::endl;
+      ok = false;
+      continue;
+    }
+
+    DiskFile df;
+    PACKET_HEADER hdr;
+    if (!df.Open(bad_path) || !FillPacketHeader(c.packet, hdr))
+    {
+      df.Close();
+      std::cerr << "failed opening alignment case: " << c.label << std::endl;
+      ok = false;
+      continue;
+    }
+
+    const bool direct_loaded = c.direct_load(df, hdr);
+    const PacketReadSettings read_settings = {backends, 0, 65536, cancelled, progress};
+    const PacketsRead pr = ReadPackets(df, read_settings);
+    df.Close();
+
+    if (direct_loaded)
+    {
+      std::cerr << "direct Load() unexpectedly accepted " << c.label << std::endl;
+      ok = false;
+    }
+    if (!pr.packets.empty() || pr.ending != PacketsRead::atend)
+    {
+      std::cerr << "ReadPackets unexpectedly accepted " << c.label
+                << " (packets=" << pr.packets.size() << ")" << std::endl;
+      ok = false;
+    }
+
+    std::vector<u8> e2e = c.packet;
+    AppendVec(e2e, good_set_stream());
+    if (!WriteBinaryFile(e2e_path, e2e))
+    {
+      std::cerr << "failed writing e2e alignment case: " << c.label << std::endl;
+      ok = false;
+      continue;
+    }
+
+    Par2Verifier v(".");
+    Par2SetInfo info;
+    std::vector<Par2FileInfo> finfos;
+    const Result add_res = v.AddPar2File(e2e_path, false);
+    const Result ver_res = (add_res == eSuccess) ? v.Verify() : add_res;
+    const bool e2e_ok = (ver_res == eSuccess)
+                     && v.GetSetInfo(&info)
+                     && info.creator.empty()
+                     && info.recoveryblockcount == 0
+                     && v.GetFileInfo(&finfos)
+                     && finfos.size() == 1
+                     && finfos[0].filename == src;
+    if (!e2e_ok)
+    {
+      std::cerr << "Par2Verifier failed to reject/skip " << c.label
+                << " (verify=" << ver_res << ")" << std::endl;
+      ok = false;
+    }
+  }
+
+  RemoveFiles(cleanup);
+  return ok;
+}
+
 } // namespace
 
 int main()
@@ -1995,7 +2489,12 @@ int main()
     {"creator_packet", TestCreatorPacket},
     {"optional_packets_and_edge_cases", TestOptionalPacketsAndEdgeCases},
     {"malformed_inputs", TestMalformedInputs},
-    {"crc32_differential", TestCrc32Differential}
+    {"crc32_differential", TestCrc32Differential},
+    {"recovery_exponent_out_of_range", TestRecoveryExponentOutOfRange},
+    {"filename_dotdot_escaping", TestFilenameDotDotEscaping},
+    {"description_packet_invalid_names", TestDescriptionPacketInvalidNames},
+    {"unicode_filename_packet_nul_bytes", TestUnicodeFilenamePacketNulBytes},
+    {"direct_load_alignment_checks", TestDirectLoadAlignmentChecks}
   };
 
   int failed = 0;
