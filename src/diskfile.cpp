@@ -1011,72 +1011,76 @@ bool DiskFile::Close(void)
 // Attempt to get the full pathname of the file
 std::string DiskFile::GetCanonicalPathname(std::string filename)
 {
-  // Is the supplied path already an absolute one
-  if (filename.size() == 0 || filename[0] == '/')
+  if (filename.empty())
     return filename;
 
-  // Get the current directory
+  std::string full;
+  if (filename[0] == '/')
+  {
+    full = std::move(filename);
+  }
+  else
+  {
+    // Get the current directory
 #ifdef PATH_MAX
-  char curdir[PATH_MAX];
-  if (0 == getcwd(curdir, sizeof(curdir)))
+    char curdir[PATH_MAX];
+    if (0 == getcwd(curdir, sizeof(curdir)))
 #else
-  // Avoid unconditional use of PATH_MAX (not defined on hurd)
-  char *curdir = get_current_dir_name();
-  if (curdir == NULL)
+    // Avoid unconditional use of PATH_MAX (not defined on hurd)
+    char *curdir = get_current_dir_name();
+    if (curdir == NULL)
 #endif
-  {
-    return filename;
-  }
+    {
+      return filename;
+    }
 
-
-  // Allocate a work buffer and copy the resulting full path into it.
-  char *work = new char[strlen(curdir) + filename.size() + 2];
-  strcpy(work, curdir);
+    full = curdir;
 #ifndef PATH_MAX
-  free(curdir);
+    free(curdir);
 #endif
-  if (work[strlen(work)-1] != '/')
-    strcat(work, "/");
-  strcat(work, filename.c_str());
-
-  char *in = work;
-  char *out = work;
-
-  while (*in)
-  {
-    if (*in == '/')
-    {
-      if (in[1] == '.' && in[2] == '/')
-      {
-        // skip the input past /./
-        in += 2;
-      }
-      else if (in[1] == '.' && in[2] == '.' && in[3] == '/')
-      {
-        // backtrack the output if /../ was found on the input
-        in += 3;
-        if (out > work)
-        {
-          do
-          {
-            out--;
-          } while (out > work && *out != '/');
-        }
-      }
-      else
-      {
-        *out++ = *in++;
-      }
-    }
-    else
-    {
-      *out++ = *in++;
-    }
+    if (full.empty() || full.back() != '/')
+      full += '/';
+    full += filename;
   }
-  *out = 0;
 
-  std::string result = work;
-  delete [] work;
+  std::string result;
+  result.reserve(full.size() + 1);
+
+  std::string::size_type i = 0;
+  while (i < full.size())
+  {
+    if (full[i] == '/')
+    {
+      ++i;
+      continue;
+    }
+
+    const std::string::size_type start = i;
+    while (i < full.size() && full[i] != '/')
+      ++i;
+
+    const std::string::size_type len = i - start;
+    if (len == 1 && full[start] == '.')
+      continue;
+    if (len == 2 && full[start] == '.' && full[start + 1] == '.')
+    {
+      const std::string::size_type slash = result.rfind('/');
+      if (slash != std::string::npos)
+        result.resize(slash);
+      else
+        result.clear();
+      continue;
+    }
+
+    result.push_back('/');
+    result.append(full, start, len);
+  }
+
+  if (result.empty())
+    return "/";
+
+  if (full.back() == '/')
+    result.push_back('/');
 
   return result;
 }
