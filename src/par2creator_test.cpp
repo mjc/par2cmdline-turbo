@@ -20,7 +20,25 @@
 
 #include <iostream>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <windows.h>
+#else
+#include <csignal>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "libpar2internal.h"
 
@@ -350,6 +368,178 @@ int test3() {
   return failed;
 }
 
+// Run a callback in an isolated child process with a timeout on POSIX, or a
+// detached thread on Windows, so hangs, asserts, and signals fail fast.
+static bool RunIsolated(const std::function<bool(std::string &)> &fn,
+                        unsigned int timeout_seconds,
+                        std::string &detail)
+{
+#ifndef _WIN32
+  std::cout.flush();
+  std::cerr.flush();
+
+  int pipefd[2] = {-1, -1};
+  if (::pipe(pipefd) != 0)
+  {
+    detail = "pipe() failed";
+    return false;
+  }
+
+  const pid_t pid = ::fork();
+  if (pid < 0)
+  {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    detail = "fork() failed";
+    return false;
+  }
+
+  if (pid == 0)
+  {
+    ::close(pipefd[0]);
+    if (timeout_seconds > 0)
+      ::alarm(timeout_seconds);
+
+    std::string child_detail;
+    const bool ok = fn(child_detail);
+    const std::string payload = ok ? "OK" : ("FAIL:" + child_detail);
+    size_t off = 0;
+    while (off < payload.size())
+    {
+      const ssize_t n = ::write(pipefd[1], payload.data() + off, payload.size() - off);
+      if (n <= 0)
+        break;
+      off += (size_t)n;
+    }
+    ::close(pipefd[1]);
+    ::_exit(ok ? 0 : 1);
+  }
+
+  ::close(pipefd[1]);
+  std::string payload;
+  char buf[256];
+  for (;;)
+  {
+    const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+    if (n <= 0)
+      break;
+    payload.append(buf, (size_t)n);
+    if (payload.size() > 4096)
+      break;
+  }
+  ::close(pipefd[0]);
+
+  int status = 0;
+  if (::waitpid(pid, &status, 0) != pid)
+  {
+    detail = "waitpid() failed";
+    return false;
+  }
+
+  if (WIFSIGNALED(status))
+  {
+    const int sig = WTERMSIG(status);
+    std::ostringstream oss;
+    if (sig == SIGALRM)
+      oss << "timed out after " << timeout_seconds << "s (SIGALRM)";
+    else if (sig == SIGFPE)
+      oss << "terminated by signal " << sig << " (SIGFPE)";
+    else
+      oss << "terminated by signal " << sig;
+    detail = oss.str();
+    return false;
+  }
+
+  if (WIFEXITED(status))
+  {
+    const int code = WEXITSTATUS(status);
+    if (code == 0 && payload == "OK")
+      return true;
+    if (payload.compare(0, 5, "FAIL:") == 0)
+      detail = payload.substr(5);
+    else
+      detail = "child exited with status " + std::to_string(code);
+    return false;
+  }
+
+  detail = "child stopped abnormally";
+  return false;
+#else
+  struct SharedState
+  {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    std::string detail;
+  };
+
+  std::shared_ptr<SharedState> state(new SharedState);
+  std::thread worker([state, fn]() {
+    std::string local_detail;
+    const bool ok = fn(local_detail);
+    {
+      std::lock_guard<std::mutex> lock(state->mu);
+      state->ok = ok;
+      state->detail = local_detail;
+      state->done = true;
+    }
+    state->cv.notify_all();
+  });
+
+  if (timeout_seconds == 0)
+  {
+    worker.join();
+    detail = state->detail;
+    return state->ok;
+  }
+
+  bool finished = false;
+  {
+    std::unique_lock<std::mutex> lock(state->mu);
+    finished = state->cv.wait_for(
+      lock,
+      std::chrono::seconds(timeout_seconds),
+      [state]() { return state->done; });
+    if (finished)
+      detail = state->detail;
+  }
+
+  if (!finished)
+  {
+    worker.detach();
+    detail = "timed out after " + std::to_string(timeout_seconds) + "s";
+    return false;
+  }
+
+  worker.join();
+  return state->ok;
+#endif
+}
+
+// AllocateRecoveryBlocks with scVariable and recoveryfilecount >= 32 must be
+// rejected instead of shifting by 32 and hanging.
+int testScVariable32() {
+  std::string detail;
+  const bool ok = RunIsolated([](std::string &out_detail) -> bool {
+    std::string err;
+    u64 size = 0;
+    if (ComputeRecoveryFilesSize(&err, &size, scVariable, 32, 32, 4096, 4096, 100))
+    {
+      out_detail = "ComputeRecoveryFilesSize returned true instead of false";
+      return false;
+    }
+    return true;
+  }, 2, detail);
+
+  if (!ok)
+  {
+    std::cerr << "testScVariable32: " << detail << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -363,6 +553,11 @@ int main() {
 
   if (test3()) {
     std::cerr << "FAILED: test3" << std::endl;
+    return 1;
+  }
+
+  if (testScVariable32()) {
+    std::cerr << "FAILED: testScVariable32" << std::endl;
     return 1;
   }
 
