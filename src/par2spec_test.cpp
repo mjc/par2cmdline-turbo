@@ -31,15 +31,15 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdint>
-#include <cstdio>
+#include <cstddef>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <set>
-#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "libpar2internal.h"
@@ -544,6 +544,8 @@ bool ReadBinaryFile(const std::string &path, std::vector<u8> &out)
     ok = file.Read(0, out.data(), (size_t)size);
   if (!file.Close())
     ok = false;
+  if (!ok)
+    out.clear();
   return ok;
 }
 
@@ -1299,8 +1301,8 @@ bool TestRecoverySlicePacket()
         && (verifier.Repair() == eSuccess);
 
       std::vector<u8> repaired;
-      if (ok && ReadBinaryFile(src, repaired))
-        ok = (repaired == orig);
+      if (ok)
+        ok = ReadBinaryFile(src, repaired) && (repaired == orig);
 
       for (const std::string &backup : verifier.GetBackupFiles())
         RemoveFile(backup);
@@ -1524,7 +1526,7 @@ bool TestOptionalPacketsAndEdgeCases()
   const std::string nonempty_file = "spec_nonempty.bin";
   const std::string empty_base = "spec_empty_set";
   const std::string empty_idx = empty_base + ".par2";
-  cleanup = {empty_file, nonempty_file, empty_idx};
+  cleanup = {empty_file, nonempty_file, empty_idx, "spec_only_empty.par2"};
   if (!WriteBinaryFile(empty_file, {})
       || !WriteBinaryFile(nonempty_file, MakeBytes(515, 803)))
   {
@@ -1705,7 +1707,8 @@ bool TestMalformedInputs()
   };
 
   auto check_verifies = [&](const std::string &tag, const std::vector<u8> &stream,
-                            Result expected, bool expect_no_creator = false) -> bool {
+                            Result expected, bool expect_no_creator = false,
+                            const std::function<bool(Par2Verifier &, Result, std::string &)> &extra = nullptr) -> bool {
     const std::string p = "spec_mal_" + tag + ".par2";
     if (!WriteBinaryFile(p, stream))
     {
@@ -1718,13 +1721,18 @@ bool TestMalformedInputs()
     Par2SetInfo info;
     const bool creator_ok = !expect_no_creator
                          || (v.GetSetInfo(&info) && info.creator.empty());
+    std::string detail;
+    const bool extra_ok = !extra || extra(v, r, detail);
     RemoveFile(p);
-    if (vr != expected || !creator_ok)
+    if (vr != expected || !creator_ok || !extra_ok)
     {
       std::cerr << "malformed case \"" << tag << "\" returned " << vr
-                << ", expected " << expected
-                << " creator_empty=" << (info.creator.empty() ? "true" : "false")
-                << std::endl;
+                << ", expected " << expected;
+      if (expect_no_creator)
+        std::cerr << " creator_empty=" << (info.creator.empty() ? "true" : "false");
+      if (!detail.empty())
+        std::cerr << " " << detail;
+      std::cerr << std::endl;
       return false;
     }
     return true;
@@ -1787,31 +1795,17 @@ bool TestMalformedInputs()
     std::vector<u8> trunc = good_i2;
     trunc.resize(trunc.size() - 4);
     AppendVec(s, trunc);
-    const std::string p = "spec_mal_trunc_ifsc.par2";
-    if (!WriteBinaryFile(p, s))
-    {
-      std::cerr << "failed writing malformed case \"trunc_ifsc\"" << std::endl;
-      ok = false;
-    }
-    else
-    {
-      Par2Verifier v(".");
-      std::vector<u32> crcs1;
-      std::vector<u32> crcs2;
-      const Result r = v.AddPar2File(p, false);
-      const Result vr = (r == eSuccess) ? v.Verify() : r;
-      const bool case_ok = (r == eSuccess)
-                        && (vr == eSuccess)
-                        && v.GetBlockChecksums(data_file, &crcs1) && (crcs1.size() == 1)
-                        && !v.GetBlockChecksums(data_file2, &crcs2);
-      RemoveFile(p);
-      if (!case_ok)
-      {
-        std::cerr << "malformed case \"trunc_ifsc\" returned " << vr
-                  << " crcs1=" << crcs1.size() << " crcs2=" << crcs2.size() << std::endl;
-        ok = false;
-      }
-    }
+    ok = ok && check_verifies("trunc_ifsc", s, eSuccess, false,
+      [&](Par2Verifier &v, Result r, std::string &detail) -> bool {
+        std::vector<u32> crcs1;
+        std::vector<u32> crcs2;
+        const bool case_ok = (r == eSuccess)
+                          && v.GetBlockChecksums(data_file, &crcs1) && (crcs1.size() == 1)
+                          && !v.GetBlockChecksums(data_file2, &crcs2);
+        if (!case_ok)
+          detail = "crcs1=" + std::to_string(crcs1.size()) + " crcs2=" + std::to_string(crcs2.size());
+        return case_ok;
+      });
   }
 
   // 8f. Wrong packet hash on a FileDesc packet: that FileDesc is skipped,
@@ -1825,32 +1819,18 @@ bool TestMalformedInputs()
     AppendVec(s, good_d2);
     AppendVec(s, good_i1);
     AppendVec(s, good_i2);
-    const std::string p = "spec_mal_bad_hash_desc.par2";
-    if (!WriteBinaryFile(p, s))
-    {
-      std::cerr << "failed writing malformed case \"bad_hash_desc\"" << std::endl;
-      ok = false;
-    }
-    else
-    {
-      Par2Verifier v(".");
-      std::vector<Par2FileInfo> infos;
-      Par2Error verr;
-      const Result r = v.AddPar2File(p, false);
-      const Result vr = (r == eSuccess) ? v.Verify() : r;
-      const bool case_ok = (r == eSuccess)
-                        && (vr == eFileIOError)
-                        && v.GetLastError(&verr) && (verr.code == ecFileDescriptionMissing)
-                        && v.GetFileInfo(&infos) && (infos.size() == 1)
-                        && (infos[0].filename == data_file2);
-      RemoveFile(p);
-      if (!case_ok)
-      {
-        std::cerr << "malformed case \"bad_hash_desc\" returned " << vr
-                  << " err=" << verr.code << " files=" << infos.size() << std::endl;
-        ok = false;
-      }
-    }
+    ok = ok && check_verifies("bad_hash_desc", s, eFileIOError, false,
+      [&](Par2Verifier &v, Result r, std::string &detail) -> bool {
+        std::vector<Par2FileInfo> infos;
+        Par2Error verr;
+        const bool case_ok = (r == eSuccess)
+                          && v.GetLastError(&verr) && (verr.code == ecFileDescriptionMissing)
+                          && v.GetFileInfo(&infos) && (infos.size() == 1)
+                          && (infos[0].filename == data_file2);
+        if (!case_ok)
+          detail = "err=" + std::to_string(verr.code) + " files=" + std::to_string(infos.size());
+        return case_ok;
+      });
   }
 
   // 8g. Wrong packet hash on a preceding Creator packet: skipped, valid set verifies.
@@ -1888,31 +1868,16 @@ bool TestMalformedInputs()
     AppendVec(s, BuildRawPacket(kTypeMain, dup_setid, dup_main_body));
     AppendVec(s, BuildFileDesc(dup_setid, data_file, c1).packet);
     AppendVec(s, BuildIfscPacket(dup_setid, d1.fileid, c1, 512));
-    const std::string p = "spec_mal_dup_ids.par2";
-    if (!WriteBinaryFile(p, s))
-    {
-      std::cerr << "failed writing malformed case \"dup_ids\"" << std::endl;
-      ok = false;
-    }
-    else
-    {
-      Par2Verifier v(".");
-      Par2Error verr;
-      const Result r = v.AddPar2File(p, false);
-      const Result vr = (r == eSuccess) ? v.Verify() : r;
-      const bool case_ok = (r == eSuccess)
-                        && (vr == eFileIOError)
-                        && v.GetLastError(&verr)
-                        && (verr.code == ecDuplicateSourceFile);
-      RemoveFile(p);
-      if (!case_ok)
-      {
-        std::cerr << "malformed case \"dup_ids\" returned add=" << r
-                  << " verify=" << vr << " err=" << verr.code
-                  << ", expected eSuccess / eFileIOError / ecDuplicateSourceFile" << std::endl;
-        ok = false;
-      }
-    }
+    ok = ok && check_verifies("dup_ids", s, eFileIOError, false,
+      [&](Par2Verifier &v, Result r, std::string &detail) -> bool {
+        Par2Error verr;
+        const bool case_ok = (r == eSuccess)
+                          && v.GetLastError(&verr)
+                          && (verr.code == ecDuplicateSourceFile);
+        if (!case_ok)
+          detail = "add=" + std::to_string(r) + " err=" + std::to_string(verr.code);
+        return case_ok;
+      });
   }
 
   // 8j. Unsorted File IDs in Main packet (reversed from spec-correct LE order):
