@@ -307,6 +307,8 @@ Result Par2Repairer::ScanFile(const std::string &filename, const std::string &ba
   {
     if (0 == sourcefile->GetCompleteFile())
       sourcefile->SetCompleteFile(copy);
+    else if (sourcefile->GetCompleteFile() == diskfile)
+      renamedlist.erase(sourcefile->TargetFileName());
 
     auto block = sourcefile->SourceBlocks();
     for (size_t i = 0; i < heldelsewhere.size(); ++i, ++block)
