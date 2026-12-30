@@ -491,8 +491,34 @@ struct Par2Verifier::State
 // a new one. The PAR2 files that were added are read again.
 void Par2Verifier::Restart(void)
 {
+  struct RestartGuard
+  {
+    Par2Verifier &self;
+    bool finished = false;
+
+    void Finish(void)
+    {
+      if (finished)
+        return;
+      finished = true;
+
+      std::lock_guard<std::mutex> lock(self.state->cancelmutex);
+      self.state->restarting = false;
+
+      if (self.state->cancelled)
+        self.impl->Cancel();
+    }
+
+    ~RestartGuard()
+    {
+      Finish();
+      self.impl->SetObserver(self.state->observer);
+    }
+  };
+
   // A cancel which arrives while the engine is replaced and the PAR2 files
   // are read again is kept for the new one rather than given to either
+  RestartGuard guard{*this};
   {
     std::lock_guard<std::mutex> lock(state->cancelmutex);
     state->restarting = true;
@@ -528,13 +554,7 @@ void Par2Verifier::Restart(void)
   state->repaired = false;
 
   // A cancel reaches the rescan, which stops where it got to
-  {
-    std::lock_guard<std::mutex> lock(state->cancelmutex);
-    state->restarting = false;
-
-    if (state->cancelled)
-      impl->Cancel();
-  }
+  guard.Finish();
 
   const std::set<std::string> rescan = state->scannedfiles;
   state->scannedfiles.clear();
@@ -556,8 +576,6 @@ void Par2Verifier::Restart(void)
     state->scannedfiles = rescan;
     state->verified = false;
   }
-
-  impl->SetObserver(state->observer);
 }
 
 Par2Verifier::Par2Verifier(const std::string &_basepath, Backends _backends)
