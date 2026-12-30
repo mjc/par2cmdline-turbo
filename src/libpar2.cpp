@@ -998,11 +998,11 @@ try
 
   const Result result = impl->Rebuild(state->memorylimit, state->nthreads, state->filethreads, verifyafter, state->inplacerepair);
 
-  impl->ForgetDamagedRanges();
-
   // A repair found not possible has written nothing, and keeps the ranges
   if (result == eRepairNotPossible)
     state->damagedranges = std::move(damagedranges);
+  else
+    impl->ForgetDamagedRanges();
 
   // A repair which only renames files writes nothing to read back
   state->readback = result == eSuccess

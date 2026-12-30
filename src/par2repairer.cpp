@@ -3886,6 +3886,15 @@ bool Par2Repairer::DeleteIncompleteTargetFiles(void)
 
     if (restored)
     {
+      for (Par2RepairerSourceFile *sourcefile : sourcefiles)
+      {
+        if (sourcefile && !sourcefile->GetTargetExists() && sourcefile->TargetFileName() == original->second)
+        {
+          sourcefile->SetTargetFile(backup);
+          sourcefile->SetTargetExists(true);
+        }
+      }
+
       backupnames.erase(original);
       backuplist.erase(backuplist.begin() + i);
     }
