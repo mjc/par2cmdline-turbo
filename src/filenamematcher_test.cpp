@@ -282,6 +282,34 @@ int test9() {
   return failed;
 }
 
+// A file is found in a single-component relative directory of length <= 2 bytes
+int test10() {
+  const std::string nfd_dir = "\x65\xcc\x81";
+  const std::string nfc_dir = "\xc3\xa9";
+  const std::string ondisk = Write(nfd_dir + PATHSEP "plain.bin");
+  if (ondisk.empty()) {
+    std::cout << "SKIPPING: this file system will not hold the name" << std::endl;
+    return 0;
+  }
+
+  int failed = 0;
+  if (DiskFile::DirectoryExists(nfc_dir)) {
+    std::cout << "SKIPPING: this file system looks a name up under either spelling" << std::endl;
+  } else {
+    FilenameMatcher matcher;
+    const std::string found = matcher.Resolve(nfc_dir + PATHSEP "plain.bin");
+    const std::string expected = "." PATHSEP + ondisk;
+    if (found != expected) {
+      std::cout << "Resolve found \"" << found << "\" for a file in a short relative directory" << std::endl;
+      failed = 1;
+    }
+  }
+
+  Remove(ondisk);
+  RemoveTestDirectory(nfd_dir);
+  return failed;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -317,6 +345,10 @@ int main() {
   }
   if (test9()) {
     std::cerr << "FAILED: test9" << std::endl;
+    return 1;
+  }
+  if (test10()) {
+    std::cerr << "FAILED: test10" << std::endl;
     return 1;
   }
 
