@@ -3774,6 +3774,65 @@ int testOtherNamedFilesNonRecoverableBackup() {
 #endif
 }
 
+// A non-recoverable file copy whose rename fails must be copied into place
+// rather than left missing.
+int testNonRecRenameFailedCopied() {
+#ifdef _WIN32
+  return 0;
+#else
+  if (geteuid() == 0)
+    return 0;
+  struct ModeGuard {
+    std::string path;
+    mode_t mode;
+    ~ModeGuard() { chmod(path.c_str(), mode); }
+  };
+
+  int failed = 0;
+  for (bool verifyafter : {false, true}) {
+    TestTempDir tmp(verifyafter ? "nonrec_ro_v1" : "nonrec_ro_v0");
+    if (!tmp.Valid())
+      return 1;
+    const size_t blocksize = 256;
+    const std::string rec_data = TestData(blocksize * 2, 11);
+    const std::string other_data = TestData(blocksize * 2, 22);
+    std::string other_damaged = other_data;
+    other_damaged[0] = (char)(other_damaged[0] ^ 0xff);
+
+    const std::string par_path = tmp.Join("set.par2");
+    const std::string other_path = tmp.Join("other.bin");
+    const std::string ro_dir = tmp.Join("ro");
+    const std::string ro_copy = ro_dir + "/copy.bin";
+    if (mkdir(ro_dir.c_str(), 0755) != 0)
+      return 1;
+    WriteCustomSet(par_path, blocksize,
+                   {{"rec.bin", "", rec_data, true, true},
+                    {"other.bin", "", other_data, false, false}});
+    WriteTestFile(tmp.Join("rec.bin"), rec_data);
+    WriteTestFile(other_path, other_damaged);
+    WriteTestFile(ro_copy, other_data);
+    if (chmod(ro_dir.c_str(), 0555) != 0)
+      return 1;
+    ModeGuard ro_guard{ro_dir, 0755};
+
+    Par2Verifier verifier(tmp.path);
+    if (verifier.AddPar2File(par_path) != eSuccess ||
+        verifier.Verify({ro_copy}) != eRepairPossible)
+      return 1;
+    const Result r = verifier.Repair(verifyafter);
+    const std::vector<char> actual = ReadFile(other_path);
+    if (r != eSuccess || !DiskFile::FileExists(other_path) ||
+        std::string(actual.begin(), actual.end()) != other_data) {
+      std::cerr << "non-recoverable copy not restored (verifyafter=" << verifyafter
+                << "): repair=" << r << " exists=" << DiskFile::FileExists(other_path)
+                << std::endl;
+      failed = 1;
+    }
+  }
+  return failed;
+#endif
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3956,6 +4015,11 @@ int main() {
 
   if (testOtherNamedFilesNonRecoverableBackup()) {
     std::cerr << "FAILED: testOtherNamedFilesNonRecoverableBackup" << std::endl;
+    return 1;
+  }
+
+  if (testNonRecRenameFailedCopied()) {
+    std::cerr << "FAILED: testNonRecRenameFailedCopied" << std::endl;
     return 1;
   }
 
