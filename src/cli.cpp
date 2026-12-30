@@ -202,8 +202,6 @@ public:
     {
     case phLoading:
       Write(sout, nlQuiet, "Loading \"" + NameOf(filename) + "\".\n");
-      if (keeploaded)
-        loaded.push_back(filename);
       break;
     case phHashing:
       Write(sout, nlQuiet, "Opening: " + filename + "\n");
@@ -252,6 +250,9 @@ public:
     case phLoading:
       if (result.packetsfound > 0)
       {
+        if (keeploaded)
+          loaded.push_back(result.filename);
+
         std::string loaded = "Loaded " + std::to_string(result.packetsfound) + " new packets";
         if (result.blocksfound > 0)
           loaded += " including " + std::to_string(result.blocksfound) + " recovery blocks";
