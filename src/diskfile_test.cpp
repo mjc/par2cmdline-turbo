@@ -1251,6 +1251,39 @@ int test15() {
   return 0;
 }
 
+// SplitFilename and CreateParentDirectory must treat backslash as literal on
+// POSIX and handle mixed separators on Windows.
+int test16() {
+  std::string path, name;
+#ifdef _WIN32
+  DiskFile::SplitFilename("a\\b/c.txt", path, name);
+  if (path != "a\\b/" || name != "c.txt") {
+    std::cout << "SplitFilename dropped / after \\ on Windows" << std::endl;
+    return 1;
+  }
+  DiskFile::SplitFilename("a/b\\c.txt", path, name);
+  if (path != "a/b\\" || name != "c.txt") {
+    std::cout << "SplitFilename dropped \\ after / on Windows" << std::endl;
+    return 1;
+  }
+#else
+  const std::string dir = "test16_foo";
+  rmdir(dir.c_str());
+
+  DiskFile::SplitFilename(dir + "\\bar.txt", path, name);
+  DiskFile df(0);
+  const bool ok = df.CreateParentDirectory(dir + "\\bar.txt");
+  const bool created = DiskFile::DirectoryExists(dir);
+  rmdir(dir.c_str());
+
+  if (path != "./" || name != dir + "\\bar.txt" || !ok || created) {
+    std::cout << "POSIX treated backslash as path separator" << std::endl;
+    return 1;
+  }
+#endif
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -1310,6 +1343,10 @@ int main() {
   }
   if (test15()) {
     std::cerr << "FAILED: test15" << std::endl;
+    return 1;
+  }
+  if (test16()) {
+    std::cerr << "FAILED: test16" << std::endl;
     return 1;
   }
 
