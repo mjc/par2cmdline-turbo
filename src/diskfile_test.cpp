@@ -1284,6 +1284,26 @@ int test16() {
   return 0;
 }
 
+// FindFiles and FindDirectories must handle an empty path without dereferencing rbegin().
+int test17() {
+  // Move cleared heap strings so the callee retains the heap buffer.
+  std::string empty_files(128, 'x');
+  empty_files.clear();
+  std::string empty_dirs(128, 'x');
+  empty_dirs.clear();
+
+  std::unique_ptr< std::list<std::string> > files =
+    DiskFile::FindFiles(std::move(empty_files), "*", false);
+  std::unique_ptr< std::list<std::string> > dirs =
+    DiskFile::FindDirectories(std::move(empty_dirs));
+
+  if (!files || !files->empty() || !dirs || !dirs->empty()) {
+    std::cout << "FindFiles or FindDirectories returned entries for empty path" << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -1347,6 +1367,10 @@ int main() {
   }
   if (test16()) {
     std::cerr << "FAILED: test16" << std::endl;
+    return 1;
+  }
+  if (test17()) {
+    std::cerr << "FAILED: test17" << std::endl;
     return 1;
   }
 
