@@ -1044,6 +1044,16 @@ bool Par1Repairer::CheckVerificationResults(void)
 
 bool Par1Repairer::RenameTargetFiles(void)
 {
+  std::set<std::string> targets;
+  for (Par1RepairerSourceFile *sourcefile : sourcefiles)
+  {
+    if (!targets.insert(sourcefile->FileName()).second)
+    {
+      serr << "Duplicate target filename: " << sourcefile->FileName() << std::endl;
+      return false;
+    }
+  }
+
   std::vector<Par1RepairerSourceFile*>::iterator sf = sourcefiles.begin();
 
   // Rename any damaged target files
