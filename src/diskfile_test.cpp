@@ -1167,6 +1167,33 @@ int test12() {
   return 0;
 }
 
+// SplitRelativeFilename must leave paths outside basepath intact.
+int test13() {
+  struct Case {
+    std::string filename;
+    std::string basepath;
+    std::string expected;
+  };
+  const std::string root = fs + "tmp" + fs;
+  const Case cases[] = {
+    {root + "outside" + fs + "important.bin", root + "base_dir" + fs,
+     root + "outside" + fs + "important.bin"},
+    {root + "a.bin", root + "very_long_basepath_directory" + fs, root + "a.bin"},
+    {root + "foobar" + fs + "secret.bin", root + "foo", root + "foobar" + fs + "secret.bin"},
+    {root + "foo" + fs + "sub" + fs + "a.txt", root + "foo", "sub" + fs + "a.txt"},
+  };
+  for (const Case &c : cases) {
+    std::string name;
+    DiskFile::SplitRelativeFilename(c.filename, c.basepath, name);
+    if (name != c.expected) {
+      std::cout << "SplitRelativeFilename(" << c.filename << ", " << c.basepath
+                << ") gave \"" << name << "\", expected \"" << c.expected << "\"" << std::endl;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -1214,6 +1241,10 @@ int main() {
   }
   if (test12()) {
     std::cerr << "FAILED: test12" << std::endl;
+    return 1;
+  }
+  if (test13()) {
+    std::cerr << "FAILED: test13" << std::endl;
     return 1;
   }
 
