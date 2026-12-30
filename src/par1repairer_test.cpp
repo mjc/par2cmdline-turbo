@@ -862,6 +862,39 @@ static bool test_more_than_255_source_files(void)
   return true;
 }
 
+// Pair 9: VerifyDataFile prints sourcefile->FileName() instead of match->FileName().
+static bool test_verify_wrong_match_name(void)
+{
+  TempDir dir("matchname");
+  if (!dir.Valid())
+    return false;
+
+  std::vector<u8> data_a = MakePattern(80, 31);
+  std::vector<u8> data_b = MakePattern(80, 42);
+  std::vector<u8> filelist;
+  AppendEntry(filelist, INPARITYVOLUME, data_a.size(), Md5(data_a), Md5_16k(data_a), Utf16("a.bin"));
+  AppendEntry(filelist, INPARITYVOLUME, data_b.size(), Md5(data_b), Md5_16k(data_b), Utf16("b.bin"));
+
+  std::string set_par = dir.Join("set.par");
+  if (!Write(set_par, BuildPar1(kProgramVersionOther, 0, 2, filelist, 0, 0, {})) ||
+      !Write(dir.Join("a.bin"), data_b) ||
+      !Write(dir.Join("b.bin"), data_a))
+    return false;
+
+  std::ostringstream sout;
+  std::ostringstream serr;
+  (void)RunCli({"par2", "verify", set_par}, sout, serr);
+
+  const std::string output = sout.str();
+  const std::string expected = "Target: \"a.bin\" - is a match for \"b.bin\".";
+  if (output.find(expected) == std::string::npos)
+  {
+    std::cout << "  expected output to contain: " << expected << std::endl;
+    return false;
+  }
+  return true;
+}
+
 int main(void)
 {
   struct TestCase
@@ -879,6 +912,7 @@ int main(void)
     {"test_load_recovery_file_state_mutation", test_load_recovery_file_state_mutation},
     {"test_nonparity_inflates_blocksize", test_nonparity_inflates_blocksize},
     {"test_more_than_255_source_files", test_more_than_255_source_files},
+    {"test_verify_wrong_match_name", test_verify_wrong_match_name},
   };
 
   int failed = 0;
