@@ -143,7 +143,7 @@ static std::string OptionLabel(const cxxopts::Options &parser, const std::string
 }
 
 // Where the names start in args: at the first argument which is neither an
-// option, the value of one, nor a list file, or at the end after a "--" or
+// option, the value of one, nor a list file, at the first "--", or at the end
 // when there are none
 static std::size_t FirstName(const cxxopts::Options &parser, const std::vector<const char *> &args)
 {
@@ -153,7 +153,7 @@ static std::size_t FirstName(const cxxopts::Options &parser, const std::vector<c
   {
     const std::string arg = args[i];
     if (arg == "--")
-      break;
+      return i;
     if (arg.empty() || arg[0] == '@')
       continue;
     if (arg[0] != '-' || arg.size() == 1)
@@ -913,24 +913,29 @@ bool CommandLine::ReadArgs(int argc, const char * const *argv)
 
   // The lists and names among the options, then the PAR2 file, the files,
   // and the lists of them, where the first "--" is not a name
-  std::vector<std::string> arguments;
+  std::vector<std::pair<std::string, bool> > arguments;
   if (result.count("files"))
-    arguments = result["files"].as<std::vector<std::string> >();
+  {
+    for (const std::string &file : result["files"].as<std::vector<std::string> >())
+      arguments.push_back(std::make_pair(file, false));
+  }
   bool separated = false;
   for (std::size_t i = names; i < args.size(); i++)
   {
     if (!separated && 0 == strcmp(args[i], "--"))
       separated = true;
     else
-      arguments.push_back(args[i]);
+      arguments.push_back(std::make_pair(args[i], separated));
   }
 
-  for (const std::string &arg : arguments)
+  for (const auto &entry : arguments)
   {
+    const std::string &arg = entry.first;
+    const bool literal = entry.second;
     if (arg.empty())
       continue;
 
-    if (arg[0] == '@') // Handle list files
+    if (!literal && arg[0] == '@') // Handle list files
     {
       std::istream* input = nullptr;
       std::ifstream listfile;
