@@ -817,6 +817,51 @@ static bool test_nonparity_inflates_blocksize(void)
   return ok;
 }
 
+// Pair 8: sourcefiles.size() > 255 wraps u8 RS base and contradicts verify/repair.
+static bool test_more_than_255_source_files(void)
+{
+  TempDir dir("gt255");
+  if (!dir.Valid())
+    return false;
+
+  const size_t kFileCount = 256;
+  const size_t kFileSize = 16;
+  std::vector<u8> filelist;
+  std::vector<u8> parity(kFileSize, 0);
+
+  for (size_t i = 0; i < kFileCount; ++i)
+  {
+    char namebuf[32];
+    std::snprintf(namebuf, sizeof(namebuf), "f%03u.bin", static_cast<unsigned>(i));
+    std::vector<u8> data = MakePattern(kFileSize, static_cast<u8>(i + 1));
+    MD5Hash hash = Md5(data);
+    AppendEntry(filelist, INPARITYVOLUME, kFileSize, hash, hash, Utf16(namebuf));
+
+    if (i < kFileCount - 1 && !Write(dir.Join(namebuf), data))
+      return false;
+
+    Galois8 coeff(static_cast<u8>(i + 1));
+    for (size_t b = 0; b < kFileSize; ++b)
+      parity[b] ^= (coeff * Galois8(data[b])).Value();
+  }
+
+  std::string par_path = dir.Join("set.par");
+  u64 dataoffset = sizeof(PAR1FILEHEADER) + filelist.size();
+  if (!Write(par_path, BuildPar1(kProgramVersionOther, 0, kFileCount, filelist, 0, 0, {})) ||
+      !Write(dir.Join("set.p02"), BuildPar1(kProgramVersionOther, 2, kFileCount, filelist, dataoffset, kFileSize, parity)))
+    return false;
+
+  Result verify_result = RunPar1(par_path, {}, false);
+  Result repair_result = RunPar1(par_path, {}, true);
+  if (verify_result == eRepairPossible && repair_result == eRepairNotPossible)
+  {
+    std::cout << "  verify/repair contradiction: verify=" << verify_result
+              << " repair=" << repair_result << std::endl;
+    return false;
+  }
+  return true;
+}
+
 int main(void)
 {
   struct TestCase
@@ -833,6 +878,7 @@ int main(void)
     {"test_utf16_and_invalid_names", test_utf16_and_invalid_names},
     {"test_load_recovery_file_state_mutation", test_load_recovery_file_state_mutation},
     {"test_nonparity_inflates_blocksize", test_nonparity_inflates_blocksize},
+    {"test_more_than_255_source_files", test_more_than_255_source_files},
   };
 
   int failed = 0;
