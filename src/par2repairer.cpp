@@ -386,8 +386,21 @@ bool Par2Repairer::CanRepair(void) const
 bool Par2Repairer::HasRenamableCopy(const Par2RepairerSourceFile *sourcefile) const
 {
   const DiskFile *copy = sourcefile->GetCompleteFile();
+  if (copy == 0 || basepath.empty())
+    return false;
 
-  return copy != 0 && 0 == copy->FileName().compare(0, basepath.length(), basepath);
+  const std::string &name = copy->FileName();
+  const size_t len = basepath.length();
+  if (name.length() <= len || 0 != name.compare(0, len, basepath))
+    return false;
+
+  const char last = basepath[len - 1];
+  const char next = name[len];
+  return last == PATHSEP[0] || next == PATHSEP[0]
+#ifdef _WIN32
+         || last == '/' || next == '/'
+#endif
+         ;
 }
 
 // Verify the source files and work out whether a repair is needed or possible
