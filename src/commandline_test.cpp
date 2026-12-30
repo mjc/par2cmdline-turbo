@@ -175,6 +175,34 @@ int test6() {
     return 1;
   }
 
+  // Large redundancy must not wrap u32 and must be rejected above 65536 blocks.
+  const u32 direct = ComputeRecoveryBlockCountFromRedundancy(100u, 42949673u);
+  if (direct < 65536u) {
+    std::cerr << "ComputeRecoveryBlockCountFromRedundancy overflowed for 100 * 42949673%"
+              << std::endl;
+    std::cerr << "   it returned " << direct << std::endl;
+    return 1;
+  }
+
+  recoveryblockcount = 0;
+  std::ostringstream serr;
+  success = CommandLine::ComputeRecoveryBlockCount(serr,
+						   &recoveryblockcount,
+						   100,
+						   4,
+						   0,
+						   scVariable,
+						   0,
+						   false,
+						   42949673u,
+						   0,
+						   40,
+						   0);
+  if (success) {
+    std::cerr << "ComputeRecoveryBlockCount should fail when redundancy overflows u32" << std::endl;
+    return 1;
+  }
+
   return 0;
 }
 
