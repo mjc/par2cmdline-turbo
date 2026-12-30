@@ -3701,6 +3701,50 @@ int testOutsideCopyReadback()
   return ok ? 0 : 1;
 }
 
+// Refusing in-place repair with eRepairNotPossible must keep impl and state
+// damaged ranges in sync so GetVerifyResult matches GetDamagedRanges.
+int testDoRepairDamagedRangesSync()
+{
+  RangedSet set("libpar2_dr_sync");
+  if (set.created != eSuccess)
+    return 1;
+
+  const std::vector<Par2ByteRange> ranges = {{0, 2}, {4096 + 512, 2}};
+  set.Damage(ranges);
+  const std::string linkpath = set.datafile + ".link";
+  remove(linkpath.c_str());
+#ifdef _WIN32
+  std::wstring wsrc, wdst;
+  const bool linked = utf8::Utf8ToWide(set.datafile, wsrc)
+                      && utf8::Utf8ToWide(linkpath, wdst)
+                      && ::CreateHardLinkW(wdst.c_str(), wsrc.c_str(), nullptr) != 0;
+#else
+  const bool linked = ::link(set.datafile.c_str(), linkpath.c_str()) == 0;
+#endif
+  if (!linked)
+    return 1;
+
+  Par2Verifier verifier("");
+  verifier.SetInPlaceRepair(true);
+  Par2VerifyResult before{}, after{};
+  bool ok = verifier.SetDamagedRanges(set.datafile, ranges)
+            && set.Add(verifier, 1) == eSuccess
+            && verifier.Verify() == eRepairPossible
+            && verifier.GetVerifyResult(&before)
+            && before.recoveryblocksneeded == 1
+            && verifier.Repair() == eRepairNotPossible
+            && verifier.GetDamagedRanges().size() == 1
+            && verifier.GetVerifyResult(&after)
+            && after.recoveryblocksneeded == before.recoveryblocksneeded;
+  if (!ok)
+    std::cerr << "needed_before=" << before.recoveryblocksneeded
+              << " needed_after=" << after.recoveryblocksneeded
+              << " ranges=" << verifier.GetDamagedRanges().size() << std::endl;
+
+  remove(linkpath.c_str());
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3883,6 +3927,11 @@ int main() {
 
   if (testOutsideCopyReadback()) {
     std::cerr << "FAILED: testOutsideCopyReadback" << std::endl;
+    return 1;
+  }
+
+  if (testDoRepairDamagedRangesSync()) {
+    std::cerr << "FAILED: testDoRepairDamagedRangesSync" << std::endl;
     return 1;
   }
 
