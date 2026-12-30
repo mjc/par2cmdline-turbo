@@ -273,7 +273,7 @@ inline bool ReedSolomon<g>::Compute(Par2Observer *observer, const Verbosity verb
   u32 outcount = datamissing + parmissing;
   u32 incount = datapresent + datamissing;
 
-  if (outcount == 0)
+  if (outcount == 0 || incount == 0)
   {
     return false;
   }
@@ -281,7 +281,7 @@ inline bool ReedSolomon<g>::Compute(Par2Observer *observer, const Verbosity verb
   const size_t outsz = outcount;
   const size_t insz = incount;
   const size_t max_elems = std::numeric_limits<size_t>::max() / sizeof(G);
-  if (insz > 0 && outsz > max_elems / insz)
+  if (outsz > max_elems / insz)
   {
     return false;
   }

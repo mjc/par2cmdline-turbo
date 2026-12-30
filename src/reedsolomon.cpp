@@ -57,6 +57,11 @@ u32 gcd(u32 a, u32 b)
 
 template <> bool ReedSolomon<Galois8>::SetInput(const std::vector<bool> &present)
 {
+  if (present.size() > G::Limit)
+  {
+    return false;
+  }
+
   inputcount = (u32)present.size();
 
   datapresentindex = new u32[inputcount];
@@ -86,6 +91,11 @@ template <> bool ReedSolomon<Galois8>::SetInput(const std::vector<bool> &present
 
 template <> bool ReedSolomon<Galois8>::SetInput(u32 count)
 {
+  if (count > G::Limit)
+  {
+    return false;
+  }
+
   inputcount = count;
 
   datapresentindex = new u32[inputcount];
@@ -188,6 +198,12 @@ template <> bool ReedSolomon<Galois8>::InternalProcess(const Galois8 &factor, si
 // and compute the base values to use for the vandermonde matrix.
 template <> bool ReedSolomon<Galois16>::SetInput(const std::vector<bool> &present)
 {
+  // phi(65535) == 32768 == MAX_SOURCE_BLOCKS usable bases in GF(2^16).
+  if (present.size() > MAX_SOURCE_BLOCKS)
+  {
+    return false;
+  }
+
   inputcount = (u32)present.size();
 
   datapresentindex = new u32[inputcount];
@@ -231,6 +247,12 @@ template <> bool ReedSolomon<Galois16>::SetInput(const std::vector<bool> &presen
 // and compute the base values to use for the vandermonde matrix.
 template <> bool ReedSolomon<Galois16>::SetInput(u32 count)
 {
+  // phi(65535) == 32768 == MAX_SOURCE_BLOCKS usable bases in GF(2^16).
+  if (count > MAX_SOURCE_BLOCKS)
+  {
+    return false;
+  }
+
   inputcount = count;
 
   datapresentindex = new u32[inputcount];
