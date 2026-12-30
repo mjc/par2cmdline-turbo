@@ -3470,6 +3470,52 @@ int testPaddedSlices()
   return ok ? 0 : 1;
 }
 
+int testMainPacketOverflowBlocksize()
+{
+  const u64 bad[] = {
+    0x8000000000000000ULL,
+    0x8000000000000004ULL,
+  };
+  const std::string path = "libpar2_mainpacket_overflow.par2";
+  bool ok = true;
+
+  for (u64 bs : bad)
+  {
+    MAINPACKET pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.header.magic = packet_magic;
+    pkt.header.length = sizeof(MAINPACKET);
+    pkt.header.type = mainpacket_type;
+    pkt.blocksize = bs;
+    pkt.recoverablefilecount = 0;
+
+    WriteTestFile(path, std::string(reinterpret_cast<const char*>(&pkt), sizeof(pkt)));
+
+    DiskFile file(0);
+    PACKET_HEADER header;
+    memset(&header, 0, sizeof(header));
+    if (!file.Open(path) || !file.Read(0, &header, sizeof(header)))
+    {
+      std::cerr << "Failed to read test main packet" << std::endl;
+      ok = false;
+      break;
+    }
+
+    MainPacket mp;
+    const bool loaded = mp.Load(&file, 0, header);
+    file.Close();
+    if (loaded)
+    {
+      std::cerr << "MainPacket::Load accepted overflowing blocksize 0x"
+                << std::hex << bs << std::dec << std::endl;
+      ok = false;
+    }
+  }
+
+  remove(path.c_str());
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3632,6 +3678,11 @@ int main() {
 
   if (testPaddedSlices()) {
     std::cerr << "FAILED: testPaddedSlices" << std::endl;
+    return 1;
+  }
+
+  if (testMainPacketOverflowBlocksize()) {
+    std::cerr << "FAILED: testMainPacketOverflowBlocksize" << std::endl;
     return 1;
   }
 
