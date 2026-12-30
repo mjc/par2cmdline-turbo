@@ -3510,6 +3510,84 @@ int testStaleRenamedList()
   return ok ? 0 : 1;
 }
 
+// Adding a UnicodeFilenamePacket in a later PAR2 file changes the target
+// filename, so Par2Verifier restarts scan state and Repair renames the file.
+int testAddPar2UnicodeRestarts()
+{
+  const std::string name = "libpar2_uni";
+  const std::string ascii = name + "_ascii.bin";
+  const std::string unicode = name + "_caf\xc3\xa9.bin";
+  const std::string p1 = name + "_p1.par2";
+  const std::string p2 = name + "_p2.par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {ascii, unicode, p1, p2})
+      remove(f.c_str());
+  };
+  cleanup();
+
+  const std::string data = TestData(4096, 23);
+  WriteTestFile(ascii, data);
+  WriteSet(p1, {ascii}, 1);
+
+  const std::vector<char> p1bytes = ReadFile(p1);
+  const std::string setid(p1bytes.begin() + 32, p1bytes.begin() + 48);
+  const std::string fileid = MD5Text(MD5Text(data.substr(0, 16384))
+                                     + LittleEndian(data.size(), 8) + ascii);
+
+  std::string uni = fileid;
+  for (size_t i = 0; i < unicode.size(); ++i)
+  {
+    const unsigned char c = (unsigned char)unicode[i];
+    if (c == 0xc3u && i + 1 < unicode.size() && (unsigned char)unicode[i + 1] == 0xa9u)
+    {
+      uni += LittleEndian(0x00e9u, 2);
+      ++i;
+    }
+    else
+    {
+      uni += LittleEndian(c, 2);
+    }
+  }
+  uni.append((4 - (uni.size() - fileid.size()) % 4) % 4, '\0');
+  const std::string payload = setid + std::string("PAR 2.0\0UniFileN", 16) + uni;
+  WriteTestFile(p2, std::string("PAR2\0PKT", 8) + LittleEndian(32 + payload.size(), 8)
+                    + MD5Text(payload) + payload);
+
+  bool ok = true;
+  // After Verify(), adding p2 invalidates the stale verify result.
+  {
+    Par2Verifier verifier("");
+    Par2VerifyResult vr{};
+    ok = verifier.AddPar2File(p1, false) == eSuccess
+         && verifier.Verify() == eSuccess
+         && verifier.AddPar2File(p2, false) == eSuccess
+         && !verifier.GetVerifyResult(&vr)
+         && verifier.Verify() == eRepairPossible
+         && verifier.Repair() == eSuccess
+         && DiskFile::FileExists(unicode);
+    if (!ok)
+      std::cerr << "Verify()+AddPar2File(unicode) did not restart and rename" << std::endl;
+  }
+
+  // After VerifyFile(), adding p2 restarts and replays the scanned file.
+  if (ok)
+  {
+    remove(unicode.c_str());
+    WriteTestFile(ascii, data);
+    Par2Verifier verifier("");
+    ok = verifier.AddPar2File(p1, false) == eSuccess
+         && verifier.VerifyFile(ascii) == eSuccess
+         && verifier.AddPar2File(p2, false) == eSuccess
+         && verifier.Repair() == eSuccess
+         && DiskFile::FileExists(unicode);
+    if (!ok)
+      std::cerr << "VerifyFile()+AddPar2File(unicode) did not restart and replay" << std::endl;
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3677,6 +3755,11 @@ int main() {
 
   if (testStaleRenamedList()) {
     std::cerr << "FAILED: testStaleRenamedList" << std::endl;
+    return 1;
+  }
+
+  if (testAddPar2UnicodeRestarts()) {
+    std::cerr << "FAILED: testAddPar2UnicodeRestarts" << std::endl;
     return 1;
   }
 
