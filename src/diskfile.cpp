@@ -61,6 +61,24 @@ DiskFile::Failure::~Failure(void)
     file.errorlog->Record(code, message.str(), name);
 }
 
+static bool IsPathSep(char ch)
+{
+#ifdef _WIN32
+  return ch == PATHSEP[0] || ch == ALTPATHSEP[0];
+#else
+  return ch == PATHSEP[0];
+#endif
+}
+
+static bool HasBasePathPrefix(const std::string &basepath, const std::string &filename)
+{
+  if (basepath.empty() || filename.compare(0, basepath.size(), basepath) != 0)
+    return false;
+
+  return IsPathSep(basepath.back()) ||
+         (filename.size() > basepath.size() && IsPathSep(filename[basepath.size()]));
+}
+
 
 #ifdef _WIN32
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -583,10 +601,12 @@ bool DiskFile::FileExists(std::string filename)
 
 bool DiskFile::HasLinkedDirectory(const std::string &basepath, const std::string &filename)
 {
-  if (filename.compare(0, basepath.size(), basepath) != 0)
+  if (!HasBasePathPrefix(basepath, filename))
     return true;
 
   std::string::size_type offset = basepath.size();
+  while (offset < filename.size() && IsPathSep(filename[offset]))
+    ++offset;
   for (;;)
   {
     std::string::size_type sep = filename.find(PATHSEP[0], offset);
@@ -1216,10 +1236,12 @@ bool DiskFile::FileExists(std::string filename)
 
 bool DiskFile::HasLinkedDirectory(const std::string &basepath, const std::string &filename)
 {
-  if (filename.compare(0, basepath.size(), basepath) != 0)
+  if (!HasBasePathPrefix(basepath, filename))
     return true;
 
   std::string::size_type offset = basepath.size();
+  while (offset < filename.size() && IsPathSep(filename[offset]))
+    ++offset;
   for (;;)
   {
     std::string::size_type sep = filename.find(PATHSEP[0], offset);
@@ -1379,19 +1401,27 @@ static bool IsSameDirectory(const std::wstring &first, const std::wstring &secon
 
 bool DiskFile::IsUnderBasePath(const std::string &basepath, std::string &filename)
 {
-  if (filename.compare(0, basepath.size(), basepath) == 0)
+  if (HasBasePathPrefix(basepath, filename))
     return true;
 
 #ifdef _WIN32
+  if (basepath.empty())
+    return false;
+
   // Found by its separators, as a letter can take a different number of bytes
   // in the other case
+  const bool trailing = IsPathSep(basepath.back());
   std::string::size_type end = 0;
-  for (auto count = std::count(basepath.begin(), basepath.end(), PATHSEP[0]); count > 0; --count)
+  auto count = std::count_if(basepath.begin(), basepath.end(), IsPathSep);
+  if (!trailing)
+    ++count;
+  for (; count > 0; --count)
   {
-    end = filename.find(PATHSEP[0], end);
+    end = filename.find_first_of(PATHSEP ALTPATHSEP, end);
     if (end == std::string::npos)
       return false;
-    ++end;
+    if (count > 1 || trailing)
+      ++end;
   }
 
   std::wstring wbasepath;
