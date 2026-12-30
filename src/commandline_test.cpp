@@ -20,6 +20,8 @@
 
 #include "libpar2internal.h"
 
+#include <chrono>
+#include <iomanip>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -2342,6 +2344,119 @@ int test23() {
   return 0;
 }
 
+// Default block size must keep total rounded source blocks within 32768
+// whenever extrafiles.size() <= 32768, and deduplication must scale well.
+int test24() {
+  const auto t_start = std::chrono::steady_clock::now();
+
+  const std::string root = "test24_minblock";
+#ifdef _WIN32
+  ::CreateDirectoryA(root.c_str(), NULL);
+#else
+  mkdir(root.c_str(), 0755);
+#endif
+
+  const int kSmallFileCount = 31000;
+  const int kFilesPerDir = 1000;
+  const int kDirCount = (kSmallFileCount + kFilesPerDir - 1) / kFilesPerDir;
+  const size_t kBigFileSize = 500000;
+
+  std::vector<std::string> dirs;
+  std::vector<std::string> files;
+  files.reserve(kSmallFileCount + 1);
+
+  std::string filelist;
+  filelist.reserve(static_cast<size_t>(kSmallFileCount) * 32u + 64u);
+
+  int created = 0;
+  for (int d = 0; d < kDirCount && created < kSmallFileCount; ++d) {
+    std::ostringstream dname;
+    dname << root << PATHSEP << "d" << std::setw(2) << std::setfill('0') << d;
+    const std::string dir = dname.str();
+#ifdef _WIN32
+    ::CreateDirectoryA(dir.c_str(), NULL);
+#else
+    mkdir(dir.c_str(), 0755);
+#endif
+    dirs.push_back(dir);
+
+    for (int i = 0; i < kFilesPerDir && created < kSmallFileCount; ++i, ++created) {
+      std::ostringstream fname;
+      fname << dir << PATHSEP << "f" << std::setw(3) << std::setfill('0') << i;
+      const std::string rel = fname.str();
+      {
+        std::ofstream out(rel, std::ios::binary);
+        out.put('x');
+      }
+      files.push_back(rel);
+      filelist += rel;
+      filelist.push_back('\n');
+    }
+  }
+
+  const std::string big_name = root + PATHSEP + "big.bin";
+  {
+    std::vector<char> big(kBigFileSize, 'B');
+    std::ofstream out(big_name, std::ios::binary);
+    out.write(big.data(), static_cast<std::streamsize>(big.size()));
+  }
+  files.push_back(big_name);
+  filelist += big_name;
+  filelist.push_back('\n');
+
+  const std::string list_name = root + PATHSEP + "files.txt";
+  {
+    std::ofstream out(list_name, std::ios::binary);
+    out.write(filelist.data(), static_cast<std::streamsize>(filelist.size()));
+  }
+
+  const auto t_parse_start = std::chrono::steady_clock::now();
+
+  std::ostringstream sout, serr;
+  CommandLine cl(sout, serr);
+  const std::string par_name = root + PATHSEP + "out.par2";
+  const std::string at_list = "@" + list_name;
+  const char *argv[] = {"par2", "create", par_name.c_str(), at_list.c_str()};
+  const bool ok = cl.Parse(4, argv);
+
+  const auto t_end = std::chrono::steady_clock::now();
+  const double setup_ms =
+    std::chrono::duration<double, std::milli>(t_parse_start - t_start).count();
+  const double parse_ms =
+    std::chrono::duration<double, std::milli>(t_end - t_parse_start).count();
+  const double total_ms =
+    std::chrono::duration<double, std::milli>(t_end - t_start).count();
+
+  for (const std::string &f : files)
+    remove(f.c_str());
+  remove(list_name.c_str());
+  for (const std::string &d : dirs) {
+#ifdef _WIN32
+    ::RemoveDirectoryA(d.c_str());
+#else
+    rmdir(d.c_str());
+#endif
+  }
+#ifdef _WIN32
+  ::RemoveDirectoryA(root.c_str());
+#else
+  rmdir(root.c_str());
+#endif
+
+  std::cout << std::fixed << std::setprecision(1)
+            << "test24 timing: setup=" << setup_ms << "ms parse=" << parse_ms
+            << "ms total=" << total_ms << "ms" << std::endl;
+
+  if (!ok || cl.GetSourceBlockCount() > 32768u) {
+    std::cerr << "test24 expected Parse=true and sourceblockcount<=32768, got ok=" << ok
+              << ", blocksize=" << cl.GetBlockSize()
+              << ", sourceblockcount=" << cl.GetSourceBlockCount()
+              << ", stderr=\"" << serr.str() << "\"" << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
 
@@ -2421,6 +2536,10 @@ int main() {
   }
   if (test23()) {
     std::cerr << "FAILED: test23" << std::endl;
+    return 1;
+  }
+  if (test24()) {
+    std::cerr << "FAILED: test24" << std::endl;
     return 1;
   }
 
