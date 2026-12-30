@@ -572,6 +572,43 @@ static bool test_colliding_stripped_basename(void)
   return ok;
 }
 
+// Pair 4: Zero-byte source files never verify or repair to eSuccess.
+static bool test_zero_byte_source_file(void)
+{
+  TempDir dir("empty");
+  if (!dir.Valid())
+    return false;
+
+  std::vector<u8> empty;
+  if (!Write(dir.Join("empty.bin"), empty))
+    return false;
+
+  MD5Hash empty_md5 = Md5(empty);
+  std::vector<u8> filelist;
+  AppendEntry(filelist, INPARITYVOLUME, 0, empty_md5, empty_md5, Utf16("empty.bin"));
+
+  std::string par_path = dir.Join("set.par");
+  std::string p01_path = dir.Join("set.p01");
+  if (!Write(par_path, BuildPar1(kProgramVersionOther, 0, 1, filelist, 0, 0, {})) ||
+      !Write(p01_path, BuildPar1(kProgramVersionOther, 1, 1, filelist, sizeof(PAR1FILEHEADER) + filelist.size(), 0, {})))
+    return false;
+
+  bool ok = true;
+  Result verify_result = RunPar1(par_path, {}, false);
+  if (verify_result != eSuccess)
+  {
+    std::cout << "  verify returned " << verify_result << " (expected " << eSuccess << ")" << std::endl;
+    ok = false;
+  }
+  Result repair_result = RunPar1(par_path, {}, true);
+  if (repair_result != eSuccess)
+  {
+    std::cout << "  repair returned " << repair_result << " (expected " << eSuccess << ")" << std::endl;
+    ok = false;
+  }
+  return ok;
+}
+
 int main(void)
 {
   struct TestCase
@@ -584,6 +621,7 @@ int main(void)
     {"test_offset_and_alloc_wrap", test_offset_and_alloc_wrap},
     {"test_relative_searchpath_extra_dedup", test_relative_searchpath_extra_dedup},
     {"test_colliding_stripped_basename", test_colliding_stripped_basename},
+    {"test_zero_byte_source_file", test_zero_byte_source_file},
   };
 
   int failed = 0;
