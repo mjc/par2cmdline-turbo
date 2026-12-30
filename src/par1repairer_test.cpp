@@ -777,6 +777,46 @@ static bool test_load_recovery_file_state_mutation(void)
   return ok;
 }
 
+// Pair 7: Non-parity entry (status=0) inflates blocksize, rejecting valid .p01.
+static bool test_nonparity_inflates_blocksize(void)
+{
+  TempDir dir("nonparity");
+  if (!dir.Valid())
+    return false;
+
+  std::vector<u8> a_data = MakePattern(100, 2);
+  std::vector<u8> big_data = MakePattern(500, 3);
+  std::vector<u8> filelist;
+  AppendEntry(filelist, INPARITYVOLUME, a_data.size(), Md5(a_data), Md5_16k(a_data), Utf16("a.bin"));
+  AppendEntry(filelist, 0, big_data.size(), Md5(big_data), Md5_16k(big_data), Utf16("big_nonparity.bin"));
+
+  std::string set_par = dir.Join("set.par");
+  std::string a_path = dir.Join("a.bin");
+  u64 dataoffset = sizeof(PAR1FILEHEADER) + filelist.size();
+  if (!Write(set_par, BuildPar1(kProgramVersionOther, 0, 2, filelist, 0, 0, {})) ||
+      !Write(dir.Join("set.p01"), BuildPar1(kProgramVersionOther, 1, 2, filelist, dataoffset, a_data.size(), a_data)) ||
+      !Write(dir.Join("big_nonparity.bin"), big_data))
+    return false;
+
+  std::ostringstream sout;
+  std::ostringstream serr;
+  Result r = RunCli({"par2", "repair", set_par}, sout, serr);
+
+  bool ok = true;
+  if (r != eSuccess)
+  {
+    std::cout << "  repair returned " << r << " (expected " << eSuccess << ")" << std::endl;
+    ok = false;
+  }
+  std::vector<u8> restored;
+  if (!Read(a_path, restored) || restored != a_data)
+  {
+    std::cout << "  a.bin was not restored with expected contents" << std::endl;
+    ok = false;
+  }
+  return ok;
+}
+
 int main(void)
 {
   struct TestCase
@@ -792,6 +832,7 @@ int main(void)
     {"test_zero_byte_source_file", test_zero_byte_source_file},
     {"test_utf16_and_invalid_names", test_utf16_and_invalid_names},
     {"test_load_recovery_file_state_mutation", test_load_recovery_file_state_mutation},
+    {"test_nonparity_inflates_blocksize", test_nonparity_inflates_blocksize},
   };
 
   int failed = 0;
