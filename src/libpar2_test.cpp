@@ -3816,6 +3816,50 @@ int testRestartBadAlloc()
   return ok ? 0 : 1;
 }
 
+// Calling AddPar2File on an already-scanned data file containing zero PAR2
+// packets must not poison packetfiles and block later VerifyFile or Verify.
+int testAddPacketFilePoisonsDataFile()
+{
+  const std::string name = "libpar2_poison_data";
+  const std::string datafile = name + ".data";
+  const std::string setpar = name + ".par2";
+  const std::string volpar = name + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {datafile, setpar, volpar})
+      remove(f.c_str());
+  };
+  cleanup();
+
+  std::string data = TestData(8192, 55);
+  WriteTestFile(datafile, data);
+  Par2Creator creator("");
+  creator.SetSourceFiles({datafile});
+  creator.SetBlockSize(4096);
+  creator.SetRecoveryBlockCount(1);
+  creator.SetRecoveryFileScheme(scUniform, 1);
+
+  Par2Verifier verifier("");
+  bool ok = creator.Create(setpar) == eSuccess
+            && verifier.AddPar2File(setpar, true) == eSuccess
+            && verifier.VerifyFile(datafile) == eSuccess;
+  if (ok)
+  {
+    verifier.AddPar2File(datafile, false);
+    data[0] = (char)(data[0] ^ 0xff);
+    WriteTestFile(datafile, data);
+
+    const Result vf = verifier.VerifyFile(datafile);
+    const Result ver = verifier.Verify();
+    ok = vf == eRepairPossible && ver == eRepairPossible;
+    if (!ok)
+      std::cerr << "VerifyFile=" << vf << " Verify=" << ver
+                << ", expected " << eRepairPossible << std::endl;
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -4008,6 +4052,11 @@ int main() {
 
   if (testRestartBadAlloc()) {
     std::cerr << "FAILED: testRestartBadAlloc" << std::endl;
+    return 1;
+  }
+
+  if (testAddPacketFilePoisonsDataFile()) {
+    std::cerr << "FAILED: testAddPacketFilePoisonsDataFile" << std::endl;
     return 1;
   }
 
