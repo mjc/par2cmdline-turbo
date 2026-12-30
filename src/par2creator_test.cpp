@@ -729,6 +729,46 @@ int testZeroChunkSizeHang() {
   return 0;
 }
 
+// Huge blocksize (~(u64)3) on a 5-byte file must not wrap u64 ceiling
+// division to 0 and trigger SIGFPE in ComputeRecoveryFileCount(scLimited).
+int testBlockSizeOverflowSigfpe() {
+  TempDir dir;
+  std::string err;
+  if (!dir.Create(err))
+  {
+    std::cerr << "testBlockSizeOverflowSigfpe: " << err << std::endl;
+    return 1;
+  }
+
+  const std::string src_path = dir.Join("five.bin");
+  WriteTestFile(src_path, 5);
+  const std::string out_path = dir.Join("overflow.par2");
+
+  std::string detail;
+  const bool ok = RunIsolated([&dir, &src_path, &out_path](std::string &out_detail) -> bool {
+    dir.Disown();
+    Par2Creator creator(dir.Path());
+    creator.SetSourceFiles({src_path});
+    creator.SetBlockSize(~static_cast<u64>(3));
+    creator.SetRecoveryBlockCount(1);
+    creator.SetRecoveryFileScheme(scLimited);
+    const Result rc = creator.Create(out_path);
+    if (rc != eInvalidCommandLineArguments)
+    {
+      out_detail = "expected eInvalidCommandLineArguments, got " + std::to_string((int)rc);
+      return false;
+    }
+    return true;
+  }, 5, detail);
+
+  if (!ok)
+  {
+    std::cerr << "testBlockSizeOverflowSigfpe: " << detail << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -757,6 +797,11 @@ int main() {
 
   if (testZeroChunkSizeHang()) {
     std::cerr << "FAILED: testZeroChunkSizeHang" << std::endl;
+    return 1;
+  }
+
+  if (testBlockSizeOverflowSigfpe()) {
+    std::cerr << "FAILED: testBlockSizeOverflowSigfpe" << std::endl;
     return 1;
   }
 
