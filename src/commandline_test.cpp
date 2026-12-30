@@ -2279,6 +2279,28 @@ int test21() {
   return failed ? 1 : 0;
 }
 
+// Empty -a argument must be rejected instead of stealing the first source file.
+int test22() {
+  std::ofstream("test22_file1.bin") << "file1 payload\n";
+  std::ofstream("test22_file2.bin") << "file2 payload\n";
+
+  std::ostringstream sout, serr;
+  CommandLine cl(sout, serr);
+  const char *argv[] = {"par2", "create", "-a", "", "test22_file1.bin", "test22_file2.bin"};
+  const bool ok = cl.Parse(6, argv);
+
+  remove("test22_file1.bin");
+  remove("test22_file2.bin");
+
+  if (ok) {
+    std::cerr << "test22 expected Parse to reject empty -a, got parfilename=\""
+              << cl.GetParFilename() << "\", extrafiles.size()=" << cl.GetExtraFiles().size()
+              << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
 
@@ -2350,6 +2372,10 @@ int main() {
   }
   if (test21()) {
     std::cerr << "FAILED: test21" << std::endl;
+    return 1;
+  }
+  if (test22()) {
+    std::cerr << "FAILED: test22" << std::endl;
     return 1;
   }
 
