@@ -246,6 +246,23 @@ static bool Write(const std::string &filename, const std::vector<u8> &data)
   return Write(filename, data.empty() ? 0 : data.data(), data.size());
 }
 
+static bool Read(const std::string &filename, std::vector<u8> &out)
+{
+  out.clear();
+  DiskFile df;
+  if (!df.Open(filename))
+    return false;
+  u64 size = df.FileSize();
+  out.resize(static_cast<size_t>(size));
+  if (size > 0 && !df.Read(0, out.data(), static_cast<size_t>(size)))
+  {
+    df.Close();
+    out.clear();
+    return false;
+  }
+  return df.Close();
+}
+
 static std::vector<u16> Utf16(const std::string &s)
 {
   std::vector<u16> out;
@@ -487,6 +504,74 @@ static bool test_relative_searchpath_extra_dedup(void)
   return ok;
 }
 
+// Pair 3: Colliding stripped basenames overwrite a.bin and trip assert(success).
+static bool test_colliding_stripped_basename(void)
+{
+  TempDir dir("collide");
+  if (!dir.Valid())
+    return false;
+
+  std::vector<u8> d1 = MakePattern(64, 11);
+  std::vector<u8> d2 = MakePattern(64, 22);
+  std::vector<u8> filelist;
+  AppendEntry(filelist, INPARITYVOLUME, d1.size(), Md5(d1), Md5_16k(d1), Utf16("dir1/a.bin"));
+  AppendEntry(filelist, INPARITYVOLUME, d2.size(), Md5(d2), Md5_16k(d2), Utf16("dir2/a.bin"));
+
+  std::string set_par = dir.Join("set.par");
+  std::string e1_path = dir.Join("e1.bin");
+  std::string e2_path = dir.Join("e2.bin");
+  if (!Write(set_par, BuildPar1(kProgramVersionOther, 0, 2, filelist, 0, 0, {})) ||
+      !Write(e1_path, d1) ||
+      !Write(e2_path, d2))
+    return false;
+
+  bool ok = true;
+#ifndef _WIN32
+  std::cout.flush();
+  std::fflush(stdout);
+  std::fflush(stderr);
+  pid_t pid = fork();
+  if (pid < 0)
+    return false;
+  if (pid == 0)
+  {
+    alarm(10);
+    std::ostringstream sout;
+    std::ostringstream serr;
+    Result r = RunCli({"par2", "repair", set_par, e1_path, e2_path}, sout, serr);
+    _exit(r == eFileIOError ? 0 : 2);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid)
+    return false;
+  if (WIFSIGNALED(status))
+  {
+    std::cout << "  child crashed with signal " << WTERMSIG(status) << std::endl;
+    ok = false;
+  }
+  else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+  {
+    std::cout << "  child exited abnormally (status=" << status << ")" << std::endl;
+    ok = false;
+  }
+#else
+  std::ostringstream sout;
+  std::ostringstream serr;
+  if (RunCli({"par2", "repair", set_par, e1_path, e2_path}, sout, serr) != eFileIOError)
+    ok = false;
+#endif
+
+  std::vector<u8> e1_after;
+  std::vector<u8> e2_after;
+  if (!Read(e1_path, e1_after) || e1_after != d1 ||
+      !Read(e2_path, e2_after) || e2_after != d2)
+  {
+    std::cout << "  input file data was destroyed or moved" << std::endl;
+    ok = false;
+  }
+  return ok;
+}
+
 int main(void)
 {
   struct TestCase
@@ -498,6 +583,7 @@ int main(void)
   const TestCase tests[] = {
     {"test_offset_and_alloc_wrap", test_offset_and_alloc_wrap},
     {"test_relative_searchpath_extra_dedup", test_relative_searchpath_extra_dedup},
+    {"test_colliding_stripped_basename", test_colliding_stripped_basename},
   };
 
   int failed = 0;
