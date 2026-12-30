@@ -29,6 +29,7 @@
 #include <cxxopts.hpp>
 #include <set>
 #include <sstream>
+#include <unordered_set>
 
 #ifdef _MSC_VER
 #ifdef _DEBUG
@@ -1097,6 +1098,7 @@ bool CommandLine::CheckValuesAndSetDefaults() {
 
 
   // check extrafiles
+  std::unordered_set<std::string> seen_extrafiles;
   std::list<std::string>::iterator rawfilenames_fn;
   for (rawfilenames_fn = rawfilenames.begin(); rawfilenames_fn != rawfilenames.end(); ++rawfilenames_fn)
   {
@@ -1124,7 +1126,7 @@ bool CommandLine::CheckValuesAndSetDefaults() {
       {
         sout << "Skipping 0 byte file: " << filename << std::endl;
       }
-      else if (extrafiles.end() != std::find(extrafiles.begin(), extrafiles.end(), filename))
+      else if (!seen_extrafiles.insert(filename).second)
       {
         sout << "Skipping duplicate filename: " << filename << std::endl;
       }
@@ -1216,20 +1218,34 @@ bool CommandLine::CheckValuesAndSetDefaults() {
     // count stays within the PAR2 limit of 32768.
     if (blockcount == 0 && blocksize == 0)
     {
+        std::vector<u64> filesizes;
+        filesizes.reserve(extrafiles.size());
         u64 totalsize = 0;
-        for (auto &f : extrafiles)
-            totalsize += filesize_cache.get(f);
+        for (const auto &f : extrafiles)
+        {
+            const u64 size = filesize_cache.get(f);
+            filesizes.push_back(size);
+            totalsize += size;
+        }
 
         blocksize = (totalsize + 1999) / 2000; // 2000 = target (previous default)
         blocksize = std::max(blocksize, (u64)4);
         blocksize = (blocksize + 3) & ~3;
 
-        u64 minblocksize = (totalsize + 32767) / 32768; // 32768 = maximum PAR2
-        minblocksize = std::max(minblocksize, (u64)4);
-        minblocksize = (minblocksize + 3) & ~3;
+        u64 blocks = 0;
+        for (const u64 size : filesizes)
+            blocks += (size + blocksize - 1) / blocksize;
 
-        if (blocksize < minblocksize)
-            blocksize = minblocksize;
+        if (blocks > 32768 && filesizes.size() <= 32768)
+        {
+            std::string error;
+            u64 minblocksize = 0;
+            if (ComputeBlockSizeFromCount(&error, &minblocksize, 32768, filesizes) &&
+                blocksize < minblocksize)
+            {
+                blocksize = minblocksize;
+            }
+        }
     }
 
     // If no recovery file size scheme is specified then use Variable
