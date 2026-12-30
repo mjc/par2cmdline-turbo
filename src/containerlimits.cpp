@@ -97,8 +97,8 @@ u32 LimitCpus(const u32 cpus, const FileReader &read)
   {
     // Version 2 has the quota and the period in one file, version 1 in two
     std::istringstream text(read(directory + "/cpu.max")
-                            + read(directory + "/cpu.cfs_quota_us")
-                            + read(directory + "/cpu.cfs_period_us"));
+                            + '\n' + read(directory + "/cpu.cfs_quota_us")
+                            + '\n' + read(directory + "/cpu.cfs_period_us"));
     i64 quota = 0;
     i64 period = 0;
     if (text >> quota >> period && quota > 0 && period > 0)

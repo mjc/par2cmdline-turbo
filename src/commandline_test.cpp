@@ -20,6 +20,8 @@
 
 #include "libpar2internal.h"
 
+#include <chrono>
+#include <iomanip>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -172,6 +174,34 @@ int test6() {
   if (recoveryblockcount != 1) {
     std::cerr << "ComputeRecoveryBlockCount 1% of 10 is still positive" << std::endl;
     std::cerr << "   it returned " << recoveryblockcount << std::endl;
+    return 1;
+  }
+
+  // Large redundancy must not wrap u32 and must be rejected above 65536 blocks.
+  const u32 direct = ComputeRecoveryBlockCountFromRedundancy(100u, 42949673u);
+  if (direct < 65536u) {
+    std::cerr << "ComputeRecoveryBlockCountFromRedundancy overflowed for 100 * 42949673%"
+              << std::endl;
+    std::cerr << "   it returned " << direct << std::endl;
+    return 1;
+  }
+
+  recoveryblockcount = 0;
+  std::ostringstream serr;
+  success = CommandLine::ComputeRecoveryBlockCount(serr,
+						   &recoveryblockcount,
+						   100,
+						   4,
+						   0,
+						   scVariable,
+						   0,
+						   false,
+						   42949673u,
+						   0,
+						   40,
+						   0);
+  if (success) {
+    std::cerr << "ComputeRecoveryBlockCount should fail when redundancy overflows u32" << std::endl;
     return 1;
   }
 
@@ -1835,6 +1865,19 @@ int test12() {
     return 1;
   }
 
+  // Two separate version flags must include copyright text just like -VV.
+  const char *double_version_cases[][3] = {
+    {"par2", "-V", "-V"},
+    {"par2", "--version", "--version"},
+  };
+  for (const char *const *argv : double_version_cases) {
+    std::ostringstream sout, serr;
+    CommandLine cl(sout, serr);
+    if (!cl.Parse(3, argv) || sout.str().find("Copyright") == std::string::npos) {
+      std::cerr << "test12 expected Copyright for " << argv[1] << " " << argv[2] << std::endl;
+      return 1;
+    }
+  }
 
   return 0;
 }
@@ -2135,6 +2178,285 @@ int test18() {
   return result;
 }
 
+// Existing non-PAR files containing a dot must be rejected by SetParFilename.
+int test19() {
+  std::ofstream("test19_archive.zip") << "not a par2 file\n";
+  std::ofstream("test19_foo.par2") << "dummy par2 file\n";
+
+  std::ostringstream sout1, serr1;
+  CommandLine cl1(sout1, serr1);
+  const char *argv1[] = {"par2", "verify", "-a", "test19_archive.zip", "test19_foo.par2"};
+  const bool ok1 = cl1.Parse(5, argv1);
+
+  std::ostringstream sout2, serr2;
+  CommandLine cl2(sout2, serr2);
+  const char *argv2[] = {"par2", "verify", "test19_archive.zip", "test19_foo.par2"};
+  const bool ok2 = cl2.Parse(4, argv2);
+
+  remove("test19_archive.zip");
+  remove("test19_foo.par2");
+
+  if (ok1 || ok2) {
+    std::cerr << "test19 expected Parse to reject non-PAR file: -a ok=" << ok1
+              << ", positional ok=" << ok2 << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
+// Single-file create fallback must reject a file outside -B basepath.
+int test20() {
+#ifdef _WIN32
+  ::CreateDirectoryW(L"test20_otherdir", NULL);
+#else
+  mkdir("test20_otherdir", 0755);
+#endif
+  std::ofstream("test20_input.txt") << "outside basepath\n";
+
+  std::ostringstream sout, serr;
+  CommandLine cl(sout, serr);
+  const char *argv[] = {"par2", "create", "-B", "test20_otherdir", "test20_input.txt"};
+  const bool ok = cl.Parse(5, argv);
+
+  remove("test20_input.txt");
+#ifdef _WIN32
+  ::RemoveDirectoryW(L"test20_otherdir");
+#else
+  rmdir("test20_otherdir");
+#endif
+
+  if (ok) {
+    std::cerr << "test20 expected Parse to reject file outside -B basepath"
+              << ", got basepath=\"" << cl.GetBasePath() << "\""
+              << ", extrafiles.size()=" << cl.GetExtraFiles().size() << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
+// "--" must protect "@<file>" and bare "@" from list-file parsing.
+int test21() {
+  std::ofstream("@test21_input.txt") << "literal at-prefixed file\n";
+  std::ofstream("@") << "literal bare at file\n";
+  std::ofstream("test21_decoy.txt") << "decoy list entry\n";
+
+  bool failed = false;
+
+  {
+    std::ostringstream sout, serr;
+    CommandLine cl(sout, serr);
+    const char *argv[] = {"par2", "create", "test21_foo.par2", "--", "@test21_input.txt"};
+    const bool ok = cl.Parse(5, argv);
+    const std::string expected = DiskFile::GetCanonicalPathname("@test21_input.txt");
+    const std::vector<std::string> &extra = cl.GetExtraFiles();
+    if (!ok || extra.size() != 1 || extra[0] != expected) {
+      std::cerr << "test21 @file after --: ok=" << ok << ", extrafiles.size()=" << extra.size()
+                << std::endl;
+      failed = true;
+    }
+  }
+
+  {
+    std::istringstream fake_stdin("test21_decoy.txt\n");
+    std::streambuf *orig_cin = std::cin.rdbuf(fake_stdin.rdbuf());
+    std::ostringstream sout, serr;
+    CommandLine cl(sout, serr);
+    const char *argv[] = {"par2", "create", "test21_foo2.par2", "--", "@"};
+    const bool ok = cl.Parse(5, argv);
+    std::cin.rdbuf(orig_cin);
+
+    const std::string expected = DiskFile::GetCanonicalPathname("@");
+    const std::vector<std::string> &extra = cl.GetExtraFiles();
+    if (!ok || extra.size() != 1 || extra[0] != expected) {
+      std::cerr << "test21 bare @ after --: ok=" << ok << ", extrafiles.size()=" << extra.size()
+                << std::endl;
+      failed = true;
+    }
+  }
+
+  {
+    std::ostringstream sout, serr;
+    CommandLine cl(sout, serr);
+    const char *argv[] = {"par2", "create", "-a", "test21_foo3.par2", "--", "@test21_input.txt"};
+    const bool ok = cl.Parse(6, argv);
+    const std::string expected = DiskFile::GetCanonicalPathname("@test21_input.txt");
+    const std::vector<std::string> &extra = cl.GetExtraFiles();
+    if (!ok || extra.size() != 1 || extra[0] != expected) {
+      std::cerr << "test21 -a with @file after --: ok=" << ok
+                << ", extrafiles.size()=" << extra.size() << std::endl;
+      failed = true;
+    }
+  }
+
+  remove("@test21_input.txt");
+  remove("@");
+  remove("test21_decoy.txt");
+  return failed ? 1 : 0;
+}
+
+// Empty -a argument must be rejected instead of stealing the first source file.
+int test22() {
+  std::ofstream("test22_file1.bin") << "file1 payload\n";
+  std::ofstream("test22_file2.bin") << "file2 payload\n";
+
+  std::ostringstream sout, serr;
+  CommandLine cl(sout, serr);
+  const char *argv[] = {"par2", "create", "-a", "", "test22_file1.bin", "test22_file2.bin"};
+  const bool ok = cl.Parse(6, argv);
+
+  remove("test22_file1.bin");
+  remove("test22_file2.bin");
+
+  if (ok) {
+    std::cerr << "test22 expected Parse to reject empty -a, got parfilename=\""
+              << cl.GetParFilename() << "\", extrafiles.size()=" << cl.GetExtraFiles().size()
+              << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
+// Leading UTF-8 BOM in @listfile must not drop the first listed file.
+int test23() {
+  std::ofstream("test23_f1.bin") << "file1 payload\n";
+  std::ofstream("test23_f2.bin") << "file2 payload\n";
+  {
+    std::ofstream list("test23_list.txt", std::ios::binary);
+    list << "\xEF\xBB\xBF" << "test23_f1.bin\ntest23_f2.bin\n";
+  }
+
+  std::ostringstream sout, serr;
+  CommandLine cl(sout, serr);
+  const char *argv[] = {"par2", "create", "test23.par2", "@test23_list.txt"};
+  const bool ok = cl.Parse(4, argv);
+
+  remove("test23_f1.bin");
+  remove("test23_f2.bin");
+  remove("test23_list.txt");
+
+  const std::string expected1 = DiskFile::GetCanonicalPathname("test23_f1.bin");
+  const std::vector<std::string> &extra = cl.GetExtraFiles();
+  if (!ok || extra.size() != 2 || extra[0] != expected1) {
+    std::cerr << "test23 expected 2 files starting with " << expected1
+              << ", got ok=" << ok << ", extrafiles.size()=" << extra.size() << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
+// Default block size must keep total rounded source blocks within 32768
+// whenever extrafiles.size() <= 32768, and deduplication must scale well.
+int test24() {
+  const auto t_start = std::chrono::steady_clock::now();
+
+  const std::string root = "test24_minblock";
+#ifdef _WIN32
+  ::CreateDirectoryA(root.c_str(), NULL);
+#else
+  mkdir(root.c_str(), 0755);
+#endif
+
+  const int kSmallFileCount = 31000;
+  const int kFilesPerDir = 1000;
+  const int kDirCount = (kSmallFileCount + kFilesPerDir - 1) / kFilesPerDir;
+  const size_t kBigFileSize = 500000;
+
+  std::vector<std::string> dirs;
+  std::vector<std::string> files;
+  files.reserve(kSmallFileCount + 1);
+
+  std::string filelist;
+  filelist.reserve(static_cast<size_t>(kSmallFileCount) * 32u + 64u);
+
+  int created = 0;
+  for (int d = 0; d < kDirCount && created < kSmallFileCount; ++d) {
+    std::ostringstream dname;
+    dname << root << PATHSEP << "d" << std::setw(2) << std::setfill('0') << d;
+    const std::string dir = dname.str();
+#ifdef _WIN32
+    ::CreateDirectoryA(dir.c_str(), NULL);
+#else
+    mkdir(dir.c_str(), 0755);
+#endif
+    dirs.push_back(dir);
+
+    for (int i = 0; i < kFilesPerDir && created < kSmallFileCount; ++i, ++created) {
+      std::ostringstream fname;
+      fname << dir << PATHSEP << "f" << std::setw(3) << std::setfill('0') << i;
+      const std::string rel = fname.str();
+      {
+        std::ofstream out(rel, std::ios::binary);
+        out.put('x');
+      }
+      files.push_back(rel);
+      filelist += rel;
+      filelist.push_back('\n');
+    }
+  }
+
+  const std::string big_name = root + PATHSEP + "big.bin";
+  {
+    std::vector<char> big(kBigFileSize, 'B');
+    std::ofstream out(big_name, std::ios::binary);
+    out.write(big.data(), static_cast<std::streamsize>(big.size()));
+  }
+  files.push_back(big_name);
+  filelist += big_name;
+  filelist.push_back('\n');
+
+  const std::string list_name = root + PATHSEP + "files.txt";
+  {
+    std::ofstream out(list_name, std::ios::binary);
+    out.write(filelist.data(), static_cast<std::streamsize>(filelist.size()));
+  }
+
+  const auto t_parse_start = std::chrono::steady_clock::now();
+
+  std::ostringstream sout, serr;
+  CommandLine cl(sout, serr);
+  const std::string par_name = root + PATHSEP + "out.par2";
+  const std::string at_list = "@" + list_name;
+  const char *argv[] = {"par2", "create", par_name.c_str(), at_list.c_str()};
+  const bool ok = cl.Parse(4, argv);
+
+  const auto t_end = std::chrono::steady_clock::now();
+  const double setup_ms =
+    std::chrono::duration<double, std::milli>(t_parse_start - t_start).count();
+  const double parse_ms =
+    std::chrono::duration<double, std::milli>(t_end - t_parse_start).count();
+  const double total_ms =
+    std::chrono::duration<double, std::milli>(t_end - t_start).count();
+
+  for (const std::string &f : files)
+    remove(f.c_str());
+  remove(list_name.c_str());
+  for (const std::string &d : dirs) {
+#ifdef _WIN32
+    ::RemoveDirectoryA(d.c_str());
+#else
+    rmdir(d.c_str());
+#endif
+  }
+#ifdef _WIN32
+  ::RemoveDirectoryA(root.c_str());
+#else
+  rmdir(root.c_str());
+#endif
+
+  std::cout << std::fixed << std::setprecision(1)
+            << "test24 timing: setup=" << setup_ms << "ms parse=" << parse_ms
+            << "ms total=" << total_ms << "ms" << std::endl;
+
+  if (!ok || cl.GetSourceBlockCount() > 32768u) {
+    std::cerr << "test24 expected Parse=true and sourceblockcount<=32768, got ok=" << ok
+              << ", blocksize=" << cl.GetBlockSize()
+              << ", sourceblockcount=" << cl.GetSourceBlockCount()
+              << ", stderr=\"" << serr.str() << "\"" << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
 
@@ -2194,6 +2516,30 @@ int main() {
   }
   if (test18()) {
     std::cerr << "FAILED: test18" << std::endl;
+    return 1;
+  }
+  if (test19()) {
+    std::cerr << "FAILED: test19" << std::endl;
+    return 1;
+  }
+  if (test20()) {
+    std::cerr << "FAILED: test20" << std::endl;
+    return 1;
+  }
+  if (test21()) {
+    std::cerr << "FAILED: test21" << std::endl;
+    return 1;
+  }
+  if (test22()) {
+    std::cerr << "FAILED: test22" << std::endl;
+    return 1;
+  }
+  if (test23()) {
+    std::cerr << "FAILED: test23" << std::endl;
+    return 1;
+  }
+  if (test24()) {
+    std::cerr << "FAILED: test24" << std::endl;
     return 1;
   }
 

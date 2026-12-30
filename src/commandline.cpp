@@ -29,6 +29,7 @@
 #include <cxxopts.hpp>
 #include <set>
 #include <sstream>
+#include <unordered_set>
 
 #ifdef _MSC_VER
 #ifdef _DEBUG
@@ -143,7 +144,7 @@ static std::string OptionLabel(const cxxopts::Options &parser, const std::string
 }
 
 // Where the names start in args: at the first argument which is neither an
-// option, the value of one, nor a list file, or at the end after a "--" or
+// option, the value of one, nor a list file, at the first "--", or at the end
 // when there are none
 static std::size_t FirstName(const cxxopts::Options &parser, const std::vector<const char *> &args)
 {
@@ -153,7 +154,7 @@ static std::size_t FirstName(const cxxopts::Options &parser, const std::vector<c
   {
     const std::string arg = args[i];
     if (arg == "--")
-      break;
+      return i;
     if (arg.empty() || arg[0] == '@')
       continue;
     if (arg[0] != '-' || arg.size() == 1)
@@ -400,6 +401,11 @@ bool CommandLine::ReadArgs(int argc, const char * const *argv)
       else if (argv[0] == std::string("-V") || argv[0] == std::string("--version"))
       {
 	showversion();
+	if (argc > 1 && (argv[1] == std::string("-V") || argv[1] == std::string("--version")))
+	{
+	  sout << '\n';
+	  banner();
+	}
 	return true;
       }
       else if (argv[0] == std::string("-VV"))
@@ -913,24 +919,29 @@ bool CommandLine::ReadArgs(int argc, const char * const *argv)
 
   // The lists and names among the options, then the PAR2 file, the files,
   // and the lists of them, where the first "--" is not a name
-  std::vector<std::string> arguments;
+  std::vector<std::pair<std::string, bool> > arguments;
   if (result.count("files"))
-    arguments = result["files"].as<std::vector<std::string> >();
+  {
+    for (const std::string &file : result["files"].as<std::vector<std::string> >())
+      arguments.push_back(std::make_pair(file, false));
+  }
   bool separated = false;
   for (std::size_t i = names; i < args.size(); i++)
   {
     if (!separated && 0 == strcmp(args[i], "--"))
       separated = true;
     else
-      arguments.push_back(args[i]);
+      arguments.push_back(std::make_pair(args[i], separated));
   }
 
-  for (const std::string &arg : arguments)
+  for (const auto &entry : arguments)
   {
+    const std::string &arg = entry.first;
+    const bool literal = entry.second;
     if (arg.empty())
       continue;
 
-    if (arg[0] == '@') // Handle list files
+    if (!literal && arg[0] == '@') // Handle list files
     {
       std::istream* input = nullptr;
       std::ifstream listfile;
@@ -953,8 +964,16 @@ bool CommandLine::ReadArgs(int argc, const char * const *argv)
       }
 
       std::string line;
+      bool first_line = true;
       while (std::getline(*input, line))
       {
+        if (first_line)
+        {
+          first_line = false;
+          if (line.compare(0, 3, "\xEF\xBB\xBF") == 0)
+            line.erase(0, 3);
+        }
+
         // 2. Trim whitespace, and skip whitespace-only lines
         size_t first = line.find_first_not_of(" \t\r\n");
         if (first == std::string::npos)
@@ -1079,6 +1098,7 @@ bool CommandLine::CheckValuesAndSetDefaults() {
 
 
   // check extrafiles
+  std::unordered_set<std::string> seen_extrafiles;
   std::list<std::string>::iterator rawfilenames_fn;
   for (rawfilenames_fn = rawfilenames.begin(); rawfilenames_fn != rawfilenames.end(); ++rawfilenames_fn)
   {
@@ -1106,7 +1126,7 @@ bool CommandLine::CheckValuesAndSetDefaults() {
       {
         sout << "Skipping 0 byte file: " << filename << std::endl;
       }
-      else if (extrafiles.end() != std::find(extrafiles.begin(), extrafiles.end(), filename))
+      else if (!seen_extrafiles.insert(filename).second)
       {
         sout << "Skipping duplicate filename: " << filename << std::endl;
       }
@@ -1163,11 +1183,13 @@ bool CommandLine::CheckValuesAndSetDefaults() {
         // In that case check to see if the file exists, and if it does
         // assume that you wish to create par2 files for it.
 
+        std::string filename = parfilename;
         u64 filesize = 0;
-        if (DiskFile::FileExists(parfilename) &&
-            (filesize = DiskFile::GetFileSize(parfilename)) > 0)
+        if (DiskFile::FileExists(filename) &&
+            DiskFile::IsUnderBasePath(basepath, filename) &&
+            (filesize = DiskFile::GetFileSize(filename)) > 0)
         {
-          extrafiles.push_back(parfilename);
+          extrafiles.push_back(filename);
         }
         else
         {
@@ -1196,20 +1218,34 @@ bool CommandLine::CheckValuesAndSetDefaults() {
     // count stays within the PAR2 limit of 32768.
     if (blockcount == 0 && blocksize == 0)
     {
+        std::vector<u64> filesizes;
+        filesizes.reserve(extrafiles.size());
         u64 totalsize = 0;
-        for (auto &f : extrafiles)
-            totalsize += filesize_cache.get(f);
+        for (const auto &f : extrafiles)
+        {
+            const u64 size = filesize_cache.get(f);
+            filesizes.push_back(size);
+            totalsize += size;
+        }
 
         blocksize = (totalsize + 1999) / 2000; // 2000 = target (previous default)
         blocksize = std::max(blocksize, (u64)4);
         blocksize = (blocksize + 3) & ~3;
 
-        u64 minblocksize = (totalsize + 32767) / 32768; // 32768 = maximum PAR2
-        minblocksize = std::max(minblocksize, (u64)4);
-        minblocksize = (minblocksize + 3) & ~3;
+        u64 blocks = 0;
+        for (const u64 size : filesizes)
+            blocks += (size + blocksize - 1) / blocksize;
 
-        if (blocksize < minblocksize)
-            blocksize = minblocksize;
+        if (blocks > 32768 && filesizes.size() <= 32768)
+        {
+            std::string error;
+            u64 minblocksize = 0;
+            if (ComputeBlockSizeFromCount(&error, &minblocksize, 32768, filesizes) &&
+                blocksize < minblocksize)
+            {
+                blocksize = minblocksize;
+            }
+        }
     }
 
     // If no recovery file size scheme is specified then use Variable
@@ -1378,6 +1414,12 @@ bool CommandLine::SetParFilename(std::string filename)
 {
   bool result = false;
 
+  if (filename.empty())
+  {
+    serr << "par2 file must not be empty." << std::endl;
+    return result;
+  }
+
 #ifndef _WIN32
   std::string::size_type where;
 
@@ -1415,7 +1457,7 @@ bool CommandLine::SetParFilename(std::string filename)
         version = verPar1;
       }
 
-      if (DiskFile::FileExists(filename)) {
+      if (version != verUnknown && DiskFile::FileExists(filename)) {
         result = true;
       }
     }

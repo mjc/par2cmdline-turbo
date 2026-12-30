@@ -88,6 +88,12 @@ int main() {
     {"/sys/fs/cgroup/cpu/cpu.cfs_period_us", "100000\n"},
   }, (u64)64 << 30, 20);
 
+  failed |= Expect("version 1 without trailing newlines", {
+    {"/proc/self/cgroup", "3:cpu,cpuacct:/\n"},
+    {"/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "300000"},
+    {"/sys/fs/cgroup/cpu/cpu.cfs_period_us", "100000"},
+  }, (u64)64 << 30, 3);
+
   if (failed)
     return 1;
 

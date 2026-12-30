@@ -1509,7 +1509,8 @@ bool ComputeBlockSizeFromCount(std::string *error,
 // and at least one.
 u32 ComputeRecoveryBlockCountFromRedundancy(u32 sourceblockcount, u32 redundancy)
 {
-  return std::max<u32>((sourceblockcount * redundancy + 50) / 100, 1);
+  const u64 blocks = ((u64)sourceblockcount * (u64)redundancy + 50) / 100;
+  return (u32)std::min<u64>(std::max<u64>(blocks, 1), std::numeric_limits<u32>::max());
 }
 
 } // namespace par2
