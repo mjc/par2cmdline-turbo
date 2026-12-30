@@ -512,10 +512,10 @@ bool Par2SetCreator::CalculateProcessBlockSize(void)
   else
   {
     // Would single pass processing use too much memory
-    if (blocksize * recoveryblockcount > memorylimit)
+    if (blocksize > memorylimit / recoveryblockcount)
     {
       // Pick a size that is small enough
-      chunksize = ~3 & (memorylimit / recoveryblockcount);
+      chunksize = ~(size_t)3 & (memorylimit / recoveryblockcount);
 
       deferhashcomputation = false;
     }
@@ -530,6 +530,12 @@ bool Par2SetCreator::CalculateProcessBlockSize(void)
     {
       chunksize = MAX_CHUNK_SIZE;
       deferhashcomputation = false;
+    }
+
+    if (chunksize == 0)
+    {
+      errorlog.Record(ecOutOfMemory, "Not enough memory to process the recovery blocks");
+      return false;
     }
   }
 
