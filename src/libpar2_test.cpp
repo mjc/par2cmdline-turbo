@@ -3794,6 +3794,94 @@ int testFindMatchSameBlocksReclaim()
   return ok ? 0 : 1;
 }
 
+int testUnverifiableFileMatching()
+{
+  const size_t blocksize = 4096;
+  const std::string base = "libpar2_unverifiable";
+  const std::string fa = base + "_a";
+  const std::string fb = base + "_b";
+  const std::string eb = base + "_wrong_b";
+  const std::string par = base + ".par2";
+  auto cleanup = [&]() {
+    for (const char *p : {fa.c_str(), fb.c_str(), eb.c_str(), par.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  bool ok = true;
+
+  // 6A: Rename-only mode matches a renamed unverifiable non-recoverable file.
+  {
+    const std::string a = TestData(blocksize, 51);
+    const std::string b = TestData(blocksize, 52);
+    WriteTestFile(fa, a);
+    WriteTestFile(fb, b);
+    WriteTestFile(eb, b);
+    WriteSet(par, {fa, fb}, 1, 1);
+    remove(fb.c_str());
+
+    Par2Verifier verifier("");
+    verifier.SetRenameOnly(true);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      const Result r = verifier.Verify({eb});
+      ok = verifier.GetVerifyResult(&vr) && r == eRepairPossible && vr.renamedfilecount == 1;
+      if (!ok)
+        std::cerr << "6A expected renamed=1, got result=" << r
+                  << " renamed=" << vr.renamedfilecount << std::endl;
+    }
+  }
+
+  // 6B: FileHasher::GetHashes sets hashfull when filesize == 16384 and wholefile is false.
+  if (ok)
+  {
+    const std::string data = TestData(16384, 53);
+    const std::string md5 = MD5Text(data);
+    MD5Hash expected, hfull, h16k;
+    memcpy(expected.hash, md5.data(), 16);
+    memset(hfull.hash, 0xaa, 16);
+    memset(h16k.hash, 0x55, 16);
+
+    FileHasher fh(Backends(), false);
+    fh.Update(0, data.data(), data.size());
+    fh.GetHashes(16384, hfull, h16k);
+    ok = (hfull == expected && hfull == h16k);
+    if (!ok)
+      std::cerr << "6B FileHasher::GetHashes left hashfull unset at 16384 bytes" << std::endl;
+  }
+
+  // 6C: ScanDataFileAligned computes hashfull when unverifiable source files exist.
+  if (ok)
+  {
+    const std::string s0 = TestData(blocksize, 54);
+    const std::string a = s0 + TestData(blocksize, 55) + TestData(blocksize, 56) + TestData(blocksize, 57);
+    const std::string b = s0 + TestData(blocksize, 58) + TestData(blocksize, 59) + TestData(blocksize, 60);
+    WriteTestFile(fa, a);
+    WriteTestFile(fb, b);
+    WriteSet(par, {fa, fb}, 1, 1);
+    remove(fb.c_str());
+    WriteTestFile(fa, b);
+
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(2, 2);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify();
+      ok = verifier.GetVerifyResult(&vr) && vr.renamedfilecount == 1 && vr.missingfilecount == 0;
+      if (!ok)
+        std::cerr << "6C expected renamed=1 missing=0, got renamed="
+                  << vr.renamedfilecount << " missing=" << vr.missingfilecount << std::endl;
+    }
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3981,6 +4069,11 @@ int main() {
 
   if (testFindMatchSameBlocksReclaim()) {
     std::cerr << "FAILED: testFindMatchSameBlocksReclaim" << std::endl;
+    return 1;
+  }
+
+  if (testUnverifiableFileMatching()) {
+    std::cerr << "FAILED: testUnverifiableFileMatching" << std::endl;
     return 1;
   }
 
