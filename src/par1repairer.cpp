@@ -460,10 +460,6 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
               ((fileentry->entrysize - sizeof(PAR1FILEENTRY)) % 2) != 0)
             break;
 
-          // Check the file size
-          if (newblocksize < fileentry->filesize)
-            newblocksize = fileentry->filesize;
-
           // Copy whole of file entry
           memcpy((void*)fileentry, (void*)current, (size_t)(u64)fileentry->entrysize);
 
@@ -476,6 +472,10 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
           }
           if (fileentry->status & INPARITYVOLUME)
           {
+            // Check the file size
+            if (newblocksize < fileentry->filesize)
+              newblocksize = fileentry->filesize;
+
             sourcefiles.push_back(sourcefile);
           }
           else
