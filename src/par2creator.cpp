@@ -174,6 +174,23 @@ void Par2SetCreator::ApplyThreadCounts(const u32 nthreads, const u32 _filethread
   filethreads = std::max(1u, std::min(_filethreads != 0 ? _filethreads : filethreads, totalthreads));
 }
 
+// Check that the chosen recovery file scheme and count can be allocated
+// without overflowing shift arithmetic.
+static bool ValidateRecoveryFileCount(std::string *error,
+                                      Scheme recoveryfilescheme,
+                                      u32 recoveryfilecount,
+                                      u32 recoveryblockcount)
+{
+  if (recoveryblockcount > 0 && recoveryfilescheme == scVariable && recoveryfilecount > 31)
+  {
+    if (error)
+      *error = "Too many recovery files for the variable scheme";
+    return false;
+  }
+
+  return true;
+}
+
 // Work out the shape of the set, and check that it can be written
 Result Par2SetCreator::PrepareCreation(void)
 {
@@ -233,6 +250,12 @@ Result Par2SetCreator::PrepareCreation(void)
 				recoveryblockcount,
 				largestfilesize,
 				blocksize)) {
+    errorlog.RecordIfNone(ecInvalidSetting, error);
+    return eInvalidCommandLineArguments;
+  }
+
+  if (!ValidateRecoveryFileCount(&error, recoveryfilescheme, recoveryfilecount, recoveryblockcount))
+  {
     errorlog.RecordIfNone(ecInvalidSetting, error);
     return eInvalidCommandLineArguments;
   }
@@ -702,9 +725,12 @@ static std::vector<FileAllocation> AllocateRecoveryBlocks(Scheme recoveryfilesch
         // Files will have recovery blocks allocated in an exponential fashion.
 
         // Work out how many blocks to place in the smallest file
-        u32 lowblockcount = 1;
-        u32 maxrecoveryblocks = (1 << recoveryfilecount) - 1;
-        while (maxrecoveryblocks < recoveryblockcount)
+        if (recoveryfilecount > 31)
+          break;
+
+        u64 lowblockcount = 1;
+        u64 maxrecoveryblocks = ((u64)1 << recoveryfilecount) - 1;
+        while (maxrecoveryblocks < recoveryblockcount && (maxrecoveryblocks >> 63) == 0)
         {
           lowblockcount <<= 1;
           maxrecoveryblocks <<= 1;
@@ -714,7 +740,7 @@ static std::vector<FileAllocation> AllocateRecoveryBlocks(Scheme recoveryfilesch
         u32 blocks = recoveryblockcount;
         for (u32 filenumber=0; filenumber<recoveryfilecount; filenumber++)
         {
-          u32 number = std::min(lowblockcount, blocks);
+          u32 number = (u32)std::min<u64>(lowblockcount, blocks);
           fileallocations[filenumber].exponent = exponent;
           fileallocations[filenumber].count = number;
           exponent += number;
@@ -793,6 +819,9 @@ bool ComputeRecoveryFilesSize(std::string *error,
                               u64 criticalpacketsize)
 {
   if (!ComputeRecoveryFileCount(error, &recoveryfilecount, recoveryfilescheme, recoveryblockcount, largestfilesize, blocksize))
+    return false;
+
+  if (!ValidateRecoveryFileCount(error, recoveryfilescheme, recoveryfilecount, recoveryblockcount))
     return false;
 
   // Each file has one creator packet, whatever else is in it
