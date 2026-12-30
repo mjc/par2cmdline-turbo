@@ -3624,6 +3624,65 @@ int testFindMatchShortHashCollision()
   return ok ? 0 : 1;
 }
 
+int testFindMatchExtraStealsFirstBlock()
+{
+  const size_t blocksize = 64;
+  const std::string base = "libpar2_extra_steals";
+  const std::string fa = base + "_a";
+  const std::string fb = base + "_b";
+  const std::string extra = base + "_extra";
+  const std::string extra_ok = base + "_extra_ok";
+  const std::string par = base + ".par2";
+  const std::string vol = base + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const char *p : {fa.c_str(), fb.c_str(), extra.c_str(), extra_ok.c_str(), par.c_str(), vol.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  const std::string a0 = TestData(blocksize, 41);
+  const std::string a1 = TestData(blocksize, 42);
+  WriteTestFile(fa, a0 + a1);
+  WriteTestFile(fb, TestData(blocksize, 43));
+
+  bool ok = CreatePar2Set(base, blocksize, {fa, fb}, 1);
+  if (ok)
+  {
+    remove(fb.c_str());
+    WriteTestFile(fa, a0 + TestData(blocksize, 44));
+    WriteTestFile(extra, a0 + TestData(blocksize, 45));
+    Par2Verifier verifier("");
+    verifier.SetInPlaceRepair(true);
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify({extra});
+      std::vector<bool> found;
+      ok = verifier.GetFoundBlocks(fa, &found) && found == std::vector<bool>({true, false});
+      if (!ok)
+        std::cerr << "damaged extra stole FirstBlock from target file" << std::endl;
+    }
+  }
+  if (ok)
+  {
+    WriteTestFile(extra_ok, a0 + a1);
+    Par2Verifier verifier("");
+    verifier.SetInPlaceRepair(true);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify({extra_ok});
+      ok = verifier.GetVerifyResult(&vr) && vr.renamedfilecount == 1;
+      if (!ok)
+        std::cerr << "complete renamed copy was not recognized, renamed="
+                  << vr.renamedfilecount << std::endl;
+    }
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3796,6 +3855,11 @@ int main() {
 
   if (testFindMatchShortHashCollision()) {
     std::cerr << "FAILED: testFindMatchShortHashCollision" << std::endl;
+    return 1;
+  }
+
+  if (testFindMatchExtraStealsFirstBlock()) {
+    std::cerr << "FAILED: testFindMatchExtraStealsFirstBlock" << std::endl;
     return 1;
   }
 
