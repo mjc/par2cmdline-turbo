@@ -3516,6 +3516,114 @@ int testMainPacketOverflowBlocksize()
   return ok ? 0 : 1;
 }
 
+static bool CreatePar2Set(const std::string &base,
+                          u64 blocksize,
+                          const std::vector<std::string> &sources,
+                          u32 recovery = 1)
+{
+  remove((base + ".par2").c_str());
+  Par2Creator creator("");
+  creator.SetSourceFiles(sources);
+  creator.SetBlockSize(blocksize);
+  creator.SetRecoveryBlockCount(recovery);
+  creator.SetRecoveryFileScheme(scUniform, 1);
+  return creator.Create(base) == eSuccess;
+}
+
+static bool PatchShortBlockCrc32(std::string &data,
+                                 size_t blocksize,
+                                 size_t patch_offset,
+                                 u32 target_crc)
+{
+  auto crc_padded = [&](const std::string &s) {
+    std::vector<u8> buf(blocksize, 0);
+    memcpy(buf.data(), s.data(), s.size());
+    return ~0u ^ CRCUpdateBlock(~0u, blocksize, buf.data());
+  };
+  const u32 base_crc = crc_padded(data);
+  const u32 diff = target_crc ^ base_crc;
+  u32 pivot[32] = {}, mask[32] = {};
+  for (int i = 0; i < 32; ++i)
+  {
+    std::string tmp = data;
+    tmp[patch_offset + (size_t)(i / 8)] ^= (char)(1u << (i % 8));
+    u32 v = crc_padded(tmp) ^ base_crc;
+    u32 m = 1u << i;
+    for (int b = 31; b >= 0; --b)
+    {
+      if ((v & (1u << b)) == 0)
+        continue;
+      if (pivot[b] == 0) { pivot[b] = v; mask[b] = m; break; }
+      v ^= pivot[b];
+      m ^= mask[b];
+    }
+  }
+  u32 solve = 0, rem = diff;
+  for (int b = 31; b >= 0; --b)
+  {
+    if ((rem & (1u << b)) == 0)
+      continue;
+    if (pivot[b] == 0)
+      return false;
+    rem ^= pivot[b];
+    solve ^= mask[b];
+  }
+  for (int i = 0; i < 32; ++i)
+    if (solve & (1u << i))
+      data[patch_offset + (size_t)(i / 8)] ^= (char)(1u << (i % 8));
+  return crc_padded(data) == target_crc;
+}
+
+int testFindMatchShortHashCollision()
+{
+  const size_t blocksize = 64;
+  const std::string base = "libpar2_short_collision";
+  const std::string fa = base + "_a";
+  const std::string fb = base + "_b";
+  const std::string comb = base + "_combined";
+  const std::string par = base + ".par2";
+  const std::string vol = base + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const char *p : {fa.c_str(), fb.c_str(), comb.c_str(), par.c_str(), vol.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  const std::string a0 = TestData(blocksize, 10);
+  std::string a1 = TestData(16, 20);
+  const std::string b0 = TestData(blocksize, 30);
+  std::vector<u8> b0short(blocksize, 0);
+  memcpy(b0short.data(), b0.data(), 16);
+  const u32 target_crc = ~0u ^ CRCUpdateBlock(~0u, blocksize, b0short.data());
+
+  bool ok = PatchShortBlockCrc32(a1, blocksize, 12, target_crc);
+  if (ok)
+  {
+    WriteTestFile(fa, a0 + a1);
+    WriteTestFile(fb, b0);
+    WriteTestFile(comb, a0 + b0);
+    ok = CreatePar2Set(base, blocksize, {fa, fb}, 1);
+  }
+  if (ok)
+  {
+    remove(fa.c_str());
+    remove(fb.c_str());
+    Par2Verifier verifier("");
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify({comb});
+      ok = verifier.GetVerifyResult(&vr) && vr.availableblockcount == 2 && vr.missingblockcount == 1;
+      if (!ok)
+        std::cerr << "expected avail=2 missing=1, got avail="
+                  << vr.availableblockcount << " missing=" << vr.missingblockcount << std::endl;
+    }
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3683,6 +3791,11 @@ int main() {
 
   if (testMainPacketOverflowBlocksize()) {
     std::cerr << "FAILED: testMainPacketOverflowBlocksize" << std::endl;
+    return 1;
+  }
+
+  if (testFindMatchShortHashCollision()) {
+    std::cerr << "FAILED: testFindMatchShortHashCollision" << std::endl;
     return 1;
   }
 
