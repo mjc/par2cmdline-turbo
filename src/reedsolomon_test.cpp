@@ -23,6 +23,12 @@
 #include <memory>
 #include <stdlib.h>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "libpar2internal.h"
 #include "reedsolomon.h"
 
@@ -656,6 +662,43 @@ int test9() {
   return recover_with_exponents<10, 4>(exponents, missing);
 }
 
+// outcount == 65536 overflows u32 outcount * outcount to 0 when allocating rightmatrix.
+int test10() {
+#ifdef _WIN32
+  std::cout << "SKIP: test10 (POSIX fork guard)" << std::endl;
+  return 0;
+#else
+  std::cout.flush();
+  std::cerr.flush();
+
+  const pid_t pid = fork();
+  if (pid < 0)
+    return 1;
+  if (pid == 0) {
+    ReedSolomon<Galois16> rs;
+    if (!rs.SetInput(std::vector<bool>{false}) ||
+        !rs.SetOutput(true, 0) ||
+        !rs.SetOutput(false, 1, 65535)) {
+      _exit(2);
+    }
+    _exit(rs.Compute(0) ? 1 : 0);
+  }
+
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited < 0)
+    return 1;
+  if (WIFSIGNALED(status)) {
+    std::cerr << "test10 child terminated by signal " << WTERMSIG(status) << std::endl;
+    return 1;
+  }
+  return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+#endif
+}
+
 int main() {
   if (test1<Galois8,u8>()) {
     std::cerr << "FAILED: test1(8)" << std::endl;
@@ -717,6 +760,11 @@ int main() {
 
   if (test9()) {
     std::cerr << "FAILED: test9" << std::endl;
+    return 1;
+  }
+
+  if (test10()) {
+    std::cerr << "FAILED: test10" << std::endl;
     return 1;
   }
 
