@@ -3584,7 +3584,8 @@ TaskPool* Par2Repairer::CheckingPool(void)
 bool Par2Repairer::VerifiesInPlace(const Par2RepairerSourceFile *sourcefile) const
 {
   DiskFile *targetfile = sourcefile->GetTargetFile();
-  if (fullhash || anyvouched || 0 == targetfile || 0 == inplacefiles.count(targetfile))
+  if (fullhash || anyvouched || 0 == sourcefile->GetVerificationPacket()
+      || 0 == targetfile || 0 == inplacefiles.count(targetfile))
     return false;
 
   u32 rewritten = 0;
