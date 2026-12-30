@@ -692,6 +692,43 @@ int testScVariableDuplicateVol() {
   return 1;
 }
 
+// Par2SetCreator::CalculateProcessBlockSize must reject memory limits too small
+// for a 4-byte chunk instead of setting chunksize = 0 and hanging forever.
+int testZeroChunkSizeHang() {
+  TempDir dir;
+  std::string err;
+  if (!dir.Create(err))
+  {
+    std::cerr << "testZeroChunkSizeHang: " << err << std::endl;
+    return 1;
+  }
+
+  const std::string src = dir.Join("input.bin");
+  WriteTestFile(src, 4096);
+  const std::string basepath = dir.BasePathWithSep();
+  const std::string parname = dir.Join("out");
+
+  std::string detail;
+  const bool ok = RunIsolated([&dir, &basepath, &parname, &src](std::string &out_detail) -> bool {
+    dir.Disown();
+    Par2SetCreator creator;
+    const Result res = creator.Process(0, basepath, 1, 1, parname, {src}, 4096, 0, scUniform, 1, 4);
+    if (res == eSuccess)
+    {
+      out_detail = "Process returned eSuccess with memorylimit=0 and recoveryblockcount=4";
+      return false;
+    }
+    return true;
+  }, 2, detail);
+
+  if (!ok)
+  {
+    std::cerr << "testZeroChunkSizeHang: " << detail << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -715,6 +752,11 @@ int main() {
 
   if (testScVariableDuplicateVol()) {
     std::cerr << "FAILED: testScVariableDuplicateVol" << std::endl;
+    return 1;
+  }
+
+  if (testZeroChunkSizeHang()) {
+    std::cerr << "FAILED: testZeroChunkSizeHang" << std::endl;
     return 1;
   }
 
