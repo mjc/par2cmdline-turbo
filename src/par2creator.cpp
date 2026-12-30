@@ -1147,6 +1147,8 @@ bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMe
   // sourcefile and sourceindex will be used to update them during
   // the main recovery block computation
   std::vector<Par2CreatorSourceFile*>::iterator sourcefile = sourcefiles.begin();
+  while (sourcefile != sourcefiles.end() && (*sourcefile)->BlockCount() == 0)
+    ++sourcefile;
   u32 sourceindex = 0;
 
   // Hash one block while the processor uses it and the caller reads the next.
@@ -1261,10 +1263,16 @@ bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMe
     progress.Add(blocklength);
 
     // Work out which source file the next block belongs to
-    if (++sourceindex >= (*sourcefile)->BlockCount())
+    if (deferhashcomputation && sourcefile != sourcefiles.end())
     {
-      sourceindex = 0;
-      ++sourcefile;
+      if (++sourceindex >= (*sourcefile)->BlockCount())
+      {
+        sourceindex = 0;
+        do
+        {
+          ++sourcefile;
+        } while (sourcefile != sourcefiles.end() && (*sourcefile)->BlockCount() == 0);
+      }
     }
   }
 
@@ -1338,7 +1346,8 @@ bool Par2SetCreator::FinishFileHashComputation(void)
 
     while (sourcefile != sourcefiles.end())
     {
-      (*sourcefile)->FinishHashes();
+      if ((*sourcefile)->BlockCount() > 0)
+        (*sourcefile)->FinishHashes();
 
       ++sourcefile;
     }
