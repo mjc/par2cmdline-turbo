@@ -1719,8 +1719,9 @@ bool TestMalformedInputs()
     const Result r = v.AddPar2File(p, false);
     const Result vr = (r == eSuccess) ? v.Verify() : r;
     Par2SetInfo info;
+    const bool got_info = !expect_no_creator || v.GetSetInfo(&info);
     const bool creator_ok = !expect_no_creator
-                         || (v.GetSetInfo(&info) && info.creator.empty());
+                         || (got_info && info.creator.empty());
     std::string detail;
     const bool extra_ok = !extra || extra(v, r, detail);
     RemoveFile(p);
@@ -1729,7 +1730,9 @@ bool TestMalformedInputs()
       std::cerr << "malformed case \"" << tag << "\" returned " << vr
                 << ", expected " << expected;
       if (expect_no_creator)
-        std::cerr << " creator_empty=" << (info.creator.empty() ? "true" : "false");
+        std::cerr << (got_info
+          ? (info.creator.empty() ? " creator_empty=true" : " creator_empty=false")
+          : " get_set_info=false");
       if (!detail.empty())
         std::cerr << " " << detail;
       std::cerr << std::endl;
