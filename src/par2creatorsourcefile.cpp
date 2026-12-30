@@ -61,7 +61,7 @@ void Par2CreatorSourceFile::CreatePackets(const std::string &extrafile, u64 extr
   filesize = extrafilesize;
 
   // Work out how many blocks the file will be sliced into
-  blockcount = (u32)((filesize + blocksize-1) / blocksize);
+  blockcount = (filesize == 0) ? 0 : (u32)((filesize - 1) / blocksize + 1);
 
   // Determine what filename to record in the PAR2 files
   parfilename = diskfilename;

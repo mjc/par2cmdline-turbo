@@ -174,6 +174,12 @@ void Par2SetCreator::ApplyThreadCounts(const u32 nthreads, const u32 _filethread
   filethreads = std::max(1u, std::min(_filethreads != 0 ? _filethreads : filethreads, totalthreads));
 }
 
+// Compute ceil(numerator / denominator) without overflowing numerator + denominator.
+static u64 CeilDiv(u64 numerator, u64 denominator)
+{
+  return (numerator == 0) ? 0 : (numerator - 1) / denominator + 1;
+}
+
 // Check that the chosen recovery file scheme and count can be allocated
 // without overflowing shift arithmetic or producing empty volumes.
 static bool ValidateRecoveryFileCount(std::string *error,
@@ -478,18 +484,24 @@ bool Par2SetCreator::ComputeBlockCount(void)
     return false;
   }
 
+  if (blocksize > std::numeric_limits<u64>::max() - sizeof(RECOVERYBLOCKPACKET))
+  {
+    errorlog.Record(ecInvalidSetting, "The block size is too large");
+    return false;
+  }
+
 
   u64 count = 0;
 
   for (std::vector<std::string>::const_iterator i=extrafiles.begin(); i!=extrafiles.end(); i++)
   {
-    count += (filesize_cache.get(*i) + blocksize-1) / blocksize;
-  }
-
-  if (count > 32768)
-  {
-    errorlog.Record(ecTooManySourceBlocks, "The block size would need more blocks than can be held");
-    return false;
+    const u64 fileblocks = CeilDiv(filesize_cache.get(*i), blocksize);
+    if (fileblocks > 32768 - count)
+    {
+      errorlog.Record(ecTooManySourceBlocks, "The block size would need more blocks than can be held");
+      return false;
+    }
+    count += fileblocks;
   }
 
   sourceblockcount = (u32)count;
@@ -771,7 +783,7 @@ static std::vector<FileAllocation> AllocateRecoveryBlocks(Scheme recoveryfilesch
         // Files will be allocated in an exponential fashion but the
         // Maximum file size will be limited.
 
-        u32 largest = (u32)((largestfilesize + blocksize-1) / blocksize);
+        u32 largest = (u32)CeilDiv(largestfilesize, blocksize);
         u32 filenumber = recoveryfilecount;
         u32 blocks = recoveryblockcount;
 
