@@ -160,6 +160,16 @@ public:
                          [](const Par2RepairerSourceFile *sf) { return sf != 0 && sf->GetVerificationPacket() != 0; });
   }
 
+  // The names the described source files resolve to
+  std::vector<std::string> SourceFileNames(void) const
+  {
+    std::vector<std::string> names;
+    names.reserve(sourcefiles.size());
+    for (const Par2RepairerSourceFile *sf : sourcefiles)
+      names.push_back(sf ? sf->FileName() : std::string());
+    return names;
+  }
+
   // again says that the name has been added before, when finding nothing new
   // is no failure. setchanged reports whether the set the packets describe is
   // now a different shape, which is what makes an earlier scan of the data
@@ -177,6 +187,7 @@ public:
     const u32 blocksbefore = sourceblockcount;
     const size_t filesbefore = DescribedFileCount();
     const size_t verifiablebefore = VerifiableFileCount();
+    const std::vector<std::string> namesbefore = setchanged ? SourceFileNames() : std::vector<std::string>();
 
     // LoadPackets moves on quietly when nothing can be read, but a caller
     // naming one file at a time needs to know whether the name was any use.
@@ -224,7 +235,7 @@ public:
 
     if (setchanged)
       *setchanged = (sourceblockcount != blocksbefore) || (DescribedFileCount() != filesbefore)
-                    || (VerifiableFileCount() != verifiablebefore);
+                    || (VerifiableFileCount() != verifiablebefore) || (SourceFileNames() != namesbefore);
 
     return stopped ? eCancelled : prepared;
   }
