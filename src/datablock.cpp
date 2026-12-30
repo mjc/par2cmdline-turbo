@@ -60,13 +60,13 @@ bool DataBlock::ReadData(u64    position, // Position within the block
   {
     // Compute the file offset and how much data to physically read from disk
     u64    fileoffset = GetOffset() + position;
-    size_t want       = (size_t)std::min(
-        std::min((u64)size, length - position),
-        file->FileSize() - fileoffset
-    );
+    u64    filesize   = file->FileSize();
+    size_t want       = fileoffset < filesize
+      ? (size_t)std::min(std::min((u64)size, length - position), filesize - fileoffset)
+      : 0;
 
     // Read the data from the file into the buffer
-    if (!file->Read(fileoffset, buffer, want))
+    if (want > 0 && !file->Read(fileoffset, buffer, want))
       return false;
 
     // If the read extends beyond the end of the data block,

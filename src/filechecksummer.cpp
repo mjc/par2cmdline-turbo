@@ -75,6 +75,9 @@ FileCheckSummer::~FileCheckSummer(void)
 // Start reading the file at the beginning, or at the given offset
 bool FileCheckSummer::Start(u64 startoffset)
 {
+  if (startoffset > filesize)
+    return false;
+
   // The file hashes can only be computed from the start of the file
   hashesvalid = (startoffset == 0);
 
@@ -233,8 +236,8 @@ void FileHasher::GetHashes(u64 filesize, MD5Hash &hashfull, MD5Hash &hash16k)
   // Compute the hash of the first 16k
   hash16k = FinalMD5(*first16k);
 
-  // Is the file smaller than 16k
-  if (filesize < 16384)
+  // Is the file at most 16k
+  if (filesize <= 16384)
   {
     // The hashes are the same
     hashfull = hash16k;

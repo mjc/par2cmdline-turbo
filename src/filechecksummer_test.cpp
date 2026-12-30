@@ -428,8 +428,46 @@ static bool TestSideBySide()
   return ok;
 }
 
+static bool TestStartPastEof()
+{
+  std::vector<char> data;
+  if (!WriteTestFile(data, 10))
+    return false;
+
+  u32 windowtable[256];
+  GenerateWindowTable(64, windowtable);
+
+  DiskFile diskfile(0);
+  if (!diskfile.Open(testfile, 10))
+  {
+    std::cerr << "could not open " << testfile << std::endl;
+    return false;
+  }
+
+  FileCheckSummer checksummer(&diskfile, 64, windowtable, Backends(), false);
+  const bool started = checksummer.Start(20);
+  const u64 blk_len = checksummer.BlockLength();
+  const bool short_blk = checksummer.ShortBlock();
+  diskfile.Close();
+  remove(testfile);
+
+  if (!started || (blk_len == 0 && short_blk))
+    return true;
+
+  std::cerr << "Start(20) on 10-byte file: started=" << started
+            << " BlockLength=" << blk_len
+            << " ShortBlock=" << short_blk << std::endl;
+  return false;
+}
+
 int main()
 {
+  if (!TestStartPastEof())
+  {
+    std::cerr << "FAILED: start past eof" << std::endl;
+    return 1;
+  }
+
   if (!TestSideBySide())
   {
     std::cerr << "FAILED: side by side windows" << std::endl;

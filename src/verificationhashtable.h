@@ -305,7 +305,7 @@ public:
 
   // Continue lookup based on the block hash
   const VerificationHashEntry* Lookup(const VerificationHashEntry *entry,
-                                      const MD5Hash &hash);
+                                      const MD5Hash &hash) const;
 
   // The CRCs which some block may have
   const CrcFilter& Filter(void) const {return crcfilter;}
@@ -329,7 +329,7 @@ inline const VerificationHashEntry* VerificationHashTable::Lookup(u32 crc) const
 
 // Search for an entry with the specified hash
 inline const VerificationHashEntry* VerificationHashTable::Lookup(const VerificationHashEntry *entry,
-                                                                  const MD5Hash &hash)
+                                                                  const MD5Hash &hash) const
 {
   return VerificationHashEntry::Search(entry, hash);
 }
@@ -363,12 +363,12 @@ inline const VerificationHashEntry* VerificationHashTable::FindMatch(const Verif
       // Is the checksum correct
       if (checksum == suggestedentry->Checksum())
       {
-        havehash = true;
-        // Get a short hash from the checksummer
-        hash = checksummer.ShortHash(length);
+        // Get a short hash from the checksummer without overwriting the
+        // full-block hash used for subsequent table lookups.
+        MD5Hash shorthash = checksummer.ShortHash(length);
 
         // If the hash matches as well, then return it
-        if (hash == suggestedentry->Hash())
+        if (shorthash == suggestedentry->Hash())
         {
           return suggestedentry;
         }
@@ -515,56 +515,51 @@ inline const VerificationHashEntry* VerificationHashTable::FindMatch(const Verif
     }
   }
 
-  // Do we prefer to match entries for a particular source file
-  if (0 != sourcefile)
-  {
-    const VerificationHashEntry *currententry = nextentry;
-    nextentry = 0;
+  // Multiple entries share this checksum and hash: apply the same eligibility
+  // rules as the single-entry branch, preferring the expected or preferred
+  // source file's entry.
+  const VerificationHashEntry *preferred_unused = 0;
+  const VerificationHashEntry *other_unused = 0;
+  const VerificationHashEntry *first_block = 0;
 
-    // We don't want entries for the wrong source file, ones that
-    // have already been matched, or ones that are the wrong length
-    while (currententry && (currententry->SourceFile() != sourcefile ||
-                            currententry->IsSet() ||
-                            (checksummer.ShortBlock() && checksummer.BlockLength() != currententry->GetDataBlock()->GetLength())
-                           )
-          )
+  for (const VerificationHashEntry *e = nextentry; e != 0; e = e->Same())
+  {
+    if (e->SourceFile()->GetCompleteFile() != 0)
+      continue;
+
+    if (checksummer.ShortBlock() && checksummer.BlockLength() != e->GetDataBlock()->GetLength())
+      continue;
+
+    if (e == suggestedentry &&
+        (!e->IsSet() || e->GetDataBlock()->GetDiskFile() != checksummer.GetDiskFile()))
+      return e;
+
+    if (!e->IsSet())
     {
-      // If we found an unused entry (which was presumably for the wrong
-      // source file) remember it (providing it is the correct length).
-      if (0 == nextentry && !(currententry->IsSet() ||
-                              (checksummer.ShortBlock() && checksummer.BlockLength() != currententry->GetDataBlock()->GetLength())
-                             )
-         )
+      if (0 != sourcefile && e->SourceFile() == sourcefile)
       {
-        nextentry = currententry;
+        if (0 == preferred_unused)
+          preferred_unused = e;
+        if (0 == suggestedentry)
+          break;
       }
-
-      currententry = currententry->Same();
+      else if (0 == other_unused)
+      {
+        other_unused = e;
+      }
     }
-
-    // If we found an unused entry for the source file we want, return it
-    if (0 != currententry)
-      return currententry;
+    else if (e->FirstBlock() && checksummer.Offset() == 0 &&
+             (0 == first_block || (0 != sourcefile && e->SourceFile() == sourcefile)))
+    {
+      first_block = e;
+    }
   }
 
-  // Check for an unused entry which is the correct length
-  while (nextentry && (nextentry->IsSet() ||
-                       (checksummer.ShortBlock() && checksummer.BlockLength() != nextentry->GetDataBlock()->GetLength())
-                      )
-        )
-  {
-    nextentry = nextentry->Same();
-  }
-
-  // Return what we have found
-  /*
-  if (nextentry == 0)
-  {
-    duplicate = true;
-  }
-  */
-
-  return nextentry;
+  if (0 != preferred_unused)
+    return preferred_unused;
+  if (0 != other_unused)
+    return other_unused;
+  return first_block;
 }
 
 } // namespace par2

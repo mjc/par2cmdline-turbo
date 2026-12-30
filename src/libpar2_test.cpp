@@ -3470,6 +3470,488 @@ int testPaddedSlices()
   return ok ? 0 : 1;
 }
 
+int testMainPacketOverflowBlocksize()
+{
+  const u64 bad[] = {
+    0x8000000000000000ULL,
+    0x8000000000000004ULL,
+  };
+  const std::string path = "libpar2_mainpacket_overflow.par2";
+  bool ok = true;
+
+  for (u64 bs : bad)
+  {
+    MAINPACKET pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.header.magic = packet_magic;
+    pkt.header.length = sizeof(MAINPACKET);
+    pkt.header.type = mainpacket_type;
+    pkt.blocksize = bs;
+    pkt.recoverablefilecount = 0;
+
+    WriteTestFile(path, std::string(reinterpret_cast<const char*>(&pkt), sizeof(pkt)));
+
+    DiskFile file(0);
+    PACKET_HEADER header;
+    memset(&header, 0, sizeof(header));
+    if (!file.Open(path) || !file.Read(0, &header, sizeof(header)))
+    {
+      std::cerr << "Failed to read test main packet" << std::endl;
+      ok = false;
+      break;
+    }
+
+    MainPacket mp;
+    const bool loaded = mp.Load(&file, 0, header);
+    file.Close();
+    if (loaded)
+    {
+      std::cerr << "MainPacket::Load accepted overflowing blocksize 0x"
+                << std::hex << bs << std::dec << std::endl;
+      ok = false;
+    }
+  }
+
+  remove(path.c_str());
+  return ok ? 0 : 1;
+}
+
+static bool CreatePar2Set(const std::string &base,
+                          u64 blocksize,
+                          const std::vector<std::string> &sources,
+                          u32 recovery = 1)
+{
+  remove((base + ".par2").c_str());
+  Par2Creator creator("");
+  creator.SetSourceFiles(sources);
+  creator.SetBlockSize(blocksize);
+  creator.SetRecoveryBlockCount(recovery);
+  creator.SetRecoveryFileScheme(scUniform, 1);
+  return creator.Create(base) == eSuccess;
+}
+
+static bool PatchShortBlockCrc32(std::string &data,
+                                 size_t blocksize,
+                                 size_t patch_offset,
+                                 u32 target_crc)
+{
+  auto crc_padded = [&](const std::string &s) {
+    std::vector<u8> buf(blocksize, 0);
+    memcpy(buf.data(), s.data(), s.size());
+    return ~0u ^ CRCUpdateBlock(~0u, blocksize, buf.data());
+  };
+  const u32 base_crc = crc_padded(data);
+  const u32 diff = target_crc ^ base_crc;
+  u32 pivot[32] = {}, mask[32] = {};
+  for (int i = 0; i < 32; ++i)
+  {
+    std::string tmp = data;
+    tmp[patch_offset + (size_t)(i / 8)] ^= (char)(1u << (i % 8));
+    u32 v = crc_padded(tmp) ^ base_crc;
+    u32 m = 1u << i;
+    for (int b = 31; b >= 0; --b)
+    {
+      if ((v & (1u << b)) == 0)
+        continue;
+      if (pivot[b] == 0) { pivot[b] = v; mask[b] = m; break; }
+      v ^= pivot[b];
+      m ^= mask[b];
+    }
+  }
+  u32 solve = 0, rem = diff;
+  for (int b = 31; b >= 0; --b)
+  {
+    if ((rem & (1u << b)) == 0)
+      continue;
+    if (pivot[b] == 0)
+      return false;
+    rem ^= pivot[b];
+    solve ^= mask[b];
+  }
+  for (int i = 0; i < 32; ++i)
+    if (solve & (1u << i))
+      data[patch_offset + (size_t)(i / 8)] ^= (char)(1u << (i % 8));
+  return crc_padded(data) == target_crc;
+}
+
+int testFindMatchShortHashCollision()
+{
+  const size_t blocksize = 64;
+  const std::string base = "libpar2_short_collision";
+  const std::string fa = base + "_a";
+  const std::string fb = base + "_b";
+  const std::string comb = base + "_combined";
+  const std::string par = base + ".par2";
+  const std::string vol = base + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const char *p : {fa.c_str(), fb.c_str(), comb.c_str(), par.c_str(), vol.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  const std::string a0 = TestData(blocksize, 10);
+  std::string a1 = TestData(16, 20);
+  const std::string b0 = TestData(blocksize, 30);
+  std::vector<u8> b0short(blocksize, 0);
+  memcpy(b0short.data(), b0.data(), 16);
+  const u32 target_crc = ~0u ^ CRCUpdateBlock(~0u, blocksize, b0short.data());
+
+  bool ok = PatchShortBlockCrc32(a1, blocksize, 12, target_crc);
+  if (ok)
+  {
+    WriteTestFile(fa, a0 + a1);
+    WriteTestFile(fb, b0);
+    WriteTestFile(comb, a0 + b0);
+    ok = CreatePar2Set(base, blocksize, {fa, fb}, 1);
+  }
+  if (ok)
+  {
+    remove(fa.c_str());
+    remove(fb.c_str());
+    Par2Verifier verifier("");
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify({comb});
+      ok = verifier.GetVerifyResult(&vr) && vr.availableblockcount == 2 && vr.missingblockcount == 1;
+      if (!ok)
+        std::cerr << "expected avail=2 missing=1, got avail="
+                  << vr.availableblockcount << " missing=" << vr.missingblockcount << std::endl;
+    }
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+int testFindMatchExtraStealsFirstBlock()
+{
+  const size_t blocksize = 64;
+  const std::string base = "libpar2_extra_steals";
+  const std::string fa = base + "_a";
+  const std::string fb = base + "_b";
+  const std::string extra = base + "_extra";
+  const std::string extra_ok = base + "_extra_ok";
+  const std::string par = base + ".par2";
+  const std::string vol = base + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const char *p : {fa.c_str(), fb.c_str(), extra.c_str(), extra_ok.c_str(), par.c_str(), vol.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  const std::string a0 = TestData(blocksize, 41);
+  const std::string a1 = TestData(blocksize, 42);
+  WriteTestFile(fa, a0 + a1);
+  WriteTestFile(fb, TestData(blocksize, 43));
+
+  bool ok = CreatePar2Set(base, blocksize, {fa, fb}, 1);
+  if (ok)
+  {
+    remove(fb.c_str());
+    WriteTestFile(fa, a0 + TestData(blocksize, 44));
+    WriteTestFile(extra, a0 + TestData(blocksize, 45));
+    Par2Verifier verifier("");
+    verifier.SetInPlaceRepair(true);
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify({extra});
+      std::vector<bool> found;
+      ok = verifier.GetFoundBlocks(fa, &found) && found == std::vector<bool>({true, false});
+      if (!ok)
+        std::cerr << "damaged extra stole FirstBlock from target file" << std::endl;
+    }
+  }
+  if (ok)
+  {
+    WriteTestFile(extra_ok, a0 + a1);
+    Par2Verifier verifier("");
+    verifier.SetInPlaceRepair(true);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify({extra_ok});
+      ok = verifier.GetVerifyResult(&vr) && vr.renamedfilecount == 1;
+      if (!ok)
+        std::cerr << "complete renamed copy was not recognized, renamed="
+                  << vr.renamedfilecount << std::endl;
+    }
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+int testFindMatchMispairsRenamedFiles()
+{
+  const size_t blocksize = 64;
+  const std::string base = "libpar2_mispair_renamed";
+  const std::string fa = base + "_a";
+  const std::string fb = base + "_b";
+  const std::string ea = base + "_extraA";
+  const std::string eb = base + "_extraB";
+  const std::string par = base + ".par2";
+  const std::string vol = base + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const char *p : {fa.c_str(), fb.c_str(), ea.c_str(), eb.c_str(), par.c_str(), vol.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  const std::string x = TestData(blocksize, 61);
+  const std::string file_a = x + TestData(blocksize, 62);
+  const std::string file_b = x + TestData(blocksize, 63);
+  WriteTestFile(fa, file_a);
+  WriteTestFile(fb, file_b);
+  WriteTestFile(ea, file_a);
+  WriteTestFile(eb, file_b);
+
+  bool ok = CreatePar2Set(base, blocksize, {fa, fb}, 1);
+  remove(fa.c_str());
+  remove(fb.c_str());
+
+  const std::vector<std::string> orders[] = {{eb, ea}, {ea, eb}};
+  for (const auto &order : orders)
+  {
+    if (!ok)
+      break;
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(1, 1);
+    verifier.SetRenameOnly(true);
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      const Result r = verifier.Verify(order);
+      Par2VerifyResult vr;
+      ok = verifier.GetVerifyResult(&vr) && r == eRepairPossible && vr.renamedfilecount == 2;
+      if (!ok)
+        std::cerr << "expected renamed=2, got result=" << r
+                  << " renamed=" << vr.renamedfilecount << std::endl;
+    }
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+int testFindMatchSameBlocksReclaim()
+{
+  const size_t blocksize = 512;
+  const std::string base = "libpar2_same_reclaim";
+  const std::string fa = base + "_a";
+  const std::string fb = base + "_b";
+  const std::string eb = base + "_extra_b";
+  const std::string par = base + ".par2";
+  const std::string vol = base + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const char *p : {fa.c_str(), fb.c_str(), eb.c_str(), par.c_str(), vol.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  const std::string z(blocksize, '\0');
+  const std::string file_a = TestData(blocksize, 41) + z + TestData(blocksize, 42);
+  const std::string file_b = TestData(blocksize, 43) + z + TestData(blocksize, 44);
+  const std::string bad_a = z + z + TestData(blocksize, 45);
+  WriteTestFile(fa, file_a);
+  WriteTestFile(fb, file_b);
+
+  bool ok = CreatePar2Set(base, blocksize, {fa, fb}, 1);
+  if (ok)
+  {
+    WriteTestFile(fa, bad_a);
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(1, 1);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify();
+      ok = verifier.GetVerifyResult(&vr) && vr.completefilecount == 1;
+      if (!ok)
+        std::cerr << "single-threaded expected complete=1, got complete="
+                  << vr.completefilecount << " damaged=" << vr.damagedfilecount << std::endl;
+    }
+  }
+  if (ok)
+  {
+    remove(fb.c_str());
+    WriteTestFile(eb, file_b);
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(4, 4);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify({eb});
+      ok = verifier.GetVerifyResult(&vr) && vr.renamedfilecount == 1;
+      if (!ok)
+        std::cerr << "4-thread expected renamed=1, got renamed="
+                  << vr.renamedfilecount << " missing=" << vr.missingfilecount << std::endl;
+    }
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+int testUnverifiableFileMatching()
+{
+  const size_t blocksize = 4096;
+  const std::string base = "libpar2_unverifiable";
+  const std::string fa = base + "_a";
+  const std::string fb = base + "_b";
+  const std::string eb = base + "_wrong_b";
+  const std::string par = base + ".par2";
+  auto cleanup = [&]() {
+    for (const char *p : {fa.c_str(), fb.c_str(), eb.c_str(), par.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  bool ok = true;
+
+  // 6A: Rename-only mode matches a renamed unverifiable non-recoverable file.
+  {
+    const std::string a = TestData(blocksize, 51);
+    const std::string b = TestData(blocksize, 52);
+    WriteTestFile(fa, a);
+    WriteTestFile(fb, b);
+    WriteTestFile(eb, b);
+    WriteSet(par, {fa, fb}, 1, 1);
+    remove(fb.c_str());
+
+    Par2Verifier verifier("");
+    verifier.SetRenameOnly(true);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      const Result r = verifier.Verify({eb});
+      ok = verifier.GetVerifyResult(&vr) && r == eRepairPossible && vr.renamedfilecount == 1;
+      if (!ok)
+        std::cerr << "6A expected renamed=1, got result=" << r
+                  << " renamed=" << vr.renamedfilecount << std::endl;
+    }
+  }
+
+  // 6B: FileHasher::GetHashes sets hashfull when filesize == 16384 and wholefile is false.
+  if (ok)
+  {
+    const std::string data = TestData(16384, 53);
+    const std::string md5 = MD5Text(data);
+    MD5Hash expected, hfull, h16k;
+    memcpy(expected.hash, md5.data(), 16);
+    memset(hfull.hash, 0xaa, 16);
+    memset(h16k.hash, 0x55, 16);
+
+    FileHasher fh(Backends(), false);
+    fh.Update(0, data.data(), data.size());
+    fh.GetHashes(16384, hfull, h16k);
+    ok = (hfull == expected && hfull == h16k);
+    if (!ok)
+      std::cerr << "6B FileHasher::GetHashes left hashfull unset at 16384 bytes" << std::endl;
+  }
+
+  // 6C: ScanDataFileAligned computes hashfull when unverifiable source files exist.
+  if (ok)
+  {
+    const std::string s0 = TestData(blocksize, 54);
+    const std::string a = s0 + TestData(blocksize, 55) + TestData(blocksize, 56) + TestData(blocksize, 57);
+    const std::string b = s0 + TestData(blocksize, 58) + TestData(blocksize, 59) + TestData(blocksize, 60);
+    WriteTestFile(fa, a);
+    WriteTestFile(fb, b);
+    WriteSet(par, {fa, fb}, 1, 1);
+    remove(fb.c_str());
+    WriteTestFile(fa, b);
+
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(2, 2);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify();
+      ok = verifier.GetVerifyResult(&vr) && vr.renamedfilecount == 1 && vr.missingfilecount == 0;
+      if (!ok)
+        std::cerr << "6C expected renamed=1 missing=0, got renamed="
+                  << vr.renamedfilecount << " missing=" << vr.missingfilecount << std::endl;
+    }
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+int testScanDataFileSkipleawayOverflow()
+{
+  const size_t blocksize = 512;
+  const std::string base = "libpar2_skipleaway_overflow";
+  const std::string data_path = base + "_data";
+  const std::string par = base + ".par2";
+  const std::string vol = base + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const char *p : {data_path.c_str(), par.c_str(), vol.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  const std::string data = TestData(blocksize * 4, 61);
+  WriteTestFile(data_path, data);
+  bool ok = CreatePar2Set(base, blocksize, {data_path}, 1);
+  if (ok)
+  {
+    WriteTestFile(data_path, TestData(10, 62) + data);
+    Par2Verifier verifier("");
+    verifier.SetDataSkipping(true, 1ULL << 63);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify();
+      ok = verifier.GetVerifyResult(&vr) && vr.availableblockcount == 4;
+      if (!ok)
+        std::cerr << "expected avail=4, got avail="
+                  << vr.availableblockcount << " missing=" << vr.missingblockcount << std::endl;
+    }
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+int testDataBlockReadPastEof()
+{
+  const std::string path = "libpar2_datablock_eof.bin";
+  WriteTestFile(path, TestData(10, 77));
+
+  DiskFile file(0);
+  if (!file.Open(path, 10))
+  {
+    remove(path.c_str());
+    return 1;
+  }
+
+  DataBlock block;
+  block.SetLocation(&file, 0);
+  block.SetLength(16);
+
+  u8 buf[4];
+  memset(buf, 0xaa, sizeof(buf));
+  const bool read_ok = block.ReadData(12, sizeof(buf), buf);
+  file.Close();
+  remove(path.c_str());
+
+  bool zeroed = true;
+  for (u8 byte : buf)
+    if (byte != 0)
+      zeroed = false;
+
+  if (read_ok && zeroed)
+    return 0;
+
+  std::cerr << "ReadData(12, 4) past EOF: ok=" << read_ok << " zeroed=" << zeroed << std::endl;
+  return 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3632,6 +4114,46 @@ int main() {
 
   if (testPaddedSlices()) {
     std::cerr << "FAILED: testPaddedSlices" << std::endl;
+    return 1;
+  }
+
+  if (testMainPacketOverflowBlocksize()) {
+    std::cerr << "FAILED: testMainPacketOverflowBlocksize" << std::endl;
+    return 1;
+  }
+
+  if (testFindMatchShortHashCollision()) {
+    std::cerr << "FAILED: testFindMatchShortHashCollision" << std::endl;
+    return 1;
+  }
+
+  if (testFindMatchExtraStealsFirstBlock()) {
+    std::cerr << "FAILED: testFindMatchExtraStealsFirstBlock" << std::endl;
+    return 1;
+  }
+
+  if (testFindMatchMispairsRenamedFiles()) {
+    std::cerr << "FAILED: testFindMatchMispairsRenamedFiles" << std::endl;
+    return 1;
+  }
+
+  if (testFindMatchSameBlocksReclaim()) {
+    std::cerr << "FAILED: testFindMatchSameBlocksReclaim" << std::endl;
+    return 1;
+  }
+
+  if (testUnverifiableFileMatching()) {
+    std::cerr << "FAILED: testUnverifiableFileMatching" << std::endl;
+    return 1;
+  }
+
+  if (testScanDataFileSkipleawayOverflow()) {
+    std::cerr << "FAILED: testScanDataFileSkipleawayOverflow" << std::endl;
+    return 1;
+  }
+
+  if (testDataBlockReadPastEof()) {
+    std::cerr << "FAILED: testDataBlockReadPastEof" << std::endl;
     return 1;
   }
 

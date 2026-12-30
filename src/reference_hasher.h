@@ -106,8 +106,8 @@ public:
 
   void EndFile(void *hashfull, void *hash16k)
   {
-    MD5Hash full;
-    MD5Hash first16k;
+    MD5Hash full{};
+    MD5Hash first16k{};
 
     filehasher.GetHashes(filesize, full, first16k);
 

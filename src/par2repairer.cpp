@@ -2178,10 +2178,15 @@ bool Par2Repairer::MatchDataFile(DiskFile *diskfile, Par2RepairerSourceFile *&so
 
     if (matchtype == eFullMatch)
     {
-      // We found a perfect match.
-      sourcefile->SetCompleteFile(diskfile);
+      std::lock_guard<std::mutex> claim(blockClaimMutex);
+      if (sourcefile->GetCompleteFile() == 0)
+      {
+        // We found a perfect match.
+        sourcefile->SetCompleteFile(diskfile);
 
-      return true;
+        return true;
+      }
+      result.complete = false;
     }
   }
 
@@ -2193,7 +2198,7 @@ bool Par2Repairer::MatchDataFile(DiskFile *diskfile, Par2RepairerSourceFile *&so
   if (!unverifiablesourcefiles.empty())
   {
     // Would we have already computed the file hashes
-    if (!blockverifiable && !hashed && !HashWholeFile(diskfile, progress, hashfull, hash16k))
+    if ((!blockverifiable || !result.scanned) && !hashed && !HashWholeFile(diskfile, progress, hashfull, hash16k))
       return false;
 
     // Compare the hash values of each source file for a match
@@ -2322,7 +2327,8 @@ bool Par2Repairer::ScanDataFileAligned(DiskFile               *diskfile,   // [i
 
   matched.assign(blockcount, 0);
 
-  FileHasher filehasher(backends, fullhash);
+  const bool needfullhash = fullhash || !unverifiablesourcefiles.empty();
+  FileHasher filehasher(backends, needfullhash);
 
   const u32 bufferblocks = (u32)(scanbuffers.Size() / blocksize);
 
@@ -2456,7 +2462,7 @@ bool Par2Repairer::ScanDataFileAligned(DiskFile               *diskfile,   // [i
   // whole file is computed by the thread reading it, so none of them wait when
   // it is wanted
   std::unique_lock<std::mutex> turn(readturn, std::defer_lock);
-  if (!fullhash && blockcount > bufferblocks)
+  if (!needfullhash && blockcount > bufferblocks)
     turn.lock();
 
   for (u32 first = 0; first < blockcount; first += bufferblocks)
@@ -2565,6 +2571,13 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
 
   // Have we found data blocks in this file that belong to more than one target file
   bool multipletargets = false;
+
+  // Whether a matched block was already claimed by another file
+  bool reclaimed = false;
+
+  // Whether block claiming is deferred because an ambiguous first block in
+  // rename-only mode did not match any full candidate file
+  bool deferclaim = false;
 
   // Total number of bytes that were skipped whilst scanning
   u64 skippeddata = 0;
@@ -2693,7 +2706,7 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
 
   // How far will we scan the file (1 byte at a time)
   // before skipping ahead looking for the next block
-  u64 scandistance = std::min(skipleaway<<1, blocksize);
+  u64 scandistance = skipleaway > blocksize / 2 ? blocksize : (skipleaway << 1);
 
   // Distance to skip forward if we don't find a block
   u64 scanskip = skipdata ? blocksize - scandistance : 0;
@@ -2746,13 +2759,85 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
     // Look for a match
     const VerificationHashEntry *currententry = verificationhashtable.FindMatch(nextentry, sourcefile, filechecksummer, duplicate, foundcrc);
 
+    // When multiple incomplete source files of the same size share block 0 in
+    // rename-only mode, test each candidate against subsequent blocks so we do
+    // not abort on the first wrong candidate.
+    if (renameonly && count == 0 && filechecksummer.Offset() == 0 &&
+        currententry != 0 && currententry->FirstBlock())
+    {
+      const VerificationHashEntry *head = verificationhashtable.Lookup(filechecksummer.Checksum());
+      if (head != 0)
+        head = verificationhashtable.Lookup(head, filechecksummer.Hash());
+      int firstblock_candidates = 0;
+      for (const VerificationHashEntry *cand = head; cand != 0; cand = cand->Same())
+      {
+        Par2RepairerSourceFile *sf = cand->SourceFile();
+        if (cand->FirstBlock() && sf->GetCompleteFile() == 0 &&
+            sf->GetDescriptionPacket()->FileSize() == filesize &&
+            ++firstblock_candidates >= 2)
+          break;
+      }
+      if (firstblock_candidates >= 2)
+      {
+        bool foundcandidate = false;
+        std::vector<char> buf((size_t)blocksize);
+        for (const VerificationHashEntry *cand = head; cand != 0; cand = cand->Same())
+        {
+          Par2RepairerSourceFile *sf = cand->SourceFile();
+          if (!cand->FirstBlock() || sf->GetCompleteFile() != 0 ||
+              sf->GetDescriptionPacket()->FileSize() != filesize)
+            continue;
+
+          bool matches = true;
+          u64 off = blocksize;
+          for (const VerificationHashEntry *e = cand->Next(); e != 0; e = e->Next(), off += blocksize)
+          {
+            const size_t len = (size_t)e->GetDataBlock()->GetLength();
+            if (!diskfile->Read(off, buf.data(), len))
+              return false;
+            if (len < blocksize)
+              memset(buf.data() + len, 0, blocksize - len);
+            if ((~0u ^ CRCUpdateBlock(~0u, (size_t)blocksize, buf.data())) != e->Checksum())
+            {
+              matches = false;
+              break;
+            }
+            MD5Context md5;
+            md5.Update(buf.data(), (size_t)blocksize);
+            MD5Hash h;
+            md5.Final(h);
+            if (h != e->Hash())
+            {
+              matches = false;
+              break;
+            }
+          }
+          if (matches)
+          {
+            currententry = cand;
+            foundcandidate = true;
+            break;
+          }
+        }
+        deferclaim = !foundcandidate;
+      }
+    }
+
     // A match is chosen again under the claim lock, so that two files cannot
     // both claim the same block
     std::unique_lock<std::mutex> claim(blockClaimMutex, std::defer_lock);
     if (currententry != 0 && blocksallocated)
     {
       claim.lock();
-      currententry = verificationhashtable.FindMatch(nextentry, sourcefile, filechecksummer, duplicate, foundcrc);
+      if (renameonly && count == 0 && filechecksummer.Offset() == 0)
+      {
+        if (currententry->SourceFile()->GetCompleteFile() != 0)
+          currententry = 0;
+      }
+      else
+      {
+        currententry = verificationhashtable.FindMatch(nextentry, sourcefile, filechecksummer, duplicate, foundcrc);
+      }
       if (currententry == 0)
         claim.unlock();
     }
@@ -2811,8 +2896,12 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
 
       if (blocksallocated)
       {
-        // Record the match
-        currententry->SetBlock(diskfile, filechecksummer.Offset());
+        // Do not overwrite an already-claimed block from a partial match, and
+        // defer claiming when rename-only hit an ambiguous unmatched block 0.
+        if (!deferclaim && !currententry->IsSet())
+          currententry->SetBlock(diskfile, filechecksummer.Offset());
+        else if (currententry->IsSet())
+          reclaimed = true;
         claim.unlock();
       }
 
@@ -2963,6 +3052,18 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
   else
   {
     matchtype = eNoMatch;
+  }
+
+  if (matchtype == eFullMatch && blocksallocated && (deferclaim || reclaimed))
+  {
+    std::lock_guard<std::mutex> claim(blockClaimMutex);
+    if (sourcefile->GetCompleteFile() == 0)
+    {
+      u64 offset = 0;
+      std::vector<DataBlock>::iterator sb = sourcefile->SourceBlocks();
+      for (u32 blocknumber=0; blocknumber<sourcefile->BlockCount(); ++blocknumber, ++sb, offset += blocksize)
+        sb->SetLocation(diskfile, offset);
+    }
   }
 
   result.scanned = true;

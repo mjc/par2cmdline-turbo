@@ -50,7 +50,7 @@ public:
 
   // Return the full file hash and the 16k file hash, once the whole file has
   // been added. The full hash is only set for a whole file hasher, or a file
-  // smaller than 16k.
+  // of at most 16k.
   void GetHashes(u64 filesize, MD5Hash &hashfull, MD5Hash &hash16k);
 
 protected:
@@ -189,6 +189,8 @@ inline u32 FileCheckSummer::Checksum(void) const
 
 inline u64 FileCheckSummer::BlockLength(void) const
 {
+  if (currentoffset >= filesize)
+    return 0;
   return std::min(blocksize, filesize-currentoffset);
 }
 
