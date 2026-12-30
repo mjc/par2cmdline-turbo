@@ -466,13 +466,15 @@ std::string DiskFile::GetCanonicalPathname(std::string filename)
 
 std::unique_ptr< std::list<std::string> > DiskFile::FindFiles(std::string path, std::string wildcard, bool recursive, bool followlinks)
 {
+  std::list<std::string> *matches = new std::list<std::string>;
+  if (path.empty())
+    return std::unique_ptr< std::list<std::string> >(matches);
+
   // check path, if not ending with path separator, add one
-  char pathend = *path.rbegin();
-  if (pathend != PATHSEP[0])
+  if (path.back() != PATHSEP[0])
   {
     path += PATHSEP;
   }
-  std::list<std::string> *matches = new std::list<std::string>;
 
   std::wstring wwildcard;
   if (!utf8::Utf8ToWide(path + wildcard, wwildcard))
@@ -661,10 +663,12 @@ bool DiskFile::DirectoryExists(std::string path)
 
 std::unique_ptr< std::list<std::string> > DiskFile::FindDirectories(std::string path)
 {
-  if (*path.rbegin() != PATHSEP[0])
-    path += PATHSEP;
-
   std::list<std::string> *matches = new std::list<std::string>;
+  if (path.empty())
+    return std::unique_ptr< std::list<std::string> >(matches);
+
+  if (path.back() != PATHSEP[0])
+    path += PATHSEP;
 
   std::wstring wwildcard;
   if (!utf8::Utf8ToWide(path + "*", wwildcard))
@@ -1139,13 +1143,15 @@ static bool MatchesWildcard(const std::string &name, const std::string &wildcard
 
 std::unique_ptr< std::list<std::string> > DiskFile::FindFiles(std::string path, std::string wildcard, bool recursive, bool followlinks)
 {
+  std::list<std::string> *matches = new std::list<std::string>;
+  if (path.empty())
+    return std::unique_ptr< std::list<std::string> >(matches);
+
   // check path, if not ending with path separator, add one
-  char pathend = *path.rbegin();
-  if (pathend != '/')
+  if (path.back() != '/')
   {
     path += '/';
   }
-  std::list<std::string> *matches = new std::list<std::string>;
 
   if (wildcard.find_first_of("*?") != std::string::npos)
   {
@@ -1279,10 +1285,12 @@ bool DiskFile::DirectoryExists(std::string path)
 
 std::unique_ptr< std::list<std::string> > DiskFile::FindDirectories(std::string path)
 {
-  if (*path.rbegin() != '/')
-    path += '/';
-
   std::list<std::string> *matches = new std::list<std::string>;
+  if (path.empty())
+    return std::unique_ptr< std::list<std::string> >(matches);
+
+  if (path.back() != '/')
+    path += '/';
 
   DIR *dirp = opendir(path.c_str());
   if (dirp != 0)
