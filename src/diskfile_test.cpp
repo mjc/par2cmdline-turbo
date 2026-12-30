@@ -1227,6 +1227,30 @@ int test14() {
   return 0;
 }
 
+// CreateParentDirectory must handle consecutive separators without EEXIST.
+int test15() {
+  const std::string dir = "tmp_cpd_dir";
+  auto cleanup = [&]() {
+#ifdef _WIN32
+    ::RemoveDirectoryA(dir.c_str());
+#else
+    rmdir(dir.c_str());
+#endif
+  };
+
+  cleanup();
+  DiskFile df(0);
+  const bool ok = df.CreateParentDirectory(dir + fs + fs + "file.txt");
+  const bool exists = DiskFile::DirectoryExists(dir);
+  cleanup();
+
+  if (!ok || !exists) {
+    std::cout << "CreateParentDirectory failed on consecutive separators" << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -1282,6 +1306,10 @@ int main() {
   }
   if (test14()) {
     std::cerr << "FAILED: test14" << std::endl;
+    return 1;
+  }
+  if (test15()) {
+    std::cerr << "FAILED: test15" << std::endl;
     return 1;
   }
 
