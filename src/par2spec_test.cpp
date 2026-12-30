@@ -560,6 +560,35 @@ void RemoveFiles(const std::vector<std::string> &paths)
     RemoveFile(p);
 }
 
+void RemoveDirTree(const std::string &dir)
+{
+  if (DiskFile::DirectoryExists(dir))
+  {
+    std::unique_ptr<std::list<std::string>> subdirs = DiskFile::FindDirectories(dir);
+    if (subdirs)
+    {
+      for (const std::string &sub : *subdirs)
+      {
+        if (sub != dir)
+          RemoveDirTree(sub);
+      }
+    }
+    std::unique_ptr<std::list<std::string>> files = DiskFile::FindFiles(dir, "*", false);
+    if (files)
+    {
+      for (const std::string &f : *files)
+        RemoveFile(f);
+    }
+  }
+#ifdef _WIN32
+  std::wstring wpath;
+  if (utf8::Utf8ToWide(dir, wpath))
+    ::RemoveDirectoryW(wpath.c_str());
+#else
+  rmdir(dir.c_str());
+#endif
+}
+
 struct TempDirGuard
 {
   std::string path;
@@ -586,22 +615,7 @@ struct TempDirGuard
 
   void Clean() const
   {
-    if (DiskFile::DirectoryExists(path))
-    {
-      std::unique_ptr<std::list<std::string>> files = DiskFile::FindFiles(path, "*", false);
-      if (files)
-      {
-        for (const std::string &f : *files)
-          RemoveFile(f);
-      }
-    }
-#ifdef _WIN32
-    std::wstring wpath;
-    if (utf8::Utf8ToWide(path, wpath))
-      ::RemoveDirectoryW(wpath.c_str());
-#else
-    rmdir(path.c_str());
-#endif
+    RemoveDirTree(path);
   }
 };
 
@@ -2769,6 +2783,66 @@ bool TestMissingDescPacketCorruptsOutput()
   return true;
 }
 
+// 17. Directory names ending in ".." (not bare ".." segments) must not be
+//     mangled or warned about, and must round-trip through create + verify.
+bool TestFilenameDotDotFalsePositive()
+{
+  bool ok = true;
+  const std::vector<std::string> inputs = {"foo../data.bin", ".../data.bin"};
+  for (const std::string &input : inputs)
+  {
+    WarningCapture obs;
+    ErrorLog log;
+    log.SetObserver(&obs);
+    const std::string local = DescriptionPacket::TranslateFilenameFromPar2ToLocal(input, &log);
+    if (local != input || !obs.warnings.empty())
+    {
+      std::cerr << "TranslateFilenameFromPar2ToLocal(\"" << input << "\") -> \""
+                << local << "\" warning_count=" << obs.warnings.size() << std::endl;
+      ok = false;
+    }
+  }
+
+  TempDirGuard dir("spec_dotdot_fp_tmp");
+  const std::string rel_src = std::string("foo..") + PATHSEP + "data.bin";
+  const std::string src_path = TempDirGuard::Join(dir.path, rel_src);
+  const std::string base_path = TempDirGuard::Join(dir.path, "set");
+  const std::string idx_path = base_path + ".par2";
+
+  DiskFile mk;
+  if (!mk.CreateParentDirectory(src_path) || !WriteBinaryFile(src_path, MakeBytes(512, 1901)))
+  {
+    std::cerr << "failed creating source file for filename_dotdot_false_positive" << std::endl;
+    return false;
+  }
+
+  {
+    Par2Creator creator(dir.path);
+    creator.SetSourceFiles({src_path});
+    creator.SetBlockSize(512);
+    creator.SetRecoveryBlockCount(1);
+    creator.SetRecoveryFileScheme(scUniform, 1);
+    const Result create_res = creator.Create(base_path);
+    if (create_res != eSuccess)
+    {
+      std::cerr << "Par2Creator::Create failed for foo../data.bin: " << create_res << std::endl;
+      return false;
+    }
+  }
+
+  Par2Verifier verifier(dir.path);
+  const Result add_res = verifier.AddPar2File(idx_path, false);
+  const Result verify_res = (add_res == eSuccess) ? verifier.Verify() : add_res;
+  if (verify_res != eSuccess)
+  {
+    std::cerr << "Par2Verifier failed for foo../data.bin: add_res=" << add_res
+              << " verify_res=" << verify_res << std::endl;
+    ok = false;
+  }
+
+  return ok;
+}
+
 } // namespace
 
 int main()
@@ -2795,7 +2869,8 @@ int main()
     {"unicode_filename_packet_nul_bytes", TestUnicodeFilenamePacketNulBytes},
     {"direct_load_alignment_checks", TestDirectLoadAlignmentChecks},
     {"duplicate_fileid_repair_crash", TestDuplicateFileIdRepairCrash},
-    {"missing_desc_packet_corrupts_output", TestMissingDescPacketCorruptsOutput}
+    {"missing_desc_packet_corrupts_output", TestMissingDescPacketCorruptsOutput},
+    {"filename_dotdot_false_positive", TestFilenameDotDotFalsePositive}
   };
 
   int failed = 0;
@@ -2805,6 +2880,10 @@ int main()
     {
       std::cerr << "FAILED: " << tc.name << std::endl;
       failed = 1;
+    }
+    else
+    {
+      std::cout << "PASSED: " << tc.name << std::endl;
     }
   }
 
