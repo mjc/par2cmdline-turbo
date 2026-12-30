@@ -355,6 +355,44 @@ int test6() {
 
 
 
+template<typename gtype, typename utype>
+int test_large_power(unsigned int log, unsigned int exp) {
+  const gtype base(gtype((utype)log).ALog());
+  const gtype expected(gtype((utype)(((u64)log * (u64)exp) % gtype::Limit)).ALog());
+
+  if (base.pow(exp) != expected) {
+    std::cerr << "pow() fails for exp " << exp
+              << " got " << (unsigned int)(utype)base.pow(exp)
+              << " expected " << (unsigned int)(utype)expected << std::endl;
+    return 1;
+  }
+  if ((base ^ exp) != expected) {
+    std::cerr << "^ fails for exp " << exp
+              << " got " << (unsigned int)(utype)(base ^ exp)
+              << " expected " << (unsigned int)(utype)expected << std::endl;
+    return 1;
+  }
+  gtype c = base;
+  c ^= exp;
+  if (c != expected) {
+    std::cerr << "^= fails for exp " << exp
+              << " got " << (unsigned int)(utype)c
+              << " expected " << (unsigned int)(utype)expected << std::endl;
+    return 1;
+  }
+
+  return 0;
+}
+
+int test7() {
+  return test_large_power<Galois8, u8>(254u, 2000u)
+      || test_large_power<Galois8, u8>(254u, Galois8::Limit)
+      || test_large_power<Galois16, u16>(65534u, 70000u)
+      || test_large_power<Galois16, u16>(65534u, Galois16::Limit);
+}
+
+
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -378,6 +416,10 @@ int main() {
   }
   if (test6()) {
     std::cerr << "FAILED: test6" << std::endl;
+    return 1;
+  }
+  if (test7()) {
+    std::cerr << "FAILED: test7" << std::endl;
     return 1;
   }
 

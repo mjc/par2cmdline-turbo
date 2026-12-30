@@ -23,6 +23,12 @@
 #include <memory>
 #include <stdlib.h>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "libpar2internal.h"
 #include "reedsolomon.h"
 
@@ -647,6 +653,77 @@ int test8() {
   return 0;
 }
 
+// A fourth recovery block stands in when the first three have a zero pivot
+// and row 2 (not row 1) is the one dependent on row 0.
+int test9() {
+  const u16 exponents[4] = {0, 13107, 21845, 21846};
+  const bool missing[10] = {true, false, false, false, false, false, false, false, true, true};
+
+  return recover_with_exponents<10, 4>(exponents, missing);
+}
+
+// outcount == 65536 overflows u32 outcount * outcount to 0 when allocating rightmatrix.
+int test10() {
+#ifdef _WIN32
+  std::cout << "SKIP: test10 (POSIX fork guard)" << std::endl;
+  return 0;
+#else
+  std::cout.flush();
+  std::cerr.flush();
+
+  const pid_t pid = fork();
+  if (pid < 0)
+    return 1;
+  if (pid == 0) {
+    ReedSolomon<Galois16> rs;
+    if (!rs.SetInput(std::vector<bool>{false}) ||
+        !rs.SetOutput(true, 0) ||
+        !rs.SetOutput(false, 1, 65535)) {
+      _exit(2);
+    }
+    _exit(rs.Compute(0) ? 1 : 0);
+  }
+
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited < 0)
+    return 1;
+  if (WIFSIGNALED(status)) {
+    std::cerr << "test10 child terminated by signal " << WTERMSIG(status) << std::endl;
+    return 1;
+  }
+  return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+#endif
+}
+
+template<typename gtype>
+int check_setinput_rejects(u32 count) {
+  ReedSolomon<gtype> by_count;
+  if (by_count.SetInput(count) || (by_count.SetOutput(false, 1) && by_count.Compute(0)))
+    return 1;
+
+  ReedSolomon<gtype> by_vec;
+  if (by_vec.SetInput(std::vector<bool>(count, true)) || (by_vec.SetOutput(false, 1) && by_vec.Compute(0)))
+    return 1;
+
+  return 0;
+}
+
+// Galois8 has 255 nonzero bases and Galois16 has 32768 coprime log bases.
+int test11() {
+  ReedSolomon<Galois8> ok8;
+  ReedSolomon<Galois16> ok16;
+  if (!ok8.SetInput(Galois8::Limit) || !ok16.SetInput(MAX_SOURCE_BLOCKS))
+    return 1;
+
+  return check_setinput_rejects<Galois8>(Galois8::Limit + 1)
+      || check_setinput_rejects<Galois8>(Galois8::Limit + 2)
+      || check_setinput_rejects<Galois16>(MAX_SOURCE_BLOCKS + 1);
+}
+
 int main() {
   if (test1<Galois8,u8>()) {
     std::cerr << "FAILED: test1(8)" << std::endl;
@@ -703,6 +780,21 @@ int main() {
 
   if (test8()) {
     std::cerr << "FAILED: test8" << std::endl;
+    return 1;
+  }
+
+  if (test9()) {
+    std::cerr << "FAILED: test9" << std::endl;
+    return 1;
+  }
+
+  if (test10()) {
+    std::cerr << "FAILED: test10" << std::endl;
+    return 1;
+  }
+
+  if (test11()) {
+    std::cerr << "FAILED: test11" << std::endl;
     return 1;
   }
 

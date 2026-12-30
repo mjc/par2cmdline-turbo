@@ -214,7 +214,7 @@ inline std::vector<u16> ReedSolomon<g>::UsedExponents(void) const
 template<class g>
 inline typename g::ValueType ReedSolomon<g>::GetFactor(u32 inputindex, u32 outputindex) const
 {
-	return leftmatrix[outputindex * (datapresent + datamissing) + inputindex].Value();
+	return leftmatrix[(size_t)outputindex * ((size_t)datapresent + datamissing) + inputindex].Value();
 }
 
 u32 gcd(u32 a, u32 b);
@@ -260,17 +260,38 @@ inline bool ReedSolomon<g>::SetOutput(bool present, u16 lowexponent, u16 highexp
 template<class g>
 inline bool ReedSolomon<g>::Compute(Par2Observer *observer, const Verbosity verbosity)
 {
-  u32 outcount = datamissing + parmissing;
-  u32 incount = datapresent + datamissing;
-
   if (datamissing > parpresent)
   {
     return false;
   }
-  else if (outcount == 0)
+  if (datamissing > std::numeric_limits<u32>::max() - parmissing ||
+      datapresent > std::numeric_limits<u32>::max() - datamissing)
   {
     return false;
   }
+
+  u32 outcount = datamissing + parmissing;
+  u32 incount = datapresent + datamissing;
+
+  if (outcount == 0 || incount == 0)
+  {
+    return false;
+  }
+
+  const size_t outsz = outcount;
+  const size_t insz = incount;
+  const size_t max_elems = std::numeric_limits<size_t>::max() / sizeof(G);
+  if (outsz > max_elems / insz)
+  {
+    return false;
+  }
+  if (datamissing > 0 &&
+      (outsz > max_elems / outsz || outsz > (size_t)std::numeric_limits<u32>::max() / outsz))
+  {
+    return false;
+  }
+  const size_t leftelems = outsz * insz;
+  const size_t rightelems = (datamissing > 0) ? outsz * outsz : 0;
 
   ProgressMeter<u32> progress(datamissing+parmissing, phConstructing, observer);
 
@@ -308,16 +329,26 @@ inline bool ReedSolomon<g>::Compute(Par2Observer *observer, const Verbosity verb
     // Allocate the left hand matrix
 
     delete [] leftmatrix;
-    leftmatrix = new G[outcount * incount];
-    std::fill(leftmatrix, leftmatrix + outcount * incount, G(0));
+    leftmatrix = new (std::nothrow) G[leftelems];
+    if (!leftmatrix)
+    {
+      return false;
+    }
+    std::fill(leftmatrix, leftmatrix + leftelems, G(0));
 
     // Allocate the right hand matrix only if we are recovering
 
     G *rightmatrix = 0;
     if (datamissing > 0)
     {
-      rightmatrix = new G[outcount * outcount];
-      std::fill(rightmatrix, rightmatrix + outcount * outcount, G(0));
+      rightmatrix = new (std::nothrow) G[rightelems];
+      if (!rightmatrix)
+      {
+        delete [] leftmatrix;
+        leftmatrix = 0;
+        return false;
+      }
+      std::fill(rightmatrix, rightmatrix + rightelems, G(0));
     }
 
     // Fill in the two matrices:
@@ -332,12 +363,12 @@ inline bool ReedSolomon<g>::Compute(Par2Observer *observer, const Verbosity verb
       // One column for each present data block
       for (unsigned int col=0; col<datapresent; col++)
       {
-        leftmatrix[row * incount + col] = G(database[datapresentindex[col]]).pow(exponent);
+        leftmatrix[(size_t)row * insz + col] = G(database[datapresentindex[col]]).pow(exponent);
       }
       // One column for each each present recovery block that will be used for a missing data block
       for (unsigned int col=0; col<datamissing; col++)
       {
-        leftmatrix[row * incount + col + datapresent] = (row == col) ? 1 : 0;
+        leftmatrix[(size_t)row * insz + col + datapresent] = (row == col) ? 1 : 0;
       }
 
       if (datamissing > 0)
@@ -345,12 +376,12 @@ inline bool ReedSolomon<g>::Compute(Par2Observer *observer, const Verbosity verb
         // One column for each missing data block
         for (unsigned int col=0; col<datamissing; col++)
         {
-          rightmatrix[row * outcount + col] = G(database[datamissingindex[col]]).pow(exponent);
+          rightmatrix[(size_t)row * outsz + col] = G(database[datamissingindex[col]]).pow(exponent);
         }
         // One column for each missing recovery block
         for (unsigned int col=0; col<parmissing; col++)
         {
-          rightmatrix[row * outcount + col + datamissing] = 0;
+          rightmatrix[(size_t)row * outsz + col + datamissing] = 0;
         }
       }
     }
@@ -370,12 +401,12 @@ inline bool ReedSolomon<g>::Compute(Par2Observer *observer, const Verbosity verb
       // One column for each present data block
       for (unsigned int col=0; col<datapresent; col++)
       {
-        leftmatrix[(row+datamissing) * incount + col] = G(database[datapresentindex[col]]).pow(exponent);
+        leftmatrix[(size_t)(row+datamissing) * insz + col] = G(database[datapresentindex[col]]).pow(exponent);
       }
       // One column for each each present recovery block that will be used for a missing data block
       for (unsigned int col=0; col<datamissing; col++)
       {
-        leftmatrix[(row+datamissing) * incount + col + datapresent] = 0;
+        leftmatrix[(size_t)(row+datamissing) * insz + col + datapresent] = 0;
       }
 
       if (datamissing > 0)
@@ -383,12 +414,12 @@ inline bool ReedSolomon<g>::Compute(Par2Observer *observer, const Verbosity verb
         // One column for each missing data block
         for (unsigned int col=0; col<datamissing; col++)
         {
-          rightmatrix[(row+datamissing) * outcount + col] = G(database[datamissingindex[col]]).pow(exponent);
+          rightmatrix[(size_t)(row+datamissing) * outsz + col] = G(database[datamissingindex[col]]).pow(exponent);
         }
         // One column for each missing recovery block
         for (unsigned int col=0; col<parmissing; col++)
         {
-          rightmatrix[(row+datamissing) * outcount + col + datamissing] = (row == col) ? 1 : 0;
+          rightmatrix[(size_t)(row+datamissing) * outsz + col + datamissing] = (row == col) ? 1 : 0;
         }
       }
 
@@ -439,14 +470,14 @@ inline std::string ReedSolomon<g>::Matrices(unsigned int rows, unsigned int left
     {
       text << " "
            << std::hex << std::setw(G::Bits>8?4:2) << std::setfill('0')
-           << (unsigned int)leftmatrix[row*leftcols+col];
+           << (unsigned int)leftmatrix[(size_t)row * leftcols + col];
     }
     text << ((row==0) ? " \\ /" : (row==rows-1) ? " / \\" : " | |");
     for (unsigned int col=0; col<rows; col++)
     {
       text << " "
            << std::hex << std::setw(G::Bits>8?4:2) << std::setfill('0')
-           << (unsigned int)rightmatrix[row*rows+col];
+           << (unsigned int)rightmatrix[(size_t)row * rows + col];
     }
     text << ((row==0) ? " \\"   : (row==rows-1) ? " /"    : " | |");
 
@@ -466,6 +497,8 @@ inline bool ReedSolomon<g>::GaussElim(Par2Observer *observer, const Verbosity ve
   // Solve one row at a time
 
   ProgressMeter<u32> progress(datamissing*rows, phSolving, observer);
+  const size_t rsz = rows;
+  const size_t lsz = leftcols;
 
   // Which of the rows as given each row now is
   std::vector<unsigned int> order(datamissing);
@@ -478,43 +511,89 @@ inline bool ReedSolomon<g>::GaussElim(Par2Observer *observer, const Verbosity ve
   for (unsigned int row=0; row<datamissing; row++)
   {
     // Swap in a later row with a non zero pivot value if this one has none
-    if (rightmatrix[row * rows + row] == 0)
+    if (rightmatrix[row * rsz + row] == 0)
     {
       unsigned int pivotrow = row + 1;
-      while (pivotrow < datamissing && rightmatrix[pivotrow * rows + row] == 0)
+      while (pivotrow < datamissing && rightmatrix[pivotrow * rsz + row] == 0)
       {
         pivotrow++;
       }
       if (pivotrow == datamissing)
       {
-        failedrow = order[row];
+        // Eliminate the remaining columns among rows row..datamissing-1 to
+        // isolate a linearly dependent row rather than blindly dropping row.
+        unsigned int active = row;
+        for (unsigned int col=row+1; col<datamissing; col++)
+        {
+          unsigned int nextpivot = active;
+          while (nextpivot < datamissing && rightmatrix[nextpivot * rsz + col] == 0)
+          {
+            nextpivot++;
+          }
+          if (nextpivot == datamissing)
+          {
+            continue;
+          }
+          if (nextpivot != active)
+          {
+            std::swap(order[active], order[nextpivot]);
+            std::swap_ranges(rightmatrix + active * rsz + col,
+                             rightmatrix + active * rsz + datamissing,
+                             rightmatrix + nextpivot * rsz + col);
+          }
+          G pv = rightmatrix[active * rsz + col];
+          for (unsigned int row2=active+1; row2<datamissing; row2++)
+          {
+            G scale = rightmatrix[row2 * rsz + col];
+            if (scale != 0)
+            {
+              G factor = scale / pv;
+              for (unsigned int c=col+1; c<datamissing; c++)
+              {
+                if (rightmatrix[active * rsz + c] != 0)
+                {
+                  rightmatrix[row2 * rsz + c] -= rightmatrix[active * rsz + c] * factor;
+                }
+              }
+            }
+          }
+          active++;
+        }
+        failedrow = order[active];
+        for (unsigned int r=active+1; r<datamissing; r++)
+        {
+          if (order[r] > failedrow)
+          {
+            failedrow = order[r];
+          }
+        }
         return false;
       }
 
       std::swap(order[row], order[pivotrow]);
-      std::swap_ranges(leftmatrix + row * leftcols, leftmatrix + (row + 1) * leftcols, leftmatrix + pivotrow * leftcols);
-      std::swap_ranges(rightmatrix + row * rows, rightmatrix + (row + 1) * rows, rightmatrix + pivotrow * rows);
+      std::swap_ranges(leftmatrix + row * lsz, leftmatrix + (row + 1) * lsz, leftmatrix + pivotrow * lsz);
+      std::swap_ranges(rightmatrix + row * rsz, rightmatrix + (row + 1) * rsz, rightmatrix + pivotrow * rsz);
     }
 
     // Get the pivot value.
-    G pivotvalue = rightmatrix[row * rows + row];
+    G pivotvalue = rightmatrix[row * rsz + row];
 
     // If the pivot value is not 1, then the whole row has to be scaled
     if (pivotvalue != 1)
     {
       for (unsigned int col=0; col<leftcols; col++)
       {
-        if (leftmatrix[row * leftcols + col] != 0)
+        if (leftmatrix[row * lsz + col] != 0)
         {
-          leftmatrix[row * leftcols + col] /= pivotvalue;
+          leftmatrix[row * lsz + col] /= pivotvalue;
         }
       }
-      rightmatrix[row * rows + row] = 1;
+      rightmatrix[row * rsz + row] = 1;
       for (unsigned int col=row+1; col<rows; col++)
       {
-        if (rightmatrix[row * rows + col] != 0)
+        if (rightmatrix[row * rsz + col] != 0)
         {
-          rightmatrix[row * rows + col] /= pivotvalue;
+          rightmatrix[row * rsz + col] /= pivotvalue;
         }
       }
     }
@@ -527,24 +606,24 @@ inline bool ReedSolomon<g>::GaussElim(Par2Observer *observer, const Verbosity ve
       if (row != row2)
       {
         // Get the scaling factor for this row.
-        G scalevalue = rightmatrix[row2 * rows + row];
+        G scalevalue = rightmatrix[row2 * rsz + row];
 
         if (scalevalue == 1)
         {
           // If the scaling factor happens to be 1, just subtract rows
           for (unsigned int col=0; col<leftcols; col++)
           {
-            if (leftmatrix[row * leftcols + col] != 0)
+            if (leftmatrix[row * lsz + col] != 0)
             {
-              leftmatrix[row2 * leftcols + col] -= leftmatrix[row * leftcols + col];
+              leftmatrix[row2 * lsz + col] -= leftmatrix[row * lsz + col];
             }
           }
 
           for (unsigned int col=row; col<rows; col++)
           {
-            if (rightmatrix[row * rows + col] != 0)
+            if (rightmatrix[row * rsz + col] != 0)
             {
-              rightmatrix[row2 * rows + col] -= rightmatrix[row * rows + col];
+              rightmatrix[row2 * rsz + col] -= rightmatrix[row * rsz + col];
             }
           }
         }
@@ -553,17 +632,17 @@ inline bool ReedSolomon<g>::GaussElim(Par2Observer *observer, const Verbosity ve
           // If the scaling factor is not 0, then compute accordingly.
           for (unsigned int col=0; col<leftcols; col++)
           {
-            if (leftmatrix[row * leftcols + col] != 0)
+            if (leftmatrix[row * lsz + col] != 0)
             {
-              leftmatrix[row2 * leftcols + col] -= leftmatrix[row * leftcols + col] * scalevalue;
+              leftmatrix[row2 * lsz + col] -= leftmatrix[row * lsz + col] * scalevalue;
             }
           }
 
           for (unsigned int col=row; col<rows; col++)
           {
-            if (rightmatrix[row * rows + col] != 0)
+            if (rightmatrix[row * rsz + col] != 0)
             {
-              rightmatrix[row2 * rows + col] -= rightmatrix[row * rows + col] * scalevalue;
+              rightmatrix[row2 * rsz + col] -= rightmatrix[row * rsz + col] * scalevalue;
             }
           }
         }

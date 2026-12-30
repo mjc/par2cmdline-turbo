@@ -248,56 +248,20 @@ inline Galois<bits,generator,valuetype> Galois<bits,generator,valuetype>::pow(un
   if (right == 0) return 1;
   if (value == 0) return 0;
 
-  unsigned int sum = table.log[value] * right;
-
-  sum = (sum >> Bits) + (sum & Limit);
-  if (sum >= Limit)
-  {
-    return table.antilog[sum-Limit];
-  }
-  else
-  {
-    return table.antilog[sum];
-  }
+  const u64 sum = ((u64)table.log[value] * (u64)(right % Limit)) % Limit;
+  return table.antilog[(unsigned int)sum];
 }
 
 template <const unsigned int bits, const unsigned int generator, typename valuetype>
 inline Galois<bits,generator,valuetype> Galois<bits,generator,valuetype>::operator ^ (unsigned int right) const
 {
-  if (right == 0) return 1;
-  if (value == 0) return 0;
-
-  unsigned int sum = table.log[value] * right;
-
-  sum = (sum >> Bits) + (sum & Limit);
-  if (sum >= Limit)
-  {
-    return table.antilog[sum-Limit];
-  }
-  else
-  {
-    return table.antilog[sum];
-  }
+  return pow(right);
 }
 
 template <const unsigned int bits, const unsigned int generator, typename valuetype>
 inline Galois<bits,generator,valuetype>& Galois<bits,generator,valuetype>::operator ^= (unsigned int right)
 {
-  if (right == 0) {value = 1; return *this;}
-  if (value == 0) return *this;
-
-  unsigned int sum = table.log[value] * right;
-
-  sum = (sum >> Bits) + (sum & Limit);
-  if (sum >= Limit)
-  {
-    value = table.antilog[sum-Limit];
-  }
-  else
-  {
-    value = table.antilog[sum];
-  }
-
+  value = pow(right).value;
   return *this;
 }
 

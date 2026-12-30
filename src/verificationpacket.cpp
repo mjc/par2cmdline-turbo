@@ -34,10 +34,15 @@ static char THIS_FILE[]=__FILE__;
 
 bool VerificationPacket::Create(u32 _blockcount)
 {
+  if ((size_t)_blockcount > (std::numeric_limits<size_t>::max() - sizeof(FILEVERIFICATIONPACKET)) / sizeof(FILEVERIFICATIONENTRY))
+  {
+    return false;
+  }
+
   blockcount = _blockcount;
 
   // Allocate a packet large enough to hold the required number of verification entries.
-  FILEVERIFICATIONPACKET *packet = (FILEVERIFICATIONPACKET*)AllocatePacket(sizeof(FILEVERIFICATIONPACKET) + blockcount * sizeof(FILEVERIFICATIONENTRY));
+  FILEVERIFICATIONPACKET *packet = (FILEVERIFICATIONPACKET*)AllocatePacket(sizeof(FILEVERIFICATIONPACKET) + (size_t)blockcount * sizeof(FILEVERIFICATIONENTRY));
 
   // Record everything we know in the packet.
   packet->header.magic  = packet_magic;
