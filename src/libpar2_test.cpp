@@ -23,6 +23,12 @@
 #include <iterator>
 #include <stdexcept>
 #include <stdlib.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 
 
@@ -3470,6 +3476,144 @@ int testPaddedSlices()
   return ok ? 0 : 1;
 }
 
+static std::string XorBytes(const std::string &a, const std::string &b) {
+  std::string out(a.size(), '\0');
+  for (size_t i = 0; i < a.size(); ++i)
+    out[i] = (char)(a[i] ^ b[i]);
+  return out;
+}
+
+struct TestFileSpec {
+  std::string name;
+  std::string unicode_name;
+  std::string data;
+  bool recoverable;
+  bool has_ifsc;
+};
+
+static void WriteCustomSet(const std::string &filename, size_t blocksize,
+                           const std::vector<TestFileSpec> &files,
+                           const std::vector<std::pair<u32, std::string> > &recovery = {}) {
+  std::vector<std::string> packets;
+  std::set<std::string> ids, otherids;
+  for (const TestFileSpec &file : files) {
+    const std::string about = MD5Text(file.data.substr(0, 16384))
+                              + LittleEndian(file.data.size(), 8) + file.name;
+    const std::string id = MD5Text(about);
+    (file.recoverable ? ids : otherids).insert(std::string(id.rbegin(), id.rend()));
+    packets.push_back(std::string("PAR 2.0\0FileDesc", 16) + id + MD5Text(file.data) + about
+                      + std::string((4 - file.name.size() % 4) % 4, 0));
+    if (!file.unicode_name.empty()) {
+      std::string utf16;
+      for (unsigned char ch : file.unicode_name) {
+        utf16.push_back((char)ch);
+        utf16.push_back('\0');
+      }
+      utf16.append((4 - utf16.size() % 4) % 4, '\0');
+      packets.push_back(std::string("PAR 2.0\0UniFileN", 16) + id + utf16);
+    }
+    if (file.has_ifsc) {
+      std::string hashes = std::string("PAR 2.0\0IFSC\0\0\0\0", 16) + id;
+      for (size_t offset = 0; offset < file.data.size(); offset += blocksize) {
+        std::string block = file.data.substr(offset, blocksize);
+        block.resize(blocksize);
+        hashes += MD5Text(block) + LittleEndian(~0 ^ CRCUpdateBlock(~0, blocksize, block.data()), 4);
+      }
+      packets.push_back(hashes);
+    }
+  }
+  std::string mainbody = LittleEndian(blocksize, 8) + LittleEndian(ids.size(), 4);
+  for (const std::string &id : ids)
+    mainbody.append(id.rbegin(), id.rend());
+  for (const std::string &id : otherids)
+    mainbody.append(id.rbegin(), id.rend());
+  packets.push_back(std::string("PAR 2.0\0Main\0\0\0\0", 16) + mainbody);
+  for (const auto &rec : recovery)
+    packets.push_back(std::string("PAR 2.0\0RecvSlic", 16) + LittleEndian(rec.first, 4) + rec.second);
+  std::ofstream set(filename, std::ofstream::out | std::ofstream::binary);
+  for (const std::string &packet : packets) {
+    const std::string body = MD5Text(mainbody) + packet;
+    set << std::string("PAR2\0PKT", 8) << LittleEndian(32 + body.size(), 8) << MD5Text(body) << body;
+  }
+}
+
+#ifndef _WIN32
+static void RemoveTestTree(const std::string &path) {
+  struct stat st;
+  if (lstat(path.c_str(), &st) != 0)
+    return;
+  if (S_ISDIR(st.st_mode)) {
+    if (DIR *dir = opendir(path.c_str())) {
+      while (struct dirent *entry = readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name != "." && name != "..")
+          RemoveTestTree(path + "/" + name);
+      }
+      closedir(dir);
+    }
+    rmdir(path.c_str());
+  } else {
+    unlink(path.c_str());
+  }
+}
+
+struct TestTempDir {
+  std::string path;
+  explicit TestTempDir(const char *tag) {
+    std::string tmpl = std::string("/tmp/par2_") + tag + "_XXXXXX";
+    if (mkdtemp(&tmpl[0]))
+      path = tmpl;
+  }
+  ~TestTempDir() {
+    if (!path.empty())
+      RemoveTestTree(path);
+  }
+  bool Valid() const { return !path.empty(); }
+  std::string Join(const std::string &rel) const { return path + "/" + rel; }
+};
+#endif
+
+// In-place repair must refuse to open a target file through a symlinked subdir.
+int testInPlaceSymlinkDirEscape() {
+#ifdef _WIN32
+  return 0;
+#else
+  TestTempDir tmp("inplace_symlink");
+  if (!tmp.Valid())
+    return 1;
+  const std::string base = tmp.Join("base");
+  const std::string outside = tmp.Join("outside");
+  const std::string outside_file = outside + "/data.bin";
+  const std::string par_path = base + "/set.par2";
+  const size_t blocksize = 512;
+  const std::string d0 = TestData(blocksize, 31);
+  const std::string d1 = TestData(blocksize, 32);
+  const std::string orig = d0 + d1;
+  std::string corrupted = orig;
+  corrupted[0] = (char)(corrupted[0] ^ 0xff);
+
+  if (mkdir(base.c_str(), 0755) != 0 || mkdir(outside.c_str(), 0755) != 0 ||
+      symlink(outside.c_str(), (base + "/sub").c_str()) != 0)
+    return 1;
+  WriteCustomSet(par_path, blocksize, {{"sub/data.bin", "", orig, true, true}},
+                 {{0u, XorBytes(d0, d1)}});
+  WriteTestFile(outside_file, corrupted);
+
+  Par2Verifier verifier(base);
+  verifier.SetInPlaceRepair(true);
+  if (verifier.AddPar2File(par_path) != eSuccess)
+    return 1;
+  verifier.Verify();
+  const Result r = verifier.Repair();
+  const std::vector<char> after = ReadFile(outside_file);
+  if (r == eSuccess || std::string(after.begin(), after.end()) != corrupted) {
+    std::cerr << "in-place repair wrote through symlinked subdir: repair=" << r << std::endl;
+    return 1;
+  }
+  return 0;
+#endif
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3632,6 +3776,11 @@ int main() {
 
   if (testPaddedSlices()) {
     std::cerr << "FAILED: testPaddedSlices" << std::endl;
+    return 1;
+  }
+
+  if (testInPlaceSymlinkDirEscape()) {
+    std::cerr << "FAILED: testInPlaceSymlinkDirEscape" << std::endl;
     return 1;
   }
 
