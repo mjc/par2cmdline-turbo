@@ -931,7 +931,7 @@ bool Par1Repairer::VerifyDataFile(DiskFile *diskfile, Par1RepairerSourceFile *so
       else if (sourcefile != 0)
       {
         std::string targetname;
-        DiskFile::SplitFilename(sourcefile->FileName(), path, targetname);
+        DiskFile::SplitFilename(match->FileName(), path, targetname);
 
         sout << "Target: \""
               << name
