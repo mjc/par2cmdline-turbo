@@ -1408,6 +1408,21 @@ bool ComputeBlockSizeFromCount(std::string *error,
 			       u32 blockcount,
 			       const std::vector<u64> &filesizes)
 {
+  if (blockcount == 0)
+  {
+    if (error)
+      *error = "The block count must be at least 1";
+    return false;
+  }
+
+  if (blockcount > MAX_SOURCE_BLOCKS)
+  {
+    if (error)
+      *error = "The block count (" + std::to_string(blockcount)
+               + ") cannot be larger than " + std::to_string(MAX_SOURCE_BLOCKS);
+    return false;
+  }
+
   if (blockcount < filesizes.size())
   {
     // The block count cannot be less than the number of files.
@@ -1432,14 +1447,33 @@ bool ComputeBlockSizeFromCount(std::string *error,
 	  largestfilesize = filesize;
 	}
     }
-    *blocksize = (largestfilesize + 3) & ~3;
+    if (largestfilesize == 0)
+    {
+      if (error)
+        *error = "The source files are empty";
+      return false;
+    }
+    if (largestfilesize > std::numeric_limits<u64>::max() - 3)
+    {
+      if (error)
+        *error = "The block size is too large";
+      return false;
+    }
+    *blocksize = (largestfilesize + 3) & ~(u64)3;
   }
   else
   {
     u64 totalsize = 0;
     for (std::vector<u64>::const_iterator i=filesizes.begin(); i!=filesizes.end(); i++)
     {
-      totalsize += (*i + 3) / 4;
+      totalsize += (*i == 0) ? 0 : (*i - 1) / 4 + 1;
+    }
+
+    if (totalsize == 0)
+    {
+      if (error)
+        *error = "The source files are empty";
+      return false;
     }
 
     if (blockcount > totalsize)

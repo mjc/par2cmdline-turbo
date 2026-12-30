@@ -174,6 +174,38 @@ void Par2SetCreator::ApplyThreadCounts(const u32 nthreads, const u32 _filethread
   filethreads = std::max(1u, std::min(_filethreads != 0 ? _filethreads : filethreads, totalthreads));
 }
 
+// Compute ceil(numerator / denominator) without overflowing numerator + denominator.
+static u64 CeilDiv(u64 numerator, u64 denominator)
+{
+  return (numerator == 0) ? 0 : (numerator - 1) / denominator + 1;
+}
+
+// Check that the chosen recovery file scheme and count can be allocated
+// without overflowing shift arithmetic or producing empty volumes.
+static bool ValidateRecoveryFileCount(std::string *error,
+                                      Scheme recoveryfilescheme,
+                                      u32 recoveryfilecount,
+                                      u32 recoveryblockcount)
+{
+  if (recoveryblockcount > 0 && recoveryfilescheme == scVariable)
+  {
+    if (recoveryfilecount > 31)
+    {
+      if (error)
+        *error = "Too many recovery files for the variable scheme";
+      return false;
+    }
+    if (recoveryfilecount > 0 && recoveryblockcount < ((u64)1 << (recoveryfilecount - 1)))
+    {
+      if (error)
+        *error = "Too many recovery files for the variable scheme with this many recovery blocks";
+      return false;
+    }
+  }
+
+  return true;
+}
+
 // Work out the shape of the set, and check that it can be written
 Result Par2SetCreator::PrepareCreation(void)
 {
@@ -233,6 +265,12 @@ Result Par2SetCreator::PrepareCreation(void)
 				recoveryblockcount,
 				largestfilesize,
 				blocksize)) {
+    errorlog.RecordIfNone(ecInvalidSetting, error);
+    return eInvalidCommandLineArguments;
+  }
+
+  if (!ValidateRecoveryFileCount(&error, recoveryfilescheme, recoveryfilecount, recoveryblockcount))
+  {
     errorlog.RecordIfNone(ecInvalidSetting, error);
     return eInvalidCommandLineArguments;
   }
@@ -446,18 +484,24 @@ bool Par2SetCreator::ComputeBlockCount(void)
     return false;
   }
 
+  if (blocksize > std::numeric_limits<u64>::max() - sizeof(RECOVERYBLOCKPACKET))
+  {
+    errorlog.Record(ecInvalidSetting, "The block size is too large");
+    return false;
+  }
+
 
   u64 count = 0;
 
   for (std::vector<std::string>::const_iterator i=extrafiles.begin(); i!=extrafiles.end(); i++)
   {
-    count += (filesize_cache.get(*i) + blocksize-1) / blocksize;
-  }
-
-  if (count > 32768)
-  {
-    errorlog.Record(ecTooManySourceBlocks, "The block size would need more blocks than can be held");
-    return false;
+    const u64 fileblocks = CeilDiv(filesize_cache.get(*i), blocksize);
+    if (fileblocks > 32768 - count)
+    {
+      errorlog.Record(ecTooManySourceBlocks, "The block size would need more blocks than can be held");
+      return false;
+    }
+    count += fileblocks;
   }
 
   sourceblockcount = (u32)count;
@@ -480,10 +524,10 @@ bool Par2SetCreator::CalculateProcessBlockSize(void)
   else
   {
     // Would single pass processing use too much memory
-    if (blocksize * recoveryblockcount > memorylimit)
+    if (blocksize > memorylimit / recoveryblockcount)
     {
       // Pick a size that is small enough
-      chunksize = ~3 & (memorylimit / recoveryblockcount);
+      chunksize = ~(size_t)3 & (memorylimit / recoveryblockcount);
 
       deferhashcomputation = false;
     }
@@ -498,6 +542,12 @@ bool Par2SetCreator::CalculateProcessBlockSize(void)
     {
       chunksize = MAX_CHUNK_SIZE;
       deferhashcomputation = false;
+    }
+
+    if (chunksize == 0)
+    {
+      errorlog.Record(ecOutOfMemory, "Not enough memory to process the recovery blocks");
+      return false;
     }
   }
 
@@ -702,9 +752,12 @@ static std::vector<FileAllocation> AllocateRecoveryBlocks(Scheme recoveryfilesch
         // Files will have recovery blocks allocated in an exponential fashion.
 
         // Work out how many blocks to place in the smallest file
-        u32 lowblockcount = 1;
-        u32 maxrecoveryblocks = (1 << recoveryfilecount) - 1;
-        while (maxrecoveryblocks < recoveryblockcount)
+        if (recoveryfilecount > 31)
+          break;
+
+        u64 lowblockcount = 1;
+        u64 maxrecoveryblocks = ((u64)1 << recoveryfilecount) - 1;
+        while (maxrecoveryblocks < recoveryblockcount && (maxrecoveryblocks >> 63) == 0)
         {
           lowblockcount <<= 1;
           maxrecoveryblocks <<= 1;
@@ -714,12 +767,13 @@ static std::vector<FileAllocation> AllocateRecoveryBlocks(Scheme recoveryfilesch
         u32 blocks = recoveryblockcount;
         for (u32 filenumber=0; filenumber<recoveryfilecount; filenumber++)
         {
-          u32 number = std::min(lowblockcount, blocks);
+          u32 number = (u32)std::min<u64>(lowblockcount, blocks);
           fileallocations[filenumber].exponent = exponent;
           fileallocations[filenumber].count = number;
           exponent += number;
           blocks -= number;
-          lowblockcount <<= 1;
+          if (filenumber + 1 < recoveryfilecount && (lowblockcount >> 63) == 0)
+            lowblockcount <<= 1;
         }
       }
       break;
@@ -729,7 +783,7 @@ static std::vector<FileAllocation> AllocateRecoveryBlocks(Scheme recoveryfilesch
         // Files will be allocated in an exponential fashion but the
         // Maximum file size will be limited.
 
-        u32 largest = (u32)((largestfilesize + blocksize-1) / blocksize);
+        u32 largest = (u32)CeilDiv(largestfilesize, blocksize);
         u32 filenumber = recoveryfilecount;
         u32 blocks = recoveryblockcount;
 
@@ -793,6 +847,9 @@ bool ComputeRecoveryFilesSize(std::string *error,
                               u64 criticalpacketsize)
 {
   if (!ComputeRecoveryFileCount(error, &recoveryfilecount, recoveryfilescheme, recoveryblockcount, largestfilesize, blocksize))
+    return false;
+
+  if (!ValidateRecoveryFileCount(error, recoveryfilescheme, recoveryfilecount, recoveryblockcount))
     return false;
 
   // Each file has one creator packet, whatever else is in it
@@ -1090,6 +1147,8 @@ bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMe
   // sourcefile and sourceindex will be used to update them during
   // the main recovery block computation
   std::vector<Par2CreatorSourceFile*>::iterator sourcefile = sourcefiles.begin();
+  while (sourcefile != sourcefiles.end() && (*sourcefile)->BlockCount() == 0)
+    ++sourcefile;
   u32 sourceindex = 0;
 
   // Hash one block while the processor uses it and the caller reads the next.
@@ -1204,10 +1263,16 @@ bool Par2SetCreator::ProcessData(u64 blockoffset, size_t blocklength, ProgressMe
     progress.Add(blocklength);
 
     // Work out which source file the next block belongs to
-    if (++sourceindex >= (*sourcefile)->BlockCount())
+    if (deferhashcomputation && sourcefile != sourcefiles.end())
     {
-      sourceindex = 0;
-      ++sourcefile;
+      if (++sourceindex >= (*sourcefile)->BlockCount())
+      {
+        sourceindex = 0;
+        do
+        {
+          ++sourcefile;
+        } while (sourcefile != sourcefiles.end() && (*sourcefile)->BlockCount() == 0);
+      }
     }
   }
 
@@ -1281,7 +1346,8 @@ bool Par2SetCreator::FinishFileHashComputation(void)
 
     while (sourcefile != sourcefiles.end())
     {
-      (*sourcefile)->FinishHashes();
+      if ((*sourcefile)->BlockCount() > 0)
+        (*sourcefile)->FinishHashes();
 
       ++sourcefile;
     }

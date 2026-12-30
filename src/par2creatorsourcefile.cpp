@@ -61,7 +61,7 @@ void Par2CreatorSourceFile::CreatePackets(const std::string &extrafile, u64 extr
   filesize = extrafilesize;
 
   // Work out how many blocks the file will be sliced into
-  blockcount = (u32)((filesize + blocksize-1) / blocksize);
+  blockcount = (filesize == 0) ? 0 : (u32)((filesize - 1) / blocksize + 1);
 
   // Determine what filename to record in the PAR2 files
   parfilename = diskfilename;
@@ -103,6 +103,17 @@ bool Par2CreatorSourceFile::Open(const std::string &extrafile, u64 blocksize, bo
     return false;
 
   opened = true;
+
+  // Empty files have no blocks to read or hash.
+  if (filesize == 0)
+  {
+    std::unique_ptr<MD5Stream> md5 = NewMD5Stream(backends);
+    const MD5Hash emptyhash = MD5Of(*md5, 0, 0);
+    descriptionpacket->HashFull(emptyhash);
+    descriptionpacket->Hash16k(emptyhash);
+    StoreFileId(*md5);
+    return true;
+  }
 
   // Do we want to defer the computation of the full file hash, and
   // the block crc and hashes. This is only permitted if there
@@ -360,6 +371,9 @@ void Par2CreatorSourceFile::InitialiseSourceBlocks(std::vector<DataBlock>::itera
 
 void Par2CreatorSourceFile::UpdateHashes(u32 blocknumber, const void *buffer, size_t length)
 {
+  if (blockcount == 0 || blocknumber >= blockcount)
+    return;
+
   assert(hasher);
 
   // The block is hashed padded out to its full length, the file only as far

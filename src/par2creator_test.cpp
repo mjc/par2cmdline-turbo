@@ -20,7 +20,14 @@
 
 #include <iostream>
 #include <fstream>
+#include <functional>
 #include <iterator>
+
+#ifndef _WIN32
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "libpar2internal.h"
 
@@ -350,6 +357,204 @@ int test3() {
   return failed;
 }
 
+// Remove files in the test's working directory matching prefix on scope exit,
+// even when a forked child exits via signal.
+struct ScopedPrefix {
+  std::string prefix;
+  explicit ScopedPrefix(const std::string &p) : prefix(p) {}
+  ~ScopedPrefix() {
+    auto files = DiskFile::FindFiles(".", prefix + "*", false);
+    if (files) {
+      for (const std::string &f : *files)
+        remove(f.c_str());
+    }
+  }
+};
+
+// Run fn in a forked child with an alarm on POSIX so hangs, asserts, and
+// signals fail fast. shortcut: runs in-process on Windows; add a watchdog
+// thread if Windows CI ever needs hang/crash isolation for these cases.
+static bool RunIsolated(const std::function<bool()> &fn, unsigned int timeout_seconds, const char *name) {
+#ifdef _WIN32
+  (void)timeout_seconds;
+  (void)name;
+  return fn();
+#else
+  std::cout.flush();
+  std::cerr.flush();
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    std::cerr << name << ": fork() failed" << std::endl;
+    return false;
+  }
+  if (pid == 0) {
+    if (timeout_seconds > 0)
+      ::alarm(timeout_seconds);
+    const bool ok = fn();
+    std::cerr.flush();
+    ::_exit(ok ? 0 : 1);
+  }
+
+  int status = 0;
+  if (::waitpid(pid, &status, 0) != pid) {
+    std::cerr << name << ": waitpid() failed" << std::endl;
+    return false;
+  }
+  if (WIFSIGNALED(status)) {
+    std::cerr << name << ": terminated by signal " << WTERMSIG(status) << std::endl;
+    return false;
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
+// AllocateRecoveryBlocks with scVariable and recoveryfilecount >= 32 must be
+// rejected instead of shifting by 32 and hanging.
+int testScVariable32() {
+  return RunIsolated([]() {
+    std::string err;
+    u64 size = 0;
+    if (ComputeRecoveryFilesSize(&err, &size, scVariable, 32, 32, 4096, 4096, 100)) {
+      std::cerr << "testScVariable32: ComputeRecoveryFilesSize returned true" << std::endl;
+      return false;
+    }
+    return true;
+  }, 2, "testScVariable32") ? 0 : 1;
+}
+
+// Par2Creator with scVariable, recoveryblockcount=5 and recoveryfilecount=5
+// must not fail with eFileIOError from duplicate vol5+0.par2 filenames.
+int testScVariableDuplicateVol() {
+  const std::string prefix = "par2creator_test_scvar";
+  ScopedPrefix cleanup(prefix);
+  const std::string datafile = prefix + ".data";
+  const std::string parfile = prefix + ".par2";
+  WriteTestFile(datafile, 2048);
+
+  Par2Creator creator("");
+  creator.SetSourceFiles({datafile});
+  creator.SetBlockSize(512);
+  creator.SetRecoveryBlockCount(5);
+  creator.SetRecoveryFileScheme(scVariable, 5);
+  creator.SetThreadCounts(1, 1);
+
+  const Result res = creator.Create(parfile);
+  if (res == eInvalidCommandLineArguments)
+    return 0;
+
+  if (res == eSuccess) {
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(1, 1);
+    Par2SetInfo info;
+    if (verifier.AddPar2File(parfile, true) == eSuccess &&
+        verifier.GetSetInfo(&info) && info.recoveryblockcount == 5)
+      return 0;
+    std::cerr << "testScVariableDuplicateVol: created invalid set" << std::endl;
+    return 1;
+  }
+
+  Par2Error last;
+  std::cerr << "testScVariableDuplicateVol: unexpected result " << res;
+  if (creator.GetLastError(&last))
+    std::cerr << " (" << last.message << ")";
+  std::cerr << std::endl;
+  return 1;
+}
+
+// Par2SetCreator::CalculateProcessBlockSize must reject memory limits too small
+// for a 4-byte chunk instead of setting chunksize = 0 and hanging forever.
+int testZeroChunkSizeHang() {
+  const std::string prefix = "par2creator_test_zerochunk";
+  ScopedPrefix cleanup(prefix);
+  const std::string datafile = prefix + ".data";
+  WriteTestFile(datafile, 4096);
+
+  return RunIsolated([&]() {
+    Par2SetCreator creator;
+    if (creator.Process(0, "", 1, 1, prefix, {datafile}, 4096, 0, scUniform, 1, 4) == eSuccess) {
+      std::cerr << "testZeroChunkSizeHang: Process returned eSuccess with memorylimit=0" << std::endl;
+      return false;
+    }
+    return true;
+  }, 2, "testZeroChunkSizeHang") ? 0 : 1;
+}
+
+// Huge blocksize (~(u64)3) on a 5-byte file must not wrap u64 ceiling
+// division to 0 and trigger SIGFPE in ComputeRecoveryFileCount(scLimited).
+int testBlockSizeOverflowSigfpe() {
+  const std::string prefix = "par2creator_test_overflow";
+  ScopedPrefix cleanup(prefix);
+  const std::string datafile = prefix + ".data";
+  WriteTestFile(datafile, 5);
+
+  return RunIsolated([&]() {
+    Par2Creator creator("");
+    creator.SetSourceFiles({datafile});
+    creator.SetBlockSize(~(u64)3);
+    creator.SetRecoveryBlockCount(1);
+    creator.SetRecoveryFileScheme(scLimited);
+    const Result rc = creator.Create(prefix + ".par2");
+    if (rc != eInvalidCommandLineArguments) {
+      std::cerr << "testBlockSizeOverflowSigfpe: expected eInvalidCommandLineArguments, got " << rc << std::endl;
+      return false;
+    }
+    return true;
+  }, 5, "testBlockSizeOverflowSigfpe") ? 0 : 1;
+}
+
+// Zero-byte source files must not trigger assert/heap-buffer-overflow in
+// Par2CreatorSourceFile::Open or corrupt sibling hashes in ProcessData.
+int testZeroByteSourceFiles() {
+  const std::string prefix = "par2creator_test_empty";
+  ScopedPrefix cleanup(prefix);
+  const std::string emptyfile = prefix + ".aaa_empty";
+  const std::string nonempty_a = prefix + ".zzz_nonempty";
+  const std::string nonempty_b = prefix + ".non2";
+
+  // First bytes 30 and 130 (zero-padded to 4096) place aaa_empty first in
+  // FileId sort order so deferhashcomputation in ProcessData visits the
+  // zero-block file before a non-empty block.
+  WriteTestFile(emptyfile, 0);
+  for (const auto &entry : {std::make_pair(nonempty_a, (u8)30), std::make_pair(nonempty_b, (u8)130)}) {
+    std::vector<u8> data(4096, 0);
+    data[0] = entry.second;
+    std::ofstream file(entry.first, std::ofstream::out | std::ofstream::binary);
+    file.write(reinterpret_cast<const char *>(data.data()), (std::streamsize)data.size());
+  }
+
+  const bool open_ok = RunIsolated([&]() {
+    ProgressMeter<u64> progress(0, phHashing, 0);
+    Par2CreatorSourceFile sf;
+    if (!sf.Open(emptyfile, 4096, false, false, "", progress, Backends()) || sf.BlockCount() != 0) {
+      std::cerr << "testZeroByteSourceFiles: Open failed or BlockCount != 0" << std::endl;
+      return false;
+    }
+    sf.Close();
+    return true;
+  }, 2, "testZeroByteSourceFiles(Open)");
+
+  const bool process_ok = RunIsolated([&]() {
+    Par2SetCreator creator;
+    const Result res = creator.Process(
+      smallestlimit, "", 1, 1, prefix, {emptyfile, nonempty_a, nonempty_b}, 4096, 0, scUniform, 1, 2);
+    if (res != eSuccess) {
+      std::cerr << "testZeroByteSourceFiles: Process returned " << res << std::endl;
+      return false;
+    }
+
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(1, 1);
+    if (verifier.AddPar2File(prefix + ".par2", true) != eSuccess || verifier.Verify() != eSuccess) {
+      std::cerr << "testZeroByteSourceFiles: Verify failed" << std::endl;
+      return false;
+    }
+    return true;
+  }, 2, "testZeroByteSourceFiles(Process)");
+
+  return (open_ok && process_ok) ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -363,6 +568,31 @@ int main() {
 
   if (test3()) {
     std::cerr << "FAILED: test3" << std::endl;
+    return 1;
+  }
+
+  if (testScVariable32()) {
+    std::cerr << "FAILED: testScVariable32" << std::endl;
+    return 1;
+  }
+
+  if (testScVariableDuplicateVol()) {
+    std::cerr << "FAILED: testScVariableDuplicateVol" << std::endl;
+    return 1;
+  }
+
+  if (testZeroChunkSizeHang()) {
+    std::cerr << "FAILED: testZeroChunkSizeHang" << std::endl;
+    return 1;
+  }
+
+  if (testBlockSizeOverflowSigfpe()) {
+    std::cerr << "FAILED: testBlockSizeOverflowSigfpe" << std::endl;
+    return 1;
+  }
+
+  if (testZeroByteSourceFiles()) {
+    std::cerr << "FAILED: testZeroByteSourceFiles" << std::endl;
     return 1;
   }
 
