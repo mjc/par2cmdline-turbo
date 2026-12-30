@@ -400,6 +400,11 @@ bool CommandLine::ReadArgs(int argc, const char * const *argv)
       else if (argv[0] == std::string("-V") || argv[0] == std::string("--version"))
       {
 	showversion();
+	if (argc > 1 && (argv[1] == std::string("-V") || argv[1] == std::string("--version")))
+	{
+	  sout << '\n';
+	  banner();
+	}
 	return true;
       }
       else if (argv[0] == std::string("-VV"))
