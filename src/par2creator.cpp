@@ -175,17 +175,26 @@ void Par2SetCreator::ApplyThreadCounts(const u32 nthreads, const u32 _filethread
 }
 
 // Check that the chosen recovery file scheme and count can be allocated
-// without overflowing shift arithmetic.
+// without overflowing shift arithmetic or producing empty volumes.
 static bool ValidateRecoveryFileCount(std::string *error,
                                       Scheme recoveryfilescheme,
                                       u32 recoveryfilecount,
                                       u32 recoveryblockcount)
 {
-  if (recoveryblockcount > 0 && recoveryfilescheme == scVariable && recoveryfilecount > 31)
+  if (recoveryblockcount > 0 && recoveryfilescheme == scVariable)
   {
-    if (error)
-      *error = "Too many recovery files for the variable scheme";
-    return false;
+    if (recoveryfilecount > 31)
+    {
+      if (error)
+        *error = "Too many recovery files for the variable scheme";
+      return false;
+    }
+    if (recoveryfilecount > 0 && recoveryblockcount < ((u64)1 << (recoveryfilecount - 1)))
+    {
+      if (error)
+        *error = "Too many recovery files for the variable scheme with this many recovery blocks";
+      return false;
+    }
   }
 
   return true;
@@ -745,7 +754,8 @@ static std::vector<FileAllocation> AllocateRecoveryBlocks(Scheme recoveryfilesch
           fileallocations[filenumber].count = number;
           exponent += number;
           blocks -= number;
-          lowblockcount <<= 1;
+          if (filenumber + 1 < recoveryfilecount && (lowblockcount >> 63) == 0)
+            lowblockcount <<= 1;
         }
       }
       break;
