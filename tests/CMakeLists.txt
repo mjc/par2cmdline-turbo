@@ -71,6 +71,37 @@ par2_add_unit_test(gf16_reference_test SOURCES
   ${PROJECT_SOURCE_DIR}/src/reedsolomon.cpp)
 target_include_directories(gf16_reference_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# Optional cross-check against par2cmdline 0.1 (little-endian only).
+option(PAR2_GF16_V01_REFERENCE_TEST
+  "Build and run the par2cmdline 0.1 vs gf16_reference_data.h test" OFF)
+if(NOT WORDS_BIGENDIAN)
+  add_library(par2_v01_gf16 STATIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/v01/galois.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/v01/reedsolomon.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/v01/v01_bridge.cpp)
+  target_compile_features(par2_v01_gf16 PRIVATE cxx_std_14)
+  target_include_directories(par2_v01_gf16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/v01)
+  # Suppress the unused-return warning from `outputrows.empty();` in unmodified
+  # par2cmdline 0.1 reedsolomon.cpp.
+  if(NOT MSVC)
+    target_compile_options(par2_v01_gf16 PRIVATE -Wno-unused-result)
+  else()
+    target_compile_options(par2_v01_gf16 PRIVATE /wd4858)
+  endif()
+
+  par2_add_unit_test(gf16_v01_test SOURCES
+    ${PROJECT_SOURCE_DIR}/src/galois.cpp
+    ${PROJECT_SOURCE_DIR}/src/reedsolomon.cpp)
+  target_include_directories(gf16_v01_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(gf16_v01_test PRIVATE par2_v01_gf16)
+
+  if(PAR2_GF16_V01_REFERENCE_TEST)
+    par2_add_unit_test(gf16_v01_reference_test)
+    target_include_directories(gf16_v01_reference_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(gf16_v01_reference_test PRIVATE par2_v01_gf16)
+  endif()
+endif()
+
 par2_add_unit_test(utf8_test SOURCES
   ${PROJECT_SOURCE_DIR}/src/utf8.cpp
   ${PROJECT_SOURCE_DIR}/src/wargs.cpp)
