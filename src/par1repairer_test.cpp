@@ -371,6 +371,16 @@ public:
   {
   }
 
+  bool LoadOne(const std::string &parpath, size_t &out_sourcefiles, size_t &out_extrafiles)
+  {
+    std::string name;
+    DiskFile::SplitFilename(parpath, searchpath, name);
+    bool ok = LoadRecoveryFile(searchpath + name);
+    out_sourcefiles = sourcefiles.size();
+    out_extrafiles = extrafiles.size();
+    return ok;
+  }
+
   bool TestAllocateBuffersWrap(void)
   {
     ErrorLog log;
@@ -609,6 +619,93 @@ static bool test_zero_byte_source_file(void)
   return ok;
 }
 
+static u64 GetPathStatSize(const std::string &path)
+{
+#ifdef _WIN32
+  return DiskFile::GetFileSize(path);
+#else
+  struct stat st;
+  return stat(path.c_str(), &st) == 0 ? static_cast<u64>(st.st_size) : 0;
+#endif
+}
+
+// Pair 5: UTF-16LE decoding, odd entrysize, and trailing-slash directory names.
+static bool test_utf16_and_invalid_names(void)
+{
+  bool ok = true;
+
+  struct Utf16Case
+  {
+    const char *label;
+    std::vector<u16> utf16;
+    const char *expected_utf8;
+  };
+
+  const Utf16Case cases[] = {
+    {"cafe", {'c', 'a', 'f', 0x00E9, '.', 'b', 'i', 'n'}, "caf\xc3\xa9.bin"},
+    {"cjk", {0x65E5, '.', 'b', 'i', 'n'}, "\xe6\x97\xa5.bin"},
+    {"low_byte_slash", {'x', 0x612F, 'y'}, "x\xe6\x84\xafy"},
+  };
+
+  ErrorLog errorlog;
+  for (const Utf16Case &tc : cases)
+  {
+    std::vector<u8> raw;
+    AppendEntry(raw, INPARITYVOLUME, 16, FillHash(0x01), FillHash(0x01), tc.utf16);
+    Par1RepairerSourceFile sf(&errorlog, reinterpret_cast<PAR1FILEENTRY *>(raw.data()), "");
+    if (sf.FileName() != tc.expected_utf8)
+    {
+      std::cout << "  UTF-16LE case '" << tc.label << "' decoded to \""
+                << sf.FileName() << "\" (expected \"" << tc.expected_utf8 << "\")" << std::endl;
+      ok = false;
+    }
+  }
+
+  struct InvalidCase
+  {
+    const char *tag;
+    std::vector<u16> name;
+    u64 entrysize_override;
+  };
+
+  const InvalidCase invalid[] = {
+    {"odd", {}, 57},
+    {"slash", Utf16("foo/"), 0},
+  };
+
+  for (const InvalidCase &ic : invalid)
+  {
+    TempDir dir(ic.tag);
+    if (!dir.Valid())
+      return false;
+
+    u64 dirsize = GetPathStatSize(dir.Path());
+    std::vector<u8> filelist;
+    AppendEntry(filelist, INPARITYVOLUME, dirsize, FillHash(0x01), FillHash(0x01), ic.name, ic.entrysize_override);
+    std::string par_path = dir.Join("set.par");
+    if (!Write(par_path, BuildPar1(kProgramVersionOther, 0, 1, filelist, 0, 0, {})))
+      return false;
+
+    std::ostringstream sout;
+    std::ostringstream serr;
+    Backends backends;
+    Par1Accessor loader(sout, serr, backends);
+    size_t src_count = 0;
+    size_t extra_count = 0;
+    bool loaded = loader.LoadOne(par_path, src_count, extra_count);
+    Result r = RunPar1(par_path, {}, false);
+    if ((loaded && (src_count > 0 || extra_count > 0)) || r == eFileIOError)
+    {
+      std::cout << "  invalid case '" << ic.tag << "' not rejected: loaded=" << loaded
+                << " sourcefiles=" << src_count << " extrafiles=" << extra_count
+                << " result=" << r << std::endl;
+      ok = false;
+    }
+  }
+
+  return ok;
+}
+
 int main(void)
 {
   struct TestCase
@@ -622,6 +719,7 @@ int main(void)
     {"test_relative_searchpath_extra_dedup", test_relative_searchpath_extra_dedup},
     {"test_colliding_stripped_basename", test_colliding_stripped_basename},
     {"test_zero_byte_source_file", test_zero_byte_source_file},
+    {"test_utf16_and_invalid_names", test_utf16_and_invalid_names},
   };
 
   int failed = 0;
