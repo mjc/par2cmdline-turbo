@@ -23,6 +23,12 @@
 #include <iterator>
 #include <stdexcept>
 #include <stdlib.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 
 
@@ -3470,6 +3476,408 @@ int testPaddedSlices()
   return ok ? 0 : 1;
 }
 
+static std::string XorBytes(const std::string &a, const std::string &b) {
+  std::string out(a.size(), '\0');
+  for (size_t i = 0; i < a.size(); ++i)
+    out[i] = (char)(a[i] ^ b[i]);
+  return out;
+}
+
+struct TestFileSpec {
+  std::string name;
+  std::string unicode_name;
+  std::string data;
+  bool recoverable;
+  bool has_ifsc;
+};
+
+static void WriteCustomSet(const std::string &filename, size_t blocksize,
+                           const std::vector<TestFileSpec> &files,
+                           const std::vector<std::pair<u32, std::string> > &recovery = {}) {
+  std::vector<std::string> packets;
+  std::set<std::string> ids, otherids;
+  for (const TestFileSpec &file : files) {
+    const std::string about = MD5Text(file.data.substr(0, 16384))
+                              + LittleEndian(file.data.size(), 8) + file.name;
+    const std::string id = MD5Text(about);
+    (file.recoverable ? ids : otherids).insert(std::string(id.rbegin(), id.rend()));
+    packets.push_back(std::string("PAR 2.0\0FileDesc", 16) + id + MD5Text(file.data) + about
+                      + std::string((4 - file.name.size() % 4) % 4, 0));
+    if (!file.unicode_name.empty()) {
+      std::string utf16;
+      for (unsigned char ch : file.unicode_name) {
+        utf16.push_back((char)ch);
+        utf16.push_back('\0');
+      }
+      utf16.append((4 - utf16.size() % 4) % 4, '\0');
+      packets.push_back(std::string("PAR 2.0\0UniFileN", 16) + id + utf16);
+    }
+    if (file.has_ifsc) {
+      std::string hashes = std::string("PAR 2.0\0IFSC\0\0\0\0", 16) + id;
+      for (size_t offset = 0; offset < file.data.size(); offset += blocksize) {
+        std::string block = file.data.substr(offset, blocksize);
+        block.resize(blocksize);
+        hashes += MD5Text(block) + LittleEndian(~0 ^ CRCUpdateBlock(~0, blocksize, block.data()), 4);
+      }
+      packets.push_back(hashes);
+    }
+  }
+  std::string mainbody = LittleEndian(blocksize, 8) + LittleEndian(ids.size(), 4);
+  for (const std::string &id : ids)
+    mainbody.append(id.rbegin(), id.rend());
+  for (const std::string &id : otherids)
+    mainbody.append(id.rbegin(), id.rend());
+  packets.push_back(std::string("PAR 2.0\0Main\0\0\0\0", 16) + mainbody);
+  for (const auto &rec : recovery)
+    packets.push_back(std::string("PAR 2.0\0RecvSlic", 16) + LittleEndian(rec.first, 4) + rec.second);
+  std::ofstream set(filename, std::ofstream::out | std::ofstream::binary);
+  for (const std::string &packet : packets) {
+    const std::string body = MD5Text(mainbody) + packet;
+    set << std::string("PAR2\0PKT", 8) << LittleEndian(32 + body.size(), 8) << MD5Text(body) << body;
+  }
+}
+
+#ifndef _WIN32
+static void RemoveTestTree(const std::string &path) {
+  struct stat st;
+  if (lstat(path.c_str(), &st) != 0)
+    return;
+  if (S_ISDIR(st.st_mode)) {
+    if (DIR *dir = opendir(path.c_str())) {
+      while (struct dirent *entry = readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name != "." && name != "..")
+          RemoveTestTree(path + "/" + name);
+      }
+      closedir(dir);
+    }
+    rmdir(path.c_str());
+  } else {
+    unlink(path.c_str());
+  }
+}
+
+struct TestTempDir {
+  std::string path;
+  explicit TestTempDir(const char *tag) {
+    std::string tmpl = std::string("/tmp/par2_") + tag + "_XXXXXX";
+    if (mkdtemp(&tmpl[0]))
+      path = tmpl;
+  }
+  ~TestTempDir() {
+    if (!path.empty())
+      RemoveTestTree(path);
+  }
+  bool Valid() const { return !path.empty(); }
+  std::string Join(const std::string &rel) const { return path + "/" + rel; }
+};
+#endif
+
+template <typename Fn>
+static bool RunForkGuarded(Fn fn) {
+#ifdef _WIN32
+  return fn();
+#else
+  std::cout.flush();
+  std::cerr.flush();
+  const pid_t pid = fork();
+  if (pid < 0)
+    return false;
+  if (pid == 0) {
+    const bool ok = fn();
+    std::cout.flush();
+    std::cerr.flush();
+    _exit(ok ? 0 : 1);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) {}
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
+// In-place repair must refuse to open a target file through a symlinked subdir.
+int testInPlaceSymlinkDirEscape() {
+#ifdef _WIN32
+  return 0;
+#else
+  TestTempDir tmp("inplace_symlink");
+  if (!tmp.Valid())
+    return 1;
+  const std::string base = tmp.Join("base");
+  const std::string outside = tmp.Join("outside");
+  const std::string outside_file = outside + "/data.bin";
+  const std::string par_path = base + "/set.par2";
+  const size_t blocksize = 512;
+  const std::string d0 = TestData(blocksize, 31);
+  const std::string d1 = TestData(blocksize, 32);
+  const std::string orig = d0 + d1;
+  std::string corrupted = orig;
+  corrupted[0] = (char)(corrupted[0] ^ 0xff);
+
+  if (mkdir(base.c_str(), 0755) != 0 || mkdir(outside.c_str(), 0755) != 0 ||
+      symlink(outside.c_str(), (base + "/sub").c_str()) != 0)
+    return 1;
+  WriteCustomSet(par_path, blocksize, {{"sub/data.bin", "", orig, true, true}},
+                 {{0u, XorBytes(d0, d1)}});
+  WriteTestFile(outside_file, corrupted);
+
+  Par2Verifier verifier(base);
+  verifier.SetInPlaceRepair(true);
+  if (verifier.AddPar2File(par_path) != eSuccess)
+    return 1;
+  verifier.Verify();
+  const Result r = verifier.Repair();
+  const std::vector<char> after = ReadFile(outside_file);
+  if (r == eSuccess || std::string(after.begin(), after.end()) != corrupted) {
+    std::cerr << "in-place repair wrote through symlinked subdir: repair=" << r << std::endl;
+    return 1;
+  }
+  return 0;
+#endif
+}
+
+// VerifyInPlaceFile must not dereference a null VerificationPacket when
+// SetDamagedRanges precedes AddPar2File for a file without an IFSC packet.
+int testVerifyInPlaceNullIfsc() {
+#ifdef _WIN32
+  return 0;
+#else
+  TestTempDir tmp("null_ifsc");
+  if (!tmp.Valid())
+    return 1;
+  const size_t blocksize = 512;
+  const std::string d0 = TestData(blocksize, 11);
+  const std::string d1 = TestData(blocksize, 12);
+  const std::string orig = d0 + d1;
+  std::string damaged = orig;
+  damaged[0] = (char)(damaged[0] ^ 0xff);
+  damaged[768] = (char)(damaged[768] ^ 0xff);
+
+  const std::string par_path = tmp.Join("set.par2");
+  WriteCustomSet(par_path, blocksize, {{"f0.bin", "", orig, true, false}},
+                 {{0u, XorBytes(d0, d1)}});
+  WriteTestFile(tmp.Join("f0.bin"), damaged);
+
+  const bool ok = RunForkGuarded([&]() {
+    Par2Verifier verifier(tmp.path);
+    verifier.SetInPlaceRepair(true);
+    verifier.SetThreadCounts(1, 1);
+    if (!verifier.SetDamagedRanges("f0.bin", {{0, 2}, {768, 2}}))
+      return false;
+    if (verifier.AddPar2File(par_path) != eSuccess)
+      return false;
+    verifier.Verify();
+    return verifier.Repair(true) == eSuccess;
+  });
+  return ok ? 0 : 1;
+#endif
+}
+
+// RenameTargetFiles must not clobber unscanned existing files or abort on
+// duplicate translated target paths.
+int testRenameTargetFilesSafety() {
+#ifdef _WIN32
+  return 0;
+#else
+  int failed = 0;
+
+  // 3A: Renaming a verified copy must not overwrite an unscanned target file.
+  {
+    TestTempDir tmp("rename_unscanned");
+    if (!tmp.Valid())
+      return 1;
+    const std::string valid = TestData(512, 21);
+    const std::string precious = "PRECIOUS";
+    const std::string par_path = tmp.Join("set.par2");
+    const std::string target_path = tmp.Join("target.bin");
+    const std::string copy_path = tmp.Join("copy.bin");
+    WriteCustomSet(par_path, 512, {{"target.bin", "", valid, true, true}});
+    WriteTestFile(target_path, precious);
+    WriteTestFile(copy_path, valid);
+
+    Par2Verifier verifier(tmp.path);
+    if (verifier.AddPar2File(par_path) != eSuccess)
+      return 1;
+    verifier.VerifyFile(copy_path);
+    const Result r = verifier.Repair();
+    const std::vector<char> after = ReadFile(target_path);
+    if (r != eFileIOError || std::string(after.begin(), after.end()) != precious) {
+      std::cerr << "RenameTargetFiles overwrote unscanned target: repair=" << r << std::endl;
+      failed = 1;
+    }
+  }
+
+  // 3B: Two missing entries translating to the same POSIX path must not abort.
+  {
+    TestTempDir tmp("rename_collide");
+    if (!tmp.Valid())
+      return 1;
+    const std::string data1 = TestData(512, 22);
+    const std::string data2 = TestData(512, 23);
+    const std::string par_path = tmp.Join("set.par2");
+    const std::string copy1 = tmp.Join("copy1.bin");
+    const std::string copy2 = tmp.Join("copy2.bin");
+    if (mkdir(tmp.Join("sub").c_str(), 0755) != 0)
+      return 1;
+    WriteCustomSet(par_path, 512, {{"sub\\file.bin", "", data1, true, true},
+                                   {"sub/file.bin", "", data2, true, true}});
+    WriteTestFile(copy1, data1);
+    WriteTestFile(copy2, data2);
+
+    const bool ok = RunForkGuarded([&]() {
+      Par2Verifier verifier(tmp.path);
+      if (verifier.AddPar2File(par_path) != eSuccess)
+        return false;
+      verifier.Verify({copy1, copy2});
+      return verifier.Repair() == eFileIOError;
+    });
+    if (!ok) {
+      std::cerr << "RenameTargetFiles failed on duplicate translated target path" << std::endl;
+      failed = 1;
+    }
+  }
+
+  return failed;
+#endif
+}
+
+// othernamedfiles must not capture another source file's TargetFileName() and
+// move a damaged non-recoverable file into backuplist.
+int testOtherNamedFilesNonRecoverableBackup() {
+#ifdef _WIN32
+  return 0;
+#else
+  TestTempDir tmp("nonrec_backup");
+  if (!tmp.Valid())
+    return 1;
+  const size_t blocksize = 64;
+  const std::string a0 = TestData(blocksize, 51);
+  const std::string b0 = TestData(blocksize, 52);
+  const std::string bad = TestData(blocksize, 53);
+  const std::string par_path = tmp.Join("set.par2");
+  const std::string b_path = tmp.Join("B_nonrec");
+  WriteCustomSet(par_path, blocksize,
+                 {{"B_nonrec", "A_uni", a0, true, true},
+                  {"B_nonrec", "", b0 + a0, false, false}},
+                 {{0u, a0}});
+  WriteTestFile(b_path, bad + a0);
+
+  Par2Verifier verifier(tmp.path);
+  if (verifier.AddPar2File(par_path) != eSuccess)
+    return 1;
+  verifier.Verify();
+  verifier.Repair();
+
+  const std::vector<std::string> backups = verifier.GetBackupFiles();
+  if (!backups.empty() || !DiskFile::FileExists(b_path)) {
+    std::cerr << "non-recoverable target backed up: backups=" << backups.size()
+              << " exists=" << DiskFile::FileExists(b_path) << std::endl;
+    return 1;
+  }
+  return 0;
+#endif
+}
+
+// A non-recoverable file copy whose rename fails must be copied into place
+// rather than left missing.
+int testNonRecRenameFailedCopied() {
+#ifdef _WIN32
+  return 0;
+#else
+  if (geteuid() == 0)
+    return 0;
+  struct ModeGuard {
+    std::string path;
+    mode_t mode;
+    ~ModeGuard() { chmod(path.c_str(), mode); }
+  };
+
+  int failed = 0;
+  for (bool verifyafter : {false, true}) {
+    TestTempDir tmp(verifyafter ? "nonrec_ro_v1" : "nonrec_ro_v0");
+    if (!tmp.Valid())
+      return 1;
+    const size_t blocksize = 256;
+    const std::string rec_data = TestData(blocksize * 2, 11);
+    const std::string other_data = TestData(blocksize * 2, 22);
+    std::string other_damaged = other_data;
+    other_damaged[0] = (char)(other_damaged[0] ^ 0xff);
+
+    const std::string par_path = tmp.Join("set.par2");
+    const std::string other_path = tmp.Join("other.bin");
+    const std::string ro_dir = tmp.Join("ro");
+    const std::string ro_copy = ro_dir + "/copy.bin";
+    if (mkdir(ro_dir.c_str(), 0755) != 0)
+      return 1;
+    WriteCustomSet(par_path, blocksize,
+                   {{"rec.bin", "", rec_data, true, true},
+                    {"other.bin", "", other_data, false, false}});
+    WriteTestFile(tmp.Join("rec.bin"), rec_data);
+    WriteTestFile(other_path, other_damaged);
+    WriteTestFile(ro_copy, other_data);
+    if (chmod(ro_dir.c_str(), 0555) != 0)
+      return 1;
+    ModeGuard ro_guard{ro_dir, 0755};
+
+    Par2Verifier verifier(tmp.path);
+    if (verifier.AddPar2File(par_path) != eSuccess ||
+        verifier.Verify({ro_copy}) != eRepairPossible)
+      return 1;
+    const Result r = verifier.Repair(verifyafter);
+    const std::vector<char> actual = ReadFile(other_path);
+    if (r != eSuccess || !DiskFile::FileExists(other_path) ||
+        std::string(actual.begin(), actual.end()) != other_data) {
+      std::cerr << "non-recoverable copy not restored (verifyafter=" << verifyafter
+                << "): repair=" << r << " exists=" << DiskFile::FileExists(other_path)
+                << std::endl;
+      failed = 1;
+    }
+  }
+  return failed;
+#endif
+}
+
+// HasRenamableCopy must enforce a path separator boundary on basepath.
+int testHasRenamableCopyBoundary() {
+#ifdef _WIN32
+  return 0;
+#else
+  TestTempDir tmp("copy_boundary");
+  if (!tmp.Valid())
+    return 1;
+  const std::string base = tmp.Join("t_foo");
+  const std::string sibling = tmp.Join("t_foobar");
+  const std::string inside_path = base + "/copy.bin";
+  const std::string outside_path = sibling + "/copy.bin";
+  if (mkdir(base.c_str(), 0755) != 0 || mkdir(sibling.c_str(), 0755) != 0)
+    return 1;
+  WriteTestFile(inside_path, "inside");
+  WriteTestFile(outside_path, "outside");
+
+  DiskFile inside;
+  DiskFile outside;
+  if (!inside.Open(inside_path) || !outside.Open(outside_path))
+    return 1;
+
+  struct Probe : Par2Repairer {
+    bool Check(const std::string &bp, DiskFile *copy) {
+      basepath = bp;
+      Par2RepairerSourceFile sf(0, 0);
+      sf.SetCompleteFile(copy);
+      return HasRenamableCopy(&sf);
+    }
+  } probe;
+
+  if (probe.Check(base, &outside) || !probe.Check(base, &inside) ||
+      probe.Check(base + PATHSEP, &outside) || !probe.Check(base + PATHSEP, &inside) ||
+      probe.Check("", &inside) || probe.Check(base, 0)) {
+    std::cerr << "HasRenamableCopy failed separator boundary check" << std::endl;
+    return 1;
+  }
+  return 0;
+#endif
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3632,6 +4040,36 @@ int main() {
 
   if (testPaddedSlices()) {
     std::cerr << "FAILED: testPaddedSlices" << std::endl;
+    return 1;
+  }
+
+  if (testInPlaceSymlinkDirEscape()) {
+    std::cerr << "FAILED: testInPlaceSymlinkDirEscape" << std::endl;
+    return 1;
+  }
+
+  if (testVerifyInPlaceNullIfsc()) {
+    std::cerr << "FAILED: testVerifyInPlaceNullIfsc" << std::endl;
+    return 1;
+  }
+
+  if (testRenameTargetFilesSafety()) {
+    std::cerr << "FAILED: testRenameTargetFilesSafety" << std::endl;
+    return 1;
+  }
+
+  if (testOtherNamedFilesNonRecoverableBackup()) {
+    std::cerr << "FAILED: testOtherNamedFilesNonRecoverableBackup" << std::endl;
+    return 1;
+  }
+
+  if (testNonRecRenameFailedCopied()) {
+    std::cerr << "FAILED: testNonRecRenameFailedCopied" << std::endl;
+    return 1;
+  }
+
+  if (testHasRenamableCopyBoundary()) {
+    std::cerr << "FAILED: testHasRenamableCopyBoundary" << std::endl;
     return 1;
   }
 

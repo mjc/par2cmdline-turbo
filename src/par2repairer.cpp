@@ -386,8 +386,21 @@ bool Par2Repairer::CanRepair(void) const
 bool Par2Repairer::HasRenamableCopy(const Par2RepairerSourceFile *sourcefile) const
 {
   const DiskFile *copy = sourcefile->GetCompleteFile();
+  if (copy == 0 || basepath.empty())
+    return false;
 
-  return copy != 0 && 0 == copy->FileName().compare(0, basepath.length(), basepath);
+  const std::string &name = copy->FileName();
+  const size_t len = basepath.length();
+  if (name.length() <= len || 0 != name.compare(0, len, basepath))
+    return false;
+
+  const char last = basepath[len - 1];
+  const char next = name[len];
+  return last == PATHSEP[0] || next == PATHSEP[0]
+#ifdef _WIN32
+         || last == '/' || next == '/'
+#endif
+         ;
 }
 
 // Verify the source files and work out whether a repair is needed or possible
@@ -1942,7 +1955,8 @@ bool Par2Repairer::VerifySourceFiles(const std::string &basepath, std::vector<st
         for (const auto &other : sourcefile->OtherFileNames())
         {
           const std::string pathname = DiskFile::GetCanonicalPathname(other);
-          if (DiskFile::FileExists(pathname) &&
+          if (sourcefilesbytarget.count(pathname) == 0 &&
+              DiskFile::FileExists(pathname) &&
               std::find(extrafiles.begin(), extrafiles.end(), pathname) == extrafiles.end())
           {
             extrafiles.push_back(pathname);
@@ -3174,6 +3188,8 @@ std::vector<Par2Repairer::InPlaceCandidate> Par2Repairer::InPlaceCandidates(void
     std::string reason;
     if (skipdata)
       reason = "data skipping may have missed some of its blocks";
+    else if (DiskFile::HasLinkedDirectory(basepath, targetfile->FileName()))
+      reason = "a directory on the way to it is a link";
     else if (targetfile->FileSize() != filesize)
       reason = "its size differs from the original";
     else if (sourcefile->GetCompleteFile() != 0)
@@ -3352,6 +3368,20 @@ bool Par2Repairer::RenameTargetFiles(const std::string &basepath)
           return false;
         }
 
+        // Another file already mapped at this translated path cannot be overwritten
+        if (diskFileMap.Find(targetname) != 0)
+        {
+          errorlog.Record(ecFileRenameFailed, "Another file is already at that name", targetname);
+          return false;
+        }
+
+        // A file which already exists but was never scanned is not written over
+        if (DiskFile::FileExists(targetname))
+        {
+          errorlog.Record(ecNotVerified, "The file already exists but was not scanned", targetname);
+          return false;
+        }
+
         // Rename it
         diskFileMap.Remove(targetfile);
 
@@ -3369,6 +3399,46 @@ bool Par2Repairer::RenameTargetFiles(const std::string &basepath)
                         "Could not rename \"" + targetfile->FileName() + "\" into place, so it will be copied.",
                         targetfile->FileName(),
                         "       " + reason + "\n");
+
+          if (sf >= recoverableend)
+          {
+            const u64 filesize = targetfile->FileSize();
+            const bool wasopen = targetfile->IsOpen();
+            auto *newfile = new DiskFile(&errorlog);
+            const bool created = (wasopen || targetfile->Open()) && newfile->Create(targetname, filesize);
+            bool copied = created;
+            if (copied && filesize > 0)
+            {
+              std::vector<char> buffer(65536);
+              for (u64 offset = 0; copied && offset < filesize; )
+              {
+                const size_t chunk = (size_t)std::min<u64>(buffer.size(), filesize - offset);
+                copied = targetfile->Read(offset, buffer.data(), chunk)
+                         && newfile->Write(offset, buffer.data(), chunk);
+                offset += chunk;
+              }
+            }
+            if (!wasopen && targetfile->IsOpen())
+              targetfile->Close();
+            if (newfile->IsOpen())
+              newfile->Close();
+            if (!copied)
+            {
+              if (created)
+                newfile->Delete();
+              delete newfile;
+              return false;
+            }
+            const bool inserted = diskFileMap.Insert(newfile);
+            assert(inserted);
+            (void)inserted;
+            sourcefile->SetTargetExists(true);
+            sourcefile->SetTargetFile(newfile);
+            sourcefile->SetCompleteFile(newfile);
+            completefilecount++;
+            if (renamedfilecount > 0)
+              renamedfilecount--;
+          }
 
           ++sf;
           ++filenumber;
@@ -3582,7 +3652,8 @@ TaskPool* Par2Repairer::CheckingPool(void)
 bool Par2Repairer::VerifiesInPlace(const Par2RepairerSourceFile *sourcefile) const
 {
   DiskFile *targetfile = sourcefile->GetTargetFile();
-  if (fullhash || anyvouched || 0 == targetfile || 0 == inplacefiles.count(targetfile))
+  if (fullhash || anyvouched || 0 == sourcefile->GetVerificationPacket()
+      || 0 == targetfile || 0 == inplacefiles.count(targetfile))
     return false;
 
   u32 rewritten = 0;
