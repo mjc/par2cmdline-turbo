@@ -120,7 +120,7 @@ bool MainPacket::Load(DiskFile *diskfile, u64 offset, PACKET_HEADER &header)
 
   // Is the block size valid
   blocksize = packet->blocksize;
-  if (blocksize == 0 || (blocksize & 3) != 0)
+  if (blocksize == 0 || (blocksize & 3) != 0 || blocksize > std::numeric_limits<size_t>::max() / 2)
   {
     return false;
   }
