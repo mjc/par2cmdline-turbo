@@ -3882,6 +3882,42 @@ int testUnverifiableFileMatching()
   return ok ? 0 : 1;
 }
 
+int testScanDataFileSkipleawayOverflow()
+{
+  const size_t blocksize = 512;
+  const std::string base = "libpar2_skipleaway_overflow";
+  const std::string data_path = base + "_data";
+  const std::string par = base + ".par2";
+  const std::string vol = base + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const char *p : {data_path.c_str(), par.c_str(), vol.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  const std::string data = TestData(blocksize * 4, 61);
+  WriteTestFile(data_path, data);
+  bool ok = CreatePar2Set(base, blocksize, {data_path}, 1);
+  if (ok)
+  {
+    WriteTestFile(data_path, TestData(10, 62) + data);
+    Par2Verifier verifier("");
+    verifier.SetDataSkipping(true, 1ULL << 63);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify();
+      ok = verifier.GetVerifyResult(&vr) && vr.availableblockcount == 4;
+      if (!ok)
+        std::cerr << "expected avail=4, got avail="
+                  << vr.availableblockcount << " missing=" << vr.missingblockcount << std::endl;
+    }
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -4074,6 +4110,11 @@ int main() {
 
   if (testUnverifiableFileMatching()) {
     std::cerr << "FAILED: testUnverifiableFileMatching" << std::endl;
+    return 1;
+  }
+
+  if (testScanDataFileSkipleawayOverflow()) {
+    std::cerr << "FAILED: testScanDataFileSkipleawayOverflow" << std::endl;
     return 1;
   }
 
