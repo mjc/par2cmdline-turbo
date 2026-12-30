@@ -243,6 +243,9 @@ public:
   // Whether there is a PAR2 file which was not read to its end
   bool HasCutPar2Files(void) const {return !cutpar2files.empty();}
 
+  // Whether the last repair wrote or copied any target file
+  bool WroteFiles(void) const {return !verifylist.empty();}
+
   // What the packets read so far amount to, recorded as Add records it
   Result Prepared(void)
   {
@@ -982,9 +985,6 @@ try
     return eRepairNotPossible;
   }
 
-  Par2VerifyResult before;
-  impl->GetVerifyResult(&before);
-
   // A repair forgets every block vouched for
   for (const auto &kb : state->knownblocks)
     impl->SetKnownBlocks(kb.first, std::vector<KnownBlock>());
@@ -1006,7 +1006,7 @@ try
 
   // A repair which only renames files writes nothing to read back
   state->readback = result == eSuccess
-                    && (verifyafter || before.damagedfilecount + before.missingfilecount == 0);
+                    && (verifyafter || !impl->WroteFiles());
   TakeLastError(result);
 
   return result;
