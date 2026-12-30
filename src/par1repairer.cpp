@@ -136,6 +136,7 @@ Result Par1Repairer::Process(const size_t memorylimit,
 try
 {
   // Determine the searchpath from the location of the main PAR file
+  parfilename = DiskFile::GetCanonicalPathname(parfilename);
   std::string name;
   DiskFile::SplitFilename(parfilename, searchpath, name);
 
@@ -296,6 +297,8 @@ catch (...)
 
 bool Par1Repairer::LoadRecoveryFile(std::string filename)
 {
+  filename = DiskFile::GetCanonicalPathname(filename);
+
   // Skip the file if it has already been processed
   if (diskfilemap.Find(filename) != 0)
   {
@@ -324,6 +327,7 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
   parlist.push_back(filename);
 
   bool havevolume = false;
+  bool unsupported = false;
   u32 volumenumber = 0;
 
   // How big is the file
@@ -348,7 +352,8 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
       if (fileheader.fileversion != 0x00010000)
         break;
 
-      ignore16kfilehash = (fileheader.programversion == smartpar11);
+      const bool newignore16kfilehash = (fileheader.programversion == smartpar11);
+      u64 newblocksize = blocksize;
 
       // Prepare to carry out MD5 Hash check of the Control Hash
       std::unique_ptr<MD5Stream> md5 = NewMD5Stream(backends);
@@ -389,11 +394,14 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
         break;
 
       // Verify that the file list and data offsets are ok
-      if ((fileheader.filelistoffset + fileheader.filelistsize > filesize)
-          ||
-          (fileheader.datasize && (fileheader.dataoffset < sizeof(fileheader) || fileheader.dataoffset + fileheader.datasize > filesize))
-          ||
-          (fileheader.datasize && ((fileheader.filelistoffset <= fileheader.dataoffset && fileheader.dataoffset < fileheader.filelistoffset+fileheader.filelistsize) || (fileheader.dataoffset <= fileheader.filelistoffset && fileheader.filelistoffset < fileheader.dataoffset + fileheader.datasize))))
+      if (fileheader.filelistsize > filesize
+          || fileheader.filelistoffset > filesize - fileheader.filelistsize
+          || (fileheader.datasize &&
+              (fileheader.dataoffset < sizeof(fileheader)
+               || fileheader.datasize > filesize
+               || fileheader.dataoffset > filesize - fileheader.datasize
+               || (fileheader.filelistoffset < fileheader.dataoffset + fileheader.datasize
+                   && fileheader.dataoffset < fileheader.filelistoffset + fileheader.filelistsize))))
         break;
 
       // Check the size of the file list
@@ -449,20 +457,34 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
             break;
 
           // Check the length of the filename
-          if (fileentry->entrysize <= sizeof(PAR1FILEENTRY))
+          if (fileentry->entrysize <= sizeof(PAR1FILEENTRY) ||
+              ((fileentry->entrysize - sizeof(PAR1FILEENTRY)) % 2) != 0)
             break;
-
-          // Check the file size
-          if (blocksize < fileentry->filesize)
-            blocksize = fileentry->filesize;
 
           // Copy whole of file entry
           memcpy((void*)fileentry, (void*)current, (size_t)(u64)fileentry->entrysize);
 
           // Create source file and add it to the appropriate list
           Par1RepairerSourceFile *sourcefile = new Par1RepairerSourceFile(&errorlog, fileentry, searchpath);
+          if (sourcefile->FileName().empty())
+          {
+            delete sourcefile;
+            break;
+          }
           if (fileentry->status & INPARITYVOLUME)
           {
+            if (sourcefiles.size() >= 255)
+            {
+              delete sourcefile;
+              serr << "PAR 1.0 supports at most 255 source files." << std::endl;
+              unsupported = true;
+              break;
+            }
+
+            // Check the file size
+            if (newblocksize < fileentry->filesize)
+              newblocksize = fileentry->filesize;
+
             sourcefiles.push_back(sourcefile);
           }
           else
@@ -505,6 +527,7 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
 
         filelist = temp;
         filelistsize = (u32)fileheader.filelistsize;
+        blocksize = newblocksize;
       }
 
       // Is this a recovery volume?
@@ -531,6 +554,8 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
           havevolume = true;
         }
       }
+
+      ignore16kfilehash = newignore16kfilehash;
     } while (false);
 
     delete [] buffer;
@@ -556,7 +581,7 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
   assert(success);
   (void)success;
 
-  return true;
+  return !unsupported;
 }
 
 bool Par1Repairer::LoadOtherRecoveryFiles(std::string filename)
@@ -758,6 +783,19 @@ bool Par1Repairer::VerifyDataFile(DiskFile *diskfile, Par1RepairerSourceFile *so
 
   if (filesize == 0)
   {
+    if (sourcefile != 0 && sourcefile->FileSize() == 0)
+    {
+      MD5Hash emptyhash = FinalMD5(*NewMD5Stream(backends));
+      if (sourcefile->HashFull() == emptyhash &&
+          (ignore16kfilehash || sourcefile->Hash16k() == emptyhash))
+      {
+        sourcefile->SetCompleteFile(diskfile);
+        if (noiselevel > nlSilent)
+          sout << "Target: \"" << name << "\" - found." << std::endl;
+        return true;
+      }
+    }
+
     if (noiselevel > nlSilent)
     {
       sout << "Target: \"" << name << "\" - empty." << std::endl;
@@ -893,7 +931,7 @@ bool Par1Repairer::VerifyDataFile(DiskFile *diskfile, Par1RepairerSourceFile *so
       else if (sourcefile != 0)
       {
         std::string targetname;
-        DiskFile::SplitFilename(sourcefile->FileName(), path, targetname);
+        DiskFile::SplitFilename(match->FileName(), path, targetname);
 
         sout << "Target: \""
               << name
@@ -1038,6 +1076,16 @@ bool Par1Repairer::CheckVerificationResults(void)
 
 bool Par1Repairer::RenameTargetFiles(void)
 {
+  std::set<std::string> targets;
+  for (Par1RepairerSourceFile *sourcefile : sourcefiles)
+  {
+    if (!targets.insert(sourcefile->FileName()).second)
+    {
+      serr << "Duplicate target filename: " << sourcefile->FileName() << std::endl;
+      return false;
+    }
+  }
+
   std::vector<Par1RepairerSourceFile*>::iterator sf = sourcefiles.begin();
 
   // Rename any damaged target files
@@ -1280,7 +1328,7 @@ Result Par1Repairer::ComputeRSmatrix(void)
 bool Par1Repairer::AllocateBuffers(size_t memorylimit)
 {
   // Would single pass processing use too much memory
-  if (blocksize * verifylist.size() > memorylimit)
+  if (!verifylist.empty() && blocksize > memorylimit / verifylist.size())
   {
     // Pick a size that is small enough
     chunksize = ~3 & (memorylimit / verifylist.size());
