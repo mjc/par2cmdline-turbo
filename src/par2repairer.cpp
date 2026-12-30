@@ -2566,6 +2566,9 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
   // Have we found data blocks in this file that belong to more than one target file
   bool multipletargets = false;
 
+  // Whether a matched block was already claimed by another file
+  bool reclaimed = false;
+
   // Total number of bytes that were skipped whilst scanning
   u64 skippeddata = 0;
 
@@ -2811,8 +2814,12 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
 
       if (blocksallocated)
       {
-        // Record the match
-        currententry->SetBlock(diskfile, filechecksummer.Offset());
+        // Do not overwrite an already-claimed block from a partial match;
+        // if this file is a full match, reassign all blocks below.
+        if (!currententry->IsSet())
+          currententry->SetBlock(diskfile, filechecksummer.Offset());
+        else
+          reclaimed = true;
         claim.unlock();
       }
 
@@ -2963,6 +2970,18 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
   else
   {
     matchtype = eNoMatch;
+  }
+
+  if (matchtype == eFullMatch && blocksallocated && reclaimed)
+  {
+    std::lock_guard<std::mutex> claim(blockClaimMutex);
+    if (sourcefile->GetCompleteFile() == 0)
+    {
+      u64 offset = 0;
+      std::vector<DataBlock>::iterator sb = sourcefile->SourceBlocks();
+      for (u32 blocknumber=0; blocknumber<sourcefile->BlockCount(); ++blocknumber, ++sb, offset += blocksize)
+        sb->SetLocation(diskfile, offset);
+    }
   }
 
   result.scanned = true;
