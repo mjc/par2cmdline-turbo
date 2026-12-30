@@ -769,6 +769,108 @@ int testBlockSizeOverflowSigfpe() {
   return 0;
 }
 
+static void WriteFirstByteFile(const std::string &path, size_t size, u8 first_byte) {
+  std::vector<u8> data(size, 0);
+  if (size > 0)
+    data[0] = first_byte;
+  std::ofstream file(path, std::ofstream::out | std::ofstream::binary);
+  if (!data.empty())
+    file.write(reinterpret_cast<const char *>(data.data()), (std::streamsize)data.size());
+}
+
+// Zero-byte source files must not trigger assert/heap-buffer-overflow in
+// Par2CreatorSourceFile::Open or corrupt sibling hashes in ProcessData.
+int testZeroByteSourceFiles() {
+  TempDir dir;
+  std::string err;
+  if (!dir.Create(err))
+  {
+    std::cerr << "testZeroByteSourceFiles: " << err << std::endl;
+    return 1;
+  }
+
+  const std::string empty_file = dir.Join("aaa_empty");
+  const std::string nonempty_a = dir.Join("zzz_nonempty");
+  const std::string nonempty_b = dir.Join("non2");
+
+  // First bytes 30 and 130 (zero-padded to 4096) place aaa_empty first in
+  // FileId sort order so deferhashcomputation in ProcessData visits the
+  // zero-block file before a non-empty block.
+  WriteFirstByteFile(empty_file, 0, 0);
+  WriteFirstByteFile(nonempty_a, 4096, 30);
+  WriteFirstByteFile(nonempty_b, 4096, 130);
+
+  std::string detail_open;
+  const bool open_ok = RunIsolated([&dir, &empty_file](std::string &out_detail) -> bool {
+    dir.Disown();
+    ProgressMeter<u64> progress(0, phHashing, 0);
+    Par2CreatorSourceFile sf;
+    if (!sf.Open(empty_file, 4096, false, false, "", progress, Backends()))
+    {
+      out_detail = "Par2CreatorSourceFile::Open returned false for 0-byte file";
+      return false;
+    }
+    if (sf.BlockCount() != 0)
+    {
+      out_detail = "expected BlockCount()==0, got " + std::to_string(sf.BlockCount());
+      return false;
+    }
+    sf.Close();
+    return true;
+  }, 2, detail_open);
+
+  const std::string basepath = dir.BasePathWithSep();
+  const std::string parname = dir.Join("zeroset");
+  std::string detail_process;
+  const bool process_ok = RunIsolated([&dir, &basepath, &parname, &empty_file, &nonempty_a, &nonempty_b](std::string &out_detail) -> bool {
+    dir.Disown();
+    Par2SetCreator creator;
+    const Result res = creator.Process(
+      smallestlimit,
+      basepath,
+      1,
+      1,
+      parname,
+      {empty_file, nonempty_a, nonempty_b},
+      4096,
+      0,
+      scUniform,
+      1,
+      2);
+    if (res != eSuccess)
+    {
+      out_detail = "Par2SetCreator::Process returned " + std::to_string((int)res);
+      return false;
+    }
+
+    Par2Verifier verifier(basepath);
+    verifier.SetThreadCounts(1, 1);
+    const Result add_res = verifier.AddPar2File(parname + ".par2", true);
+    if (add_res != eSuccess)
+    {
+      out_detail = "AddPar2File returned " + std::to_string((int)add_res);
+      return false;
+    }
+    const Result ver_res = verifier.Verify();
+    if (ver_res != eSuccess)
+    {
+      out_detail = "Verify returned " + std::to_string((int)ver_res);
+      return false;
+    }
+    return true;
+  }, 2, detail_process);
+
+  if (!open_ok || !process_ok)
+  {
+    if (!open_ok)
+      std::cerr << "testZeroByteSourceFiles (Open): " << detail_open << std::endl;
+    if (!process_ok)
+      std::cerr << "testZeroByteSourceFiles (Process): " << detail_process << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -802,6 +904,11 @@ int main() {
 
   if (testBlockSizeOverflowSigfpe()) {
     std::cerr << "FAILED: testBlockSizeOverflowSigfpe" << std::endl;
+    return 1;
+  }
+
+  if (testZeroByteSourceFiles()) {
+    std::cerr << "FAILED: testZeroByteSourceFiles" << std::endl;
     return 1;
   }
 
