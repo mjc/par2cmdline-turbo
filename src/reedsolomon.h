@@ -487,7 +487,53 @@ inline bool ReedSolomon<g>::GaussElim(Par2Observer *observer, const Verbosity ve
       }
       if (pivotrow == datamissing)
       {
-        failedrow = order[row];
+        // Eliminate the remaining columns among rows row..datamissing-1 to
+        // isolate a linearly dependent row rather than blindly dropping row.
+        unsigned int active = row;
+        for (unsigned int col=row+1; col<datamissing; col++)
+        {
+          unsigned int nextpivot = active;
+          while (nextpivot < datamissing && rightmatrix[nextpivot * rows + col] == 0)
+          {
+            nextpivot++;
+          }
+          if (nextpivot == datamissing)
+          {
+            continue;
+          }
+          if (nextpivot != active)
+          {
+            std::swap(order[active], order[nextpivot]);
+            std::swap_ranges(rightmatrix + active * rows + col,
+                             rightmatrix + active * rows + datamissing,
+                             rightmatrix + nextpivot * rows + col);
+          }
+          G pv = rightmatrix[active * rows + col];
+          for (unsigned int row2=active+1; row2<datamissing; row2++)
+          {
+            G scale = rightmatrix[row2 * rows + col];
+            if (scale != 0)
+            {
+              G factor = scale / pv;
+              for (unsigned int c=col+1; c<datamissing; c++)
+              {
+                if (rightmatrix[active * rows + c] != 0)
+                {
+                  rightmatrix[row2 * rows + c] -= rightmatrix[active * rows + c] * factor;
+                }
+              }
+            }
+          }
+          active++;
+        }
+        failedrow = order[active];
+        for (unsigned int r=active+1; r<datamissing; r++)
+        {
+          if (order[r] > failedrow)
+          {
+            failedrow = order[r];
+          }
+        }
         return false;
       }
 
