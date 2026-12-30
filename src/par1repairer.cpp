@@ -151,6 +151,9 @@ try
   if (!LoadExtraRecoveryFiles(extrafiles))
     return eLogicError;
 
+  if (filelist == 0)
+    return eInsufficientCriticalData;
+
   if (noiselevel > nlQuiet)
     sout << "\nVerifying source files:\n" << std::endl;
 
