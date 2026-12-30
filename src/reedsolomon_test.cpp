@@ -647,6 +647,15 @@ int test8() {
   return 0;
 }
 
+// A fourth recovery block stands in when the first three have a zero pivot
+// and row 2 (not row 1) is the one dependent on row 0.
+int test9() {
+  const u16 exponents[4] = {0, 13107, 21845, 21846};
+  const bool missing[10] = {true, false, false, false, false, false, false, false, true, true};
+
+  return recover_with_exponents<10, 4>(exponents, missing);
+}
+
 int main() {
   if (test1<Galois8,u8>()) {
     std::cerr << "FAILED: test1(8)" << std::endl;
@@ -703,6 +712,11 @@ int main() {
 
   if (test8()) {
     std::cerr << "FAILED: test8" << std::endl;
+    return 1;
+  }
+
+  if (test9()) {
+    std::cerr << "FAILED: test9" << std::endl;
     return 1;
   }
 
