@@ -305,7 +305,7 @@ public:
 
   // Continue lookup based on the block hash
   const VerificationHashEntry* Lookup(const VerificationHashEntry *entry,
-                                      const MD5Hash &hash);
+                                      const MD5Hash &hash) const;
 
   // The CRCs which some block may have
   const CrcFilter& Filter(void) const {return crcfilter;}
@@ -329,7 +329,7 @@ inline const VerificationHashEntry* VerificationHashTable::Lookup(u32 crc) const
 
 // Search for an entry with the specified hash
 inline const VerificationHashEntry* VerificationHashTable::Lookup(const VerificationHashEntry *entry,
-                                                                  const MD5Hash &hash)
+                                                                  const MD5Hash &hash) const
 {
   return VerificationHashEntry::Search(entry, hash);
 }

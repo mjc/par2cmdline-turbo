@@ -2749,13 +2749,73 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
     // Look for a match
     const VerificationHashEntry *currententry = verificationhashtable.FindMatch(nextentry, sourcefile, filechecksummer, duplicate, foundcrc);
 
+    // When multiple incomplete source files of the same size share block 0 in
+    // rename-only mode, test each candidate against subsequent blocks so we do
+    // not abort on the first wrong candidate.
+    if (renameonly && count == 0 && filechecksummer.Offset() == 0 &&
+        currententry != 0 && currententry->FirstBlock())
+    {
+      const VerificationHashEntry *head = verificationhashtable.Lookup(filechecksummer.Checksum());
+      if (head != 0)
+        head = verificationhashtable.Lookup(head, filechecksummer.Hash());
+      if (head != 0 && head->Same() != 0)
+      {
+        std::vector<char> buf((size_t)blocksize);
+        for (const VerificationHashEntry *cand = head; cand != 0; cand = cand->Same())
+        {
+          Par2RepairerSourceFile *sf = cand->SourceFile();
+          if (!cand->FirstBlock() || sf->GetCompleteFile() != 0 ||
+              sf->GetDescriptionPacket()->FileSize() != filesize)
+            continue;
+
+          bool matches = true;
+          u64 off = blocksize;
+          for (const VerificationHashEntry *e = cand->Next(); e != 0; e = e->Next(), off += blocksize)
+          {
+            const size_t len = (size_t)e->GetDataBlock()->GetLength();
+            if (!diskfile->Read(off, buf.data(), len))
+              return false;
+            if (len < blocksize)
+              memset(buf.data() + len, 0, blocksize - len);
+            if ((~0u ^ CRCUpdateBlock(~0u, (size_t)blocksize, buf.data())) != e->Checksum())
+            {
+              matches = false;
+              break;
+            }
+            MD5Context md5;
+            md5.Update(buf.data(), (size_t)blocksize);
+            MD5Hash h;
+            md5.Final(h);
+            if (h != e->Hash())
+            {
+              matches = false;
+              break;
+            }
+          }
+          if (matches)
+          {
+            currententry = cand;
+            break;
+          }
+        }
+      }
+    }
+
     // A match is chosen again under the claim lock, so that two files cannot
     // both claim the same block
     std::unique_lock<std::mutex> claim(blockClaimMutex, std::defer_lock);
     if (currententry != 0 && blocksallocated)
     {
       claim.lock();
-      currententry = verificationhashtable.FindMatch(nextentry, sourcefile, filechecksummer, duplicate, foundcrc);
+      if (renameonly && count == 0 && filechecksummer.Offset() == 0)
+      {
+        if (currententry->SourceFile()->GetCompleteFile() != 0)
+          currententry = 0;
+      }
+      else
+      {
+        currententry = verificationhashtable.FindMatch(nextentry, sourcefile, filechecksummer, duplicate, foundcrc);
+      }
       if (currententry == 0)
         claim.unlock();
     }
@@ -2814,11 +2874,11 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
 
       if (blocksallocated)
       {
-        // Do not overwrite an already-claimed block from a partial match;
-        // if this file is a full match, reassign all blocks below.
-        if (!currententry->IsSet())
+        // Do not overwrite an already-claimed block from a partial match, and
+        // do not claim blocks in rename-only mode before confirming a full match.
+        if (!renameonly && !currententry->IsSet())
           currententry->SetBlock(diskfile, filechecksummer.Offset());
-        else
+        else if (currententry->IsSet())
           reclaimed = true;
         claim.unlock();
       }
@@ -2972,7 +3032,7 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
     matchtype = eNoMatch;
   }
 
-  if (matchtype == eFullMatch && blocksallocated && reclaimed)
+  if (matchtype == eFullMatch && blocksallocated && (renameonly || reclaimed))
   {
     std::lock_guard<std::mutex> claim(blockClaimMutex);
     if (sourcefile->GetCompleteFile() == 0)
