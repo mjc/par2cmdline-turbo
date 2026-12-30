@@ -1942,7 +1942,8 @@ bool Par2Repairer::VerifySourceFiles(const std::string &basepath, std::vector<st
         for (const auto &other : sourcefile->OtherFileNames())
         {
           const std::string pathname = DiskFile::GetCanonicalPathname(other);
-          if (DiskFile::FileExists(pathname) &&
+          if (sourcefilesbytarget.count(pathname) == 0 &&
+              DiskFile::FileExists(pathname) &&
               std::find(extrafiles.begin(), extrafiles.end(), pathname) == extrafiles.end())
           {
             extrafiles.push_back(pathname);
