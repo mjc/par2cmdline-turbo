@@ -3174,6 +3174,8 @@ std::vector<Par2Repairer::InPlaceCandidate> Par2Repairer::InPlaceCandidates(void
     std::string reason;
     if (skipdata)
       reason = "data skipping may have missed some of its blocks";
+    else if (DiskFile::HasLinkedDirectory(basepath, targetfile->FileName()))
+      reason = "a directory on the way to it is a link";
     else if (targetfile->FileSize() != filesize)
       reason = "its size differs from the original";
     else if (sourcefile->GetCompleteFile() != 0)
