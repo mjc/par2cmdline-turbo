@@ -52,6 +52,7 @@ static_assert(sizeof(PAR1FILEENTRY) == 56, "PAR1FILEENTRY fixed header must be 5
 
 static const size_t kMemoryLimit = 16 * 1024 * 1024;
 static const u32 kFileVersion10 = 0x00010000;
+static const u32 kProgramVersionSmartPar11 = 0x03000101;
 static const u32 kProgramVersionOther = 0x01000000;
 
 static void RemoveTree(const std::string &path)
@@ -706,6 +707,76 @@ static bool test_utf16_and_invalid_names(void)
   return ok;
 }
 
+// Pair 6: LoadRecoveryFile mutates ignore16kfilehash and blocksize before validating.
+static bool test_load_recovery_file_state_mutation(void)
+{
+  bool ok = true;
+
+  // Case A: corrupt set.p01 clears ignore16kfilehash set by valid SmartPAR 1.1 set.par.
+  {
+    TempDir dir("mutA");
+    if (!dir.Valid())
+      return false;
+
+    std::vector<u8> data = MakePattern(20000, 4);
+    std::vector<u8> filelist;
+    AppendEntry(filelist, INPARITYVOLUME, data.size(), Md5(data), FillHash(0xaa), Utf16("data.bin"));
+
+    std::vector<u8> corrupt_p01(sizeof(PAR1FILEHEADER), 0);
+    PAR1FILEHEADER badhdr;
+    std::memset(&badhdr, 0, sizeof(badhdr));
+    badhdr.magic = par1_magic;
+    badhdr.fileversion = kFileVersion10;
+    badhdr.programversion = kProgramVersionOther;
+    badhdr.controlhash = FillHash(0xff);
+    std::memcpy(corrupt_p01.data(), &badhdr, sizeof(badhdr));
+
+    std::string par_path = dir.Join("set.par");
+    if (!Write(dir.Join("data.bin"), data) ||
+        !Write(par_path, BuildPar1(kProgramVersionSmartPar11, 0, 1, filelist, 0, 0, {})) ||
+        !Write(dir.Join("set.p01"), corrupt_p01))
+      return false;
+
+    Result r = RunPar1(par_path, {}, false);
+    if (r != eSuccess)
+    {
+      std::cout << "  Case A: verify returned " << r << " (expected " << eSuccess << ")" << std::endl;
+      ok = false;
+    }
+  }
+
+  // Case B: truncated set.par leaves blocksize=999999, rejecting valid set.p01.
+  {
+    TempDir dir("mutB");
+    if (!dir.Valid())
+      return false;
+
+    std::vector<u8> trunc_filelist;
+    AppendEntry(trunc_filelist, INPARITYVOLUME, 999999, FillHash(0x01), FillHash(0x01), Utf16("big.bin"));
+    trunc_filelist.resize(trunc_filelist.size() + 16, 0x42);
+
+    std::vector<u8> data = MakePattern(16, 9);
+    MD5Hash hash = Md5(data);
+    std::vector<u8> valid_filelist;
+    AppendEntry(valid_filelist, INPARITYVOLUME, data.size(), hash, hash, Utf16("data.bin"));
+
+    std::string par_path = dir.Join("set.par");
+    u64 dataoffset = sizeof(PAR1FILEHEADER) + valid_filelist.size();
+    if (!Write(par_path, BuildPar1(kProgramVersionOther, 0, 2, trunc_filelist, 0, 0, {})) ||
+        !Write(dir.Join("set.p01"), BuildPar1(kProgramVersionOther, 1, 1, valid_filelist, dataoffset, data.size(), data)))
+      return false;
+
+    Result r = RunPar1(par_path, {}, false);
+    if (r != eRepairPossible)
+    {
+      std::cout << "  Case B: verify returned " << r << " (expected " << eRepairPossible << ")" << std::endl;
+      ok = false;
+    }
+  }
+
+  return ok;
+}
+
 int main(void)
 {
   struct TestCase
@@ -720,6 +791,7 @@ int main(void)
     {"test_colliding_stripped_basename", test_colliding_stripped_basename},
     {"test_zero_byte_source_file", test_zero_byte_source_file},
     {"test_utf16_and_invalid_names", test_utf16_and_invalid_names},
+    {"test_load_recovery_file_state_mutation", test_load_recovery_file_state_mutation},
   };
 
   int failed = 0;
