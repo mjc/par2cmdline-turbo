@@ -3683,6 +3683,57 @@ int testFindMatchExtraStealsFirstBlock()
   return ok ? 0 : 1;
 }
 
+int testFindMatchMispairsRenamedFiles()
+{
+  const size_t blocksize = 64;
+  const std::string base = "libpar2_mispair_renamed";
+  const std::string fa = base + "_a";
+  const std::string fb = base + "_b";
+  const std::string ea = base + "_extraA";
+  const std::string eb = base + "_extraB";
+  const std::string par = base + ".par2";
+  const std::string vol = base + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const char *p : {fa.c_str(), fb.c_str(), ea.c_str(), eb.c_str(), par.c_str(), vol.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  const std::string x = TestData(blocksize, 61);
+  const std::string file_a = x + TestData(blocksize, 62);
+  const std::string file_b = x + TestData(blocksize, 63);
+  WriteTestFile(fa, file_a);
+  WriteTestFile(fb, file_b);
+  WriteTestFile(ea, file_a);
+  WriteTestFile(eb, file_b);
+
+  bool ok = CreatePar2Set(base, blocksize, {fa, fb}, 1);
+  remove(fa.c_str());
+  remove(fb.c_str());
+
+  const std::vector<std::string> orders[] = {{eb, ea}, {ea, eb}};
+  for (const auto &order : orders)
+  {
+    if (!ok)
+      break;
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(1, 1);
+    verifier.SetRenameOnly(true);
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      const Result r = verifier.Verify(order);
+      Par2VerifyResult vr;
+      ok = verifier.GetVerifyResult(&vr) && r == eRepairPossible && vr.renamedfilecount == 2;
+      if (!ok)
+        std::cerr << "expected renamed=2, got result=" << r
+                  << " renamed=" << vr.renamedfilecount << std::endl;
+    }
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3860,6 +3911,11 @@ int main() {
 
   if (testFindMatchExtraStealsFirstBlock()) {
     std::cerr << "FAILED: testFindMatchExtraStealsFirstBlock" << std::endl;
+    return 1;
+  }
+
+  if (testFindMatchMispairsRenamedFiles()) {
+    std::cerr << "FAILED: testFindMatchMispairsRenamedFiles" << std::endl;
     return 1;
   }
 
