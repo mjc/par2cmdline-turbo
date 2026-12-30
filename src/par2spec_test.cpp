@@ -34,9 +34,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <iostream>
-#include <iterator>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -131,6 +130,24 @@ std::string HexOf(const Digest &d)
 {
   return HexOf(d.data(), d.size());
 }
+
+// PAR 2.0 compares 16-byte File IDs as little-endian unsigned integers
+// (matches MD5Hash::operator< in src/md5.h).
+bool DigestLessLe(const Digest &a, const Digest &b)
+{
+  size_t index = 15;
+  while (index > 0 && a[index] == b[index])
+    --index;
+  return a[index] < b[index];
+}
+
+struct DigestLessLeCompare
+{
+  bool operator()(const Digest &a, const Digest &b) const
+  {
+    return DigestLessLe(a, b);
+  }
+};
 
 // Standalone RFC 1321 MD5 implementation.
 
@@ -483,29 +500,57 @@ std::vector<u8> MakeBytes(size_t len, u32 seed)
   return out;
 }
 
+void RemoveFile(const std::string &path)
+{
+  DiskFile file;
+  if (file.Open(path))
+  {
+    file.Close();
+    file.Delete();
+  }
+}
+
 bool WriteBinaryFile(const std::string &path, const std::vector<u8> &data)
 {
-  std::ofstream out(path, std::ofstream::out | std::ofstream::binary | std::ofstream::trunc);
-  if (!out)
+  RemoveFile(path);
+  DiskFile file;
+  if (!file.Create(path, data.size()))
     return false;
+  bool ok = true;
   if (!data.empty())
-    out.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)data.size());
-  return out.good();
+    ok = file.Write(0, data.data(), data.size());
+  if (!file.Close())
+    ok = false;
+  if (!ok)
+    RemoveFile(path);
+  return ok;
 }
 
 bool ReadBinaryFile(const std::string &path, std::vector<u8> &out)
 {
-  std::ifstream in(path, std::ifstream::in | std::ifstream::binary);
-  if (!in)
+  out.clear();
+  DiskFile file;
+  if (!file.Open(path))
     return false;
-  out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-  return true;
+  const u64 size = file.FileSize();
+  if (size > (u64)std::numeric_limits<size_t>::max())
+  {
+    file.Close();
+    return false;
+  }
+  out.resize((size_t)size);
+  bool ok = true;
+  if (size > 0)
+    ok = file.Read(0, out.data(), (size_t)size);
+  if (!file.Close())
+    ok = false;
+  return ok;
 }
 
 void RemoveFiles(const std::vector<std::string> &paths)
 {
   for (const std::string &p : paths)
-    std::remove(p.c_str());
+    RemoveFile(p);
 }
 
 bool IsKnownPacketType(const TypeBytes &t)
@@ -580,6 +625,35 @@ bool TestReferenceHelpers()
   if (abc_hex != "900150983cd24fb0d6963f7d28e17f72")
   {
     std::cerr << "RefMd5(\"abc\") = " << abc_hex << std::endl;
+    return false;
+  }
+  // 56-byte input exercises the two-block padding branch (padded_len == 128).
+  const std::string pad2_hex = HexOf(RefMd5("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"));
+  if (pad2_hex != "8215ef0796a20bcaaae116d3876c664a")
+  {
+    std::cerr << "RefMd5(56-byte RFC 1321 vector) = " << pad2_hex << std::endl;
+    return false;
+  }
+  // 80-byte input exercises a full compression block plus tail block.
+  const std::string mb_hex = HexOf(RefMd5(
+      "1234567890123456789012345678901234567890"
+      "1234567890123456789012345678901234567890"));
+  if (mb_hex != "57edf4a22be3c955ac49da2e2107b67a")
+  {
+    std::cerr << "RefMd5(80-byte RFC 1321 vector) = " << mb_hex << std::endl;
+    return false;
+  }
+  // Verify little-endian 16-byte unsigned integer ordering (byte 15 is MSB).
+  Digest le_small{};
+  Digest le_large{};
+  le_small[0] = 0xFF;
+  le_small[15] = 0x01;
+  le_large[0] = 0x00;
+  le_large[15] = 0x02;
+  if (!DigestLessLe(le_small, le_large) || DigestLessLe(le_large, le_small)
+      || DigestLessLe(le_small, le_small))
+  {
+    std::cerr << "DigestLessLe failed little-endian comparison check" << std::endl;
     return false;
   }
   const u8 digits[] = "123456789";
@@ -719,7 +793,7 @@ bool TestMainPacket()
   }
 
   const ParsedPacket *main_pkt = 0;
-  std::set<Digest> desc_ids;
+  std::set<Digest, DigestLessLeCompare> desc_ids;
   for (const ParsedPacket &p : pkts)
   {
     if (p.type == kTypeMain)
@@ -760,7 +834,7 @@ bool TestMainPacket()
       && (rec_count == sources.size())
       && (main_pkt->setid == expected_setid);
 
-    std::set<Digest> main_ids;
+    std::set<Digest, DigestLessLeCompare> main_ids;
     for (size_t i = 0; i < rec_count; ++i)
     {
       Digest cur;
@@ -770,9 +844,9 @@ bool TestMainPacket()
       {
         Digest prev;
         std::memcpy(prev.data(), main_pkt->body.data() + 12 + (i - 1) * 16, 16);
-        if (!(prev < cur))
+        if (!DigestLessLe(prev, cur))
         {
-          std::cerr << "Main packet recovery set File IDs not strictly sorted" << std::endl;
+          std::cerr << "Main packet recovery set File IDs not strictly sorted (little-endian)" << std::endl;
           ok = false;
         }
       }
@@ -800,10 +874,13 @@ bool TestMainPacket()
   const std::string fn_n2 = "spec_nr_n2.bin";
   cleanup = {nr_par, fn_r1, fn_r2, fn_n1, fn_n2};
 
-  WriteBinaryFile(fn_r1, c_r1);
-  WriteBinaryFile(fn_r2, c_r2);
-  WriteBinaryFile(fn_n1, c_n1);
-  WriteBinaryFile(fn_n2, c_n2);
+  if (!WriteBinaryFile(fn_r1, c_r1) || !WriteBinaryFile(fn_r2, c_r2)
+      || !WriteBinaryFile(fn_n1, c_n1) || !WriteBinaryFile(fn_n2, c_n2))
+  {
+    std::cerr << "failed writing non-recovery set source files" << std::endl;
+    RemoveFiles(cleanup);
+    return false;
+  }
 
   Digest dummy{};
   FileDescSpec d_r1 = BuildFileDesc(dummy, fn_r1, c_r1);
@@ -813,8 +890,8 @@ bool TestMainPacket()
 
   std::vector<Digest> rec_ids = {d_r1.fileid, d_r2.fileid};
   std::vector<Digest> nonrec_ids = {d_n1.fileid, d_n2.fileid};
-  std::sort(rec_ids.begin(), rec_ids.end());
-  std::sort(nonrec_ids.begin(), nonrec_ids.end());
+  std::sort(rec_ids.begin(), rec_ids.end(), DigestLessLe);
+  std::sort(nonrec_ids.begin(), nonrec_ids.end(), DigestLessLe);
 
   std::vector<Digest> all_ids = rec_ids;
   all_ids.insert(all_ids.end(), nonrec_ids.begin(), nonrec_ids.end());
@@ -831,7 +908,12 @@ bool TestMainPacket()
   AppendVec(stream, BuildIfscPacket(setid, d_r1.fileid, c_r1, 512));
   AppendVec(stream, BuildIfscPacket(setid, d_r2.fileid, c_r2, 512));
 
-  WriteBinaryFile(nr_par, stream);
+  if (!WriteBinaryFile(nr_par, stream))
+  {
+    std::cerr << "failed writing non-recovery set PAR2 file" << std::endl;
+    RemoveFiles(cleanup);
+    return false;
+  }
 
   Par2Verifier verifier(".");
   const Result add_res = verifier.AddPar2File(nr_par, false);
@@ -917,6 +999,8 @@ bool TestFileDescriptionPacket()
   }
 
   size_t found = 0;
+  std::set<std::string> seen_names;
+  std::set<Digest, DigestLessLeCompare> seen_ids;
   bool ok = true;
   for (const ParsedPacket &p : pkts)
   {
@@ -941,6 +1025,13 @@ bool TestFileDescriptionPacket()
     if (!ExtractMinimalPaddedAscii(p.body, 56, name, err))
     {
       std::cerr << "FileDesc filename padding error: " << err << std::endl;
+      ok = false;
+      break;
+    }
+
+    if (!seen_names.insert(name).second || !seen_ids.insert(fileid).second)
+    {
+      std::cerr << "duplicate FileDesc entry for " << name << std::endl;
       ok = false;
       break;
     }
@@ -980,7 +1071,9 @@ bool TestFileDescriptionPacket()
   }
 
   RemoveFiles(cleanup);
-  return ok && found == samples.size();
+  return ok && found == samples.size()
+      && seen_names.size() == samples.size()
+      && seen_ids.size() == samples.size();
 }
 
 // 4. Input File Slice Checksum packet (PAR 2.0 spec: "Input File Slice Checksum packet").
@@ -1005,7 +1098,7 @@ bool TestIfscPacket()
   const std::string idx = base + ".par2";
   std::vector<std::string> cleanup = {idx};
   std::vector<std::string> sources;
-  std::map<Digest, std::pair<std::string, std::vector<u8> > > by_id;
+  std::map<Digest, std::pair<std::string, std::vector<u8> >, DigestLessLeCompare> by_id;
 
   for (const Sample &s : samples)
   {
@@ -1042,14 +1135,28 @@ bool TestIfscPacket()
   bool ok = (verifier.AddPar2File(idx, false) == eSuccess);
 
   size_t found = 0;
+  std::set<Digest, DigestLessLeCompare> seen_ids;
   for (const ParsedPacket &p : pkts)
   {
     if (p.type != kTypeIfsc)
       continue;
     ++found;
 
+    if (p.body.size() < 16)
+    {
+      std::cerr << "IFSC body too short" << std::endl;
+      ok = false;
+      break;
+    }
+
     Digest fileid;
     std::memcpy(fileid.data(), p.body.data(), 16);
+    if (!seen_ids.insert(fileid).second)
+    {
+      std::cerr << "duplicate IFSC entry for File ID" << std::endl;
+      ok = false;
+      break;
+    }
     const auto it = by_id.find(fileid);
     if (it == by_id.end())
     {
@@ -1106,7 +1213,7 @@ bool TestIfscPacket()
   }
 
   RemoveFiles(cleanup);
-  return ok && found == samples.size();
+  return ok && found == samples.size() && seen_ids.size() == samples.size();
 }
 
 // 5. Recovery Slice packet (PAR 2.0 spec: "Recovery Slice packet").
@@ -1135,6 +1242,13 @@ bool TestRecoverySlicePacket()
         || !ParseAllPackets(vol_bytes, vol_pkts, err))
     {
       std::cerr << "recovery packet parse error: " << err << std::endl;
+      RemoveFiles(cleanup);
+      return false;
+    }
+
+    if (idx_pkts.empty())
+    {
+      std::cerr << "expected non-empty index packets in recovery test" << std::endl;
       RemoveFiles(cleanup);
       return false;
     }
@@ -1174,10 +1288,13 @@ bool TestRecoverySlicePacket()
     {
       std::vector<u8> damaged = orig;
       damaged[17] ^= 0x5Au;
-      WriteBinaryFile(src, damaged);
+      ok = WriteBinaryFile(src, damaged);
+      if (!ok)
+        std::cerr << "failed writing damaged source file in recovery test" << std::endl;
 
       Par2Verifier verifier(".");
-      ok = (verifier.AddPar2File(idx, true) == eSuccess)
+      ok = ok
+        && (verifier.AddPar2File(idx, true) == eSuccess)
         && (verifier.Verify() == eRepairPossible)
         && (verifier.Repair() == eSuccess);
 
@@ -1186,8 +1303,12 @@ bool TestRecoverySlicePacket()
         ok = (repaired == orig);
 
       for (const std::string &backup : verifier.GetBackupFiles())
-        std::remove(backup.c_str());
-      WriteBinaryFile(src, orig);
+        RemoveFile(backup);
+      if (!WriteBinaryFile(src, orig))
+      {
+        std::cerr << "failed restoring source file in recovery test" << std::endl;
+        ok = false;
+      }
     }
 
     RemoveFiles(cleanup);
@@ -1197,8 +1318,8 @@ bool TestRecoverySlicePacket()
   if (!WriteBinaryFile(src, orig))
     return false;
   const bool ok1 = check_case("spec_recv_a", 0, 4, true);
-  const bool ok2 = check_case("spec_recv_b", 5, 2, false);
-  std::remove(src.c_str());
+  const bool ok2 = check_case("spec_recv_b", 5, 2, true);
+  RemoveFile(src);
   return ok1 && ok2;
 }
 
@@ -1278,14 +1399,18 @@ bool TestCreatorPacket()
     AppendVec(stream, BuildRawPacket(kTypeMain, setid, main_body));
     AppendVec(stream, BuildFileDesc(setid, "dummy.bin", content).packet);
     AppendVec(stream, BuildCreatorPacket(setid, labels[i]));
-    WriteBinaryFile(ppath, stream);
+    if (!WriteBinaryFile(ppath, stream))
+    {
+      std::cerr << "failed writing Creator alignment PAR2 file " << ppath << std::endl;
+      return false;
+    }
 
     Par2Verifier v(".");
     Par2SetInfo ci;
     const bool case_ok = v.AddPar2File(ppath, false) == eSuccess
                       && v.GetSetInfo(&ci)
                       && ci.creator == labels[i];
-    std::remove(ppath.c_str());
+    RemoveFile(ppath);
     if (!case_ok)
     {
       std::cerr << "Creator packet alignment failed for \"" << labels[i] << "\"" << std::endl;
@@ -1338,7 +1463,7 @@ bool TestOptionalPacketsAndEdgeCases()
     return false;
   }
 
-  std::set<Digest> desc_ids;
+  std::set<Digest, DigestLessLeCompare> desc_ids;
   size_t uni_count = 0;
   bool matched_pad2 = false;
   bool matched_pad0 = false;
@@ -1400,8 +1525,13 @@ bool TestOptionalPacketsAndEdgeCases()
   const std::string empty_base = "spec_empty_set";
   const std::string empty_idx = empty_base + ".par2";
   cleanup = {empty_file, nonempty_file, empty_idx};
-  WriteBinaryFile(empty_file, {});
-  WriteBinaryFile(nonempty_file, MakeBytes(515, 803));
+  if (!WriteBinaryFile(empty_file, {})
+      || !WriteBinaryFile(nonempty_file, MakeBytes(515, 803)))
+  {
+    std::cerr << "failed writing zero-byte test input files" << std::endl;
+    RemoveFiles(cleanup);
+    return false;
+  }
 
   const Result all_empty_res = CreatePar2Set("spec_only_empty", {empty_file}, 512, 0);
   if (all_empty_res != eInvalidCommandLineArguments)
@@ -1438,14 +1568,18 @@ bool TestOptionalPacketsAndEdgeCases()
   const std::string z_data_file = "spec_zero_data.bin";
   const std::vector<u8> z_data = MakeBytes(1024, 804);
   cleanup = {z_par, z_file, z_data_file};
-  WriteBinaryFile(z_file, {});
-  WriteBinaryFile(z_data_file, z_data);
+  if (!WriteBinaryFile(z_file, {}) || !WriteBinaryFile(z_data_file, z_data))
+  {
+    std::cerr << "failed writing hand-built zero-byte input files" << std::endl;
+    RemoveFiles(cleanup);
+    return false;
+  }
 
   Digest dummy{};
   FileDescSpec dz = BuildFileDesc(dummy, z_file, {});
   FileDescSpec dd = BuildFileDesc(dummy, z_data_file, z_data);
   std::vector<Digest> z_ids = {dz.fileid, dd.fileid};
-  std::sort(z_ids.begin(), z_ids.end());
+  std::sort(z_ids.begin(), z_ids.end(), DigestLessLe);
   const std::vector<u8> z_main = BuildMainBody(512, 2, z_ids);
   const Digest z_setid = RefMd5(z_main);
 
@@ -1455,7 +1589,12 @@ bool TestOptionalPacketsAndEdgeCases()
   AppendVec(z_stream, BuildIfscPacket(z_setid, dz.fileid, {}, 512)); // 0 entries (length == 80)
   AppendVec(z_stream, BuildFileDesc(z_setid, z_data_file, z_data).packet);
   AppendVec(z_stream, BuildIfscPacket(z_setid, dd.fileid, z_data, 512));
-  WriteBinaryFile(z_par, z_stream);
+  if (!WriteBinaryFile(z_par, z_stream))
+  {
+    std::cerr << "failed writing hand-built zero-byte PAR2 file" << std::endl;
+    RemoveFiles(cleanup);
+    return false;
+  }
 
   Par2Verifier zv(".");
   std::vector<u32> z_crcs;
@@ -1480,7 +1619,12 @@ bool TestOptionalPacketsAndEdgeCases()
   };
   const std::vector<u8> u_data = MakeBytes(1539, 805); // non-4-byte-aligned
   cleanup = {unk_par, override_utf8};
-  WriteBinaryFile(override_utf8, u_data);
+  if (!WriteBinaryFile(override_utf8, u_data))
+  {
+    std::cerr << "failed writing UniFileN override data file" << std::endl;
+    RemoveFiles(cleanup);
+    return false;
+  }
 
   FileDescSpec du = BuildFileDesc(dummy, ascii_name, u_data);
   const std::vector<u8> u_main = BuildMainBody(512, 1, {du.fileid});
@@ -1498,7 +1642,12 @@ bool TestOptionalPacketsAndEdgeCases()
   AppendVec(u_stream, BuildIfscPacket(u_setid, du.fileid, u_data, 512));
   AppendVec(u_stream, BuildUnicodeNamePacket(u_setid, du.fileid, override_utf16));
   AppendVec(u_stream, BuildRawPacket(kTypeUnknown, u_setid, unk_payload));
-  WriteBinaryFile(unk_par, u_stream);
+  if (!WriteBinaryFile(unk_par, u_stream))
+  {
+    std::cerr << "failed writing unknown optional packet PAR2 file" << std::endl;
+    RemoveFiles(cleanup);
+    return false;
+  }
 
   Par2Verifier uv(".");
   std::vector<Par2FileInfo> u_infos;
@@ -1524,14 +1673,18 @@ bool TestMalformedInputs()
   const std::string data_file2 = "spec_mal_data2.bin";
   const std::vector<u8> c1 = MakeBytes(512, 901);
   const std::vector<u8> c2 = MakeBytes(512, 902);
-  WriteBinaryFile(data_file, c1);
-  WriteBinaryFile(data_file2, c2);
+  if (!WriteBinaryFile(data_file, c1) || !WriteBinaryFile(data_file2, c2))
+  {
+    std::cerr << "failed writing malformed test source files" << std::endl;
+    RemoveFiles({data_file, data_file2});
+    return false;
+  }
 
   Digest dummy{};
   FileDescSpec d1 = BuildFileDesc(dummy, data_file, c1);
   FileDescSpec d2 = BuildFileDesc(dummy, data_file2, c2);
   std::vector<Digest> sorted_ids = {d1.fileid, d2.fileid};
-  std::sort(sorted_ids.begin(), sorted_ids.end());
+  std::sort(sorted_ids.begin(), sorted_ids.end(), DigestLessLe);
 
   const std::vector<u8> main_body = BuildMainBody(512, 2, sorted_ids);
   const Digest setid = RefMd5(main_body);
@@ -1551,17 +1704,27 @@ bool TestMalformedInputs()
     return s;
   };
 
-  auto check_verifies = [&](const std::string &tag, const std::vector<u8> &stream, Result expected) -> bool {
+  auto check_verifies = [&](const std::string &tag, const std::vector<u8> &stream,
+                            Result expected, bool expect_no_creator = false) -> bool {
     const std::string p = "spec_mal_" + tag + ".par2";
-    WriteBinaryFile(p, stream);
+    if (!WriteBinaryFile(p, stream))
+    {
+      std::cerr << "failed writing malformed case \"" << tag << "\"" << std::endl;
+      return false;
+    }
     Par2Verifier v(".");
     const Result r = v.AddPar2File(p, false);
     const Result vr = (r == eSuccess) ? v.Verify() : r;
-    std::remove(p.c_str());
-    if (vr != expected)
+    Par2SetInfo info;
+    const bool creator_ok = !expect_no_creator
+                         || (v.GetSetInfo(&info) && info.creator.empty());
+    RemoveFile(p);
+    if (vr != expected || !creator_ok)
     {
       std::cerr << "malformed case \"" << tag << "\" returned " << vr
-                << ", expected " << expected << std::endl;
+                << ", expected " << expected
+                << " creator_empty=" << (info.creator.empty() ? "true" : "false")
+                << std::endl;
       return false;
     }
     return true;
@@ -1574,24 +1737,36 @@ bool TestMalformedInputs()
     std::vector<u8> bad = BuildCreatorPacket(setid, "badmagic");
     bad[0] = 'X';
     AppendVec(bad, good_set_stream());
-    ok = ok && check_verifies("bad_magic", bad, eSuccess);
+    ok = ok && check_verifies("bad_magic", bad, eSuccess, true);
   }
 
-  // 8b. Length not a multiple of 4 before valid set: skipped, valid set still verifies.
+  // 8b. Length not a multiple of 4 before valid set: recompute MD5 over the
+  //     declared byte range so alignment validation is isolated from MD5 checks.
   {
     std::vector<u8> bad = BuildCreatorPacket(setid, "misaligned");
-    WriteLe64(bad.data() + 8, bad.size() - 2);
+    const u64 declared_len = bad.size() - 2;
+    WriteLe64(bad.data() + 8, declared_len);
+    const Digest hash = RefMd5(bad.data() + 32, (size_t)(declared_len - 32));
+    std::memcpy(bad.data() + 16, hash.data(), 16);
     AppendVec(bad, good_set_stream());
-    ok = ok && check_verifies("len_mod4", bad, eSuccess);
+    ok = ok && check_verifies("len_mod4", bad, eSuccess, true);
   }
 
-  // 8c. Length < 64 (0, 32, 63) before valid set: skipped, valid set still verifies.
+  // 8c. Length < 64 (0, 32, 63) before valid set: for lengths >= 32, recompute
+  //     MD5 over the declared byte range so the length check is isolated from
+  //     MD5 validation. Length 0 cannot have a matching MD5 because packet hash
+  //     covers bytes [32 .. length).
   for (u64 short_len : {u64(0), u64(32), u64(63)})
   {
     std::vector<u8> bad = BuildCreatorPacket(setid, "short");
     WriteLe64(bad.data() + 8, short_len);
+    if (short_len >= 32 && short_len <= bad.size())
+    {
+      const Digest hash = RefMd5(bad.data() + 32, (size_t)(short_len - 32));
+      std::memcpy(bad.data() + 16, hash.data(), 16);
+    }
     AppendVec(bad, good_set_stream());
-    ok = ok && check_verifies("len_" + std::to_string(short_len), bad, eSuccess);
+    ok = ok && check_verifies("len_" + std::to_string(short_len), bad, eSuccess, true);
   }
 
   // 8d. Truncated Main packet at end: rejected with eInsufficientCriticalData.
@@ -1601,7 +1776,8 @@ bool TestMalformedInputs()
     ok = ok && check_verifies("trunc_main", trunc, eInsufficientCriticalData);
   }
 
-  // 8e. Truncated IFSC packet appended after complete Main/FileDesc/other IFSC.
+  // 8e. Truncated IFSC packet appended after complete Main/FileDesc/other IFSC:
+  //     truncated IFSC is discarded while file 2 still verifies via whole-file hash.
   {
     std::vector<u8> s;
     AppendVec(s, good_main);
@@ -1611,8 +1787,31 @@ bool TestMalformedInputs()
     std::vector<u8> trunc = good_i2;
     trunc.resize(trunc.size() - 4);
     AppendVec(s, trunc);
-    // File 2 remains intact via whole-file hash, and truncation must not crash.
-    ok = ok && check_verifies("trunc_ifsc", s, eSuccess);
+    const std::string p = "spec_mal_trunc_ifsc.par2";
+    if (!WriteBinaryFile(p, s))
+    {
+      std::cerr << "failed writing malformed case \"trunc_ifsc\"" << std::endl;
+      ok = false;
+    }
+    else
+    {
+      Par2Verifier v(".");
+      std::vector<u32> crcs1;
+      std::vector<u32> crcs2;
+      const Result r = v.AddPar2File(p, false);
+      const Result vr = (r == eSuccess) ? v.Verify() : r;
+      const bool case_ok = (r == eSuccess)
+                        && (vr == eSuccess)
+                        && v.GetBlockChecksums(data_file, &crcs1) && (crcs1.size() == 1)
+                        && !v.GetBlockChecksums(data_file2, &crcs2);
+      RemoveFile(p);
+      if (!case_ok)
+      {
+        std::cerr << "malformed case \"trunc_ifsc\" returned " << vr
+                  << " crcs1=" << crcs1.size() << " crcs2=" << crcs2.size() << std::endl;
+        ok = false;
+      }
+    }
   }
 
   // 8f. Wrong packet hash on a FileDesc packet: that FileDesc is skipped,
@@ -1627,23 +1826,30 @@ bool TestMalformedInputs()
     AppendVec(s, good_i1);
     AppendVec(s, good_i2);
     const std::string p = "spec_mal_bad_hash_desc.par2";
-    WriteBinaryFile(p, s);
-    Par2Verifier v(".");
-    std::vector<Par2FileInfo> infos;
-    Par2Error verr;
-    const Result r = v.AddPar2File(p, false);
-    const Result vr = (r == eSuccess) ? v.Verify() : r;
-    const bool case_ok = (r == eSuccess)
-                      && (vr == eFileIOError)
-                      && v.GetLastError(&verr) && (verr.code == ecFileDescriptionMissing)
-                      && v.GetFileInfo(&infos) && (infos.size() == 1)
-                      && (infos[0].filename == data_file2);
-    std::remove(p.c_str());
-    if (!case_ok)
+    if (!WriteBinaryFile(p, s))
     {
-      std::cerr << "malformed case \"bad_hash_desc\" returned " << vr
-                << " err=" << verr.code << " files=" << infos.size() << std::endl;
+      std::cerr << "failed writing malformed case \"bad_hash_desc\"" << std::endl;
       ok = false;
+    }
+    else
+    {
+      Par2Verifier v(".");
+      std::vector<Par2FileInfo> infos;
+      Par2Error verr;
+      const Result r = v.AddPar2File(p, false);
+      const Result vr = (r == eSuccess) ? v.Verify() : r;
+      const bool case_ok = (r == eSuccess)
+                        && (vr == eFileIOError)
+                        && v.GetLastError(&verr) && (verr.code == ecFileDescriptionMissing)
+                        && v.GetFileInfo(&infos) && (infos.size() == 1)
+                        && (infos[0].filename == data_file2);
+      RemoveFile(p);
+      if (!case_ok)
+      {
+        std::cerr << "malformed case \"bad_hash_desc\" returned " << vr
+                  << " err=" << verr.code << " files=" << infos.size() << std::endl;
+        ok = false;
+      }
     }
   }
 
@@ -1652,7 +1858,7 @@ bool TestMalformedInputs()
     std::vector<u8> s = BuildCreatorPacket(setid, "corrupt");
     s.back() ^= 0x80u;
     AppendVec(s, good_set_stream());
-    ok = ok && check_verifies("bad_hash_prefix", s, eSuccess);
+    ok = ok && check_verifies("bad_hash_prefix", s, eSuccess, true);
   }
 
   // 8h. Mismatched Set ID:
@@ -1664,14 +1870,17 @@ bool TestMalformedInputs()
     wrong_setid[0] ^= 0xFFu;
     std::vector<u8> after = good_set_stream();
     AppendVec(after, BuildCreatorPacket(wrong_setid, "other-set"));
-    ok = ok && check_verifies("mismatched_setid_after", after, eSuccess);
+    ok = ok && check_verifies("mismatched_setid_after", after, eSuccess, true);
 
     std::vector<u8> before = BuildCreatorPacket(wrong_setid, "other-set");
     AppendVec(before, good_set_stream());
     ok = ok && check_verifies("mismatched_setid_before", before, eInsufficientCriticalData);
   }
 
-  // 8i. Duplicate File IDs in Main packet: must not crash.
+  // 8i. Duplicate File IDs in Main packet: MainPacket::Load accepts duplicates,
+  //     CreateSourceFileList appends the shared source file entry twice, and
+  //     VerifySourceFiles deterministically detects the duplicate target path
+  //     via diskFileMap.Insert (eFileIOError with ecDuplicateSourceFile).
   {
     const std::vector<u8> dup_main_body = BuildMainBody(512, 2, {d1.fileid, d1.fileid});
     const Digest dup_setid = RefMd5(dup_main_body);
@@ -1679,19 +1888,42 @@ bool TestMalformedInputs()
     AppendVec(s, BuildRawPacket(kTypeMain, dup_setid, dup_main_body));
     AppendVec(s, BuildFileDesc(dup_setid, data_file, c1).packet);
     AppendVec(s, BuildIfscPacket(dup_setid, d1.fileid, c1, 512));
-    // Verify safe completion without crash; MainPacket::Load does not reject duplicates.
     const std::string p = "spec_mal_dup_ids.par2";
-    WriteBinaryFile(p, s);
-    Par2Verifier v(".");
-    const Result r = v.AddPar2File(p, false);
-    if (r == eSuccess)
-      (void)v.Verify();
-    std::remove(p.c_str());
+    if (!WriteBinaryFile(p, s))
+    {
+      std::cerr << "failed writing malformed case \"dup_ids\"" << std::endl;
+      ok = false;
+    }
+    else
+    {
+      Par2Verifier v(".");
+      Par2Error verr;
+      const Result r = v.AddPar2File(p, false);
+      const Result vr = (r == eSuccess) ? v.Verify() : r;
+      const bool case_ok = (r == eSuccess)
+                        && (vr == eFileIOError)
+                        && v.GetLastError(&verr)
+                        && (verr.code == ecDuplicateSourceFile);
+      RemoveFile(p);
+      if (!case_ok)
+      {
+        std::cerr << "malformed case \"dup_ids\" returned add=" << r
+                  << " verify=" << vr << " err=" << verr.code
+                  << ", expected eSuccess / eFileIOError / ecDuplicateSourceFile" << std::endl;
+        ok = false;
+      }
+    }
   }
 
-  // 8j. Unsorted File IDs in Main packet: must not crash.
+  // 8j. Unsorted File IDs in Main packet (reversed from spec-correct LE order):
+  //     must not crash.
   {
     std::vector<Digest> reversed = {sorted_ids[1], sorted_ids[0]};
+    if (!DigestLessLe(reversed[1], reversed[0]) || DigestLessLe(reversed[0], reversed[1]))
+    {
+      std::cerr << "malformed case \"unsorted_ids\" did not reverse little-endian order" << std::endl;
+      ok = false;
+    }
     const std::vector<u8> rev_main_body = BuildMainBody(512, 2, reversed);
     const Digest rev_setid = RefMd5(rev_main_body);
     std::vector<u8> s;
@@ -1704,8 +1936,7 @@ bool TestMalformedInputs()
     ok = ok && check_verifies("unsorted_ids", s, eSuccess);
   }
 
-  std::remove(data_file.c_str());
-  std::remove(data_file2.c_str());
+  RemoveFiles({data_file, data_file2});
   return ok;
 }
 
