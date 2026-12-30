@@ -96,6 +96,8 @@ par2_add_unit_test(damageplan_test LINK_LIBPAR2)
 par2_add_unit_test(erasuresolutions_test LINK_LIBPAR2)
 par2_add_unit_test(regionrebuild_test LINK_LIBPAR2)
 par2_add_unit_test(packetreader_test LINK_LIBPAR2)
+par2_add_unit_test(par1_purge_test LINK_LIBPAR2)
+target_link_libraries(par1_purge_test PRIVATE par2cli)
 
 if(NOT PAR2_BUILD_TOOL)
   return()
