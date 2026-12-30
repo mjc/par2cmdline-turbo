@@ -354,7 +354,7 @@ std::string FilenameMatcher::ResolveDirectory(const std::string &path)
   std::string parent;
   std::string name;
   DiskFile::SplitFilename(trimmed, parent, name);
-  if (parent.size() >= trimmed.size() || name.empty())
+  if (parent == trimmed || name.empty() || (parent == "." PATHSEP && trimmed == "."))
     return std::string();
 
   const std::string directory = ResolveDirectory(parent);
