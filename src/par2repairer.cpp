@@ -3354,6 +3354,20 @@ bool Par2Repairer::RenameTargetFiles(const std::string &basepath)
           return false;
         }
 
+        // Another file already mapped at this translated path cannot be overwritten
+        if (diskFileMap.Find(targetname) != 0)
+        {
+          errorlog.Record(ecFileRenameFailed, "Another file is already at that name", targetname);
+          return false;
+        }
+
+        // A file which already exists but was never scanned is not written over
+        if (DiskFile::FileExists(targetname))
+        {
+          errorlog.Record(ecNotVerified, "The file already exists but was not scanned", targetname);
+          return false;
+        }
+
         // Rename it
         diskFileMap.Remove(targetfile);
 
