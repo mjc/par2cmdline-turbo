@@ -389,11 +389,14 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
         break;
 
       // Verify that the file list and data offsets are ok
-      if ((fileheader.filelistoffset + fileheader.filelistsize > filesize)
-          ||
-          (fileheader.datasize && (fileheader.dataoffset < sizeof(fileheader) || fileheader.dataoffset + fileheader.datasize > filesize))
-          ||
-          (fileheader.datasize && ((fileheader.filelistoffset <= fileheader.dataoffset && fileheader.dataoffset < fileheader.filelistoffset+fileheader.filelistsize) || (fileheader.dataoffset <= fileheader.filelistoffset && fileheader.filelistoffset < fileheader.dataoffset + fileheader.datasize))))
+      if (fileheader.filelistsize > filesize
+          || fileheader.filelistoffset > filesize - fileheader.filelistsize
+          || (fileheader.datasize &&
+              (fileheader.dataoffset < sizeof(fileheader)
+               || fileheader.datasize > filesize
+               || fileheader.dataoffset > filesize - fileheader.datasize
+               || (fileheader.filelistoffset < fileheader.dataoffset + fileheader.datasize
+                   && fileheader.dataoffset < fileheader.filelistoffset + fileheader.filelistsize))))
         break;
 
       // Check the size of the file list
@@ -1280,7 +1283,7 @@ Result Par1Repairer::ComputeRSmatrix(void)
 bool Par1Repairer::AllocateBuffers(size_t memorylimit)
 {
   // Would single pass processing use too much memory
-  if (blocksize * verifylist.size() > memorylimit)
+  if (!verifylist.empty() && blocksize > memorylimit / verifylist.size())
   {
     // Pick a size that is small enough
     chunksize = ~3 & (memorylimit / verifylist.size());
