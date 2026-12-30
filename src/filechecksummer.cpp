@@ -75,6 +75,9 @@ FileCheckSummer::~FileCheckSummer(void)
 // Start reading the file at the beginning, or at the given offset
 bool FileCheckSummer::Start(u64 startoffset)
 {
+  if (startoffset > filesize)
+    return false;
+
   // The file hashes can only be computed from the start of the file
   hashesvalid = (startoffset == 0);
 
