@@ -96,6 +96,7 @@ par2_add_unit_test(damageplan_test LINK_LIBPAR2)
 par2_add_unit_test(erasuresolutions_test LINK_LIBPAR2)
 par2_add_unit_test(regionrebuild_test LINK_LIBPAR2)
 par2_add_unit_test(packetreader_test LINK_LIBPAR2)
+par2_add_unit_test(par2spec_test LINK_LIBPAR2)
 
 if(NOT PAR2_BUILD_TOOL)
   return()
