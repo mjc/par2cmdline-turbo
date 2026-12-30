@@ -3639,6 +3639,68 @@ int testVolumesFlagLatch()
   return ok ? 0 : 1;
 }
 
+// Copying a complete file from outside basepath with Repair(false) does not
+// read it back, so GetFoundBlocks must return false.
+int testOutsideCopyReadback()
+{
+  const std::string inside = "libpar2_copy_readback_a";
+  const std::string outside = "libpar2_copy_readback_b";
+  const std::string datafile = inside + PATHSEP "file.data";
+  const std::string copy = outside + PATHSEP "copy.data";
+  const std::string par = inside + PATHSEP "file.par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {datafile, copy, par})
+      remove(f.c_str());
+    RemoveTestDirectory(inside);
+    RemoveTestDirectory(outside);
+  };
+  cleanup();
+
+  DiskFile dirs(0);
+  dirs.CreateParentDirectory(datafile);
+  dirs.CreateParentDirectory(copy);
+
+  const std::string data = TestData(8192, 41);
+  WriteTestFile(datafile, data);
+  Par2Creator creator(inside);
+  creator.SetSourceFiles({datafile});
+  creator.SetBlockSize(4096);
+  creator.SetRecoveryBlockCount(1);
+  bool ok = creator.Create(par) == eSuccess;
+  remove(datafile.c_str());
+  remove((inside + PATHSEP "file.vol0+1.par2").c_str());
+  WriteTestFile(copy, data);
+
+  for (bool verifyafter : {false, true})
+  {
+    if (!ok)
+      break;
+    remove(datafile.c_str());
+    Par2Verifier verifier(inside);
+    std::vector<bool> blocks;
+    ok = verifier.AddPar2File(par, false) == eSuccess
+         && verifier.Verify({copy}) == eRepairPossible
+         && verifier.Repair(verifyafter) == eSuccess
+         && DiskFile::FileExists(datafile);
+    if (!ok)
+    {
+      std::cerr << "verifyafter=" << verifyafter << " setup/repair failed" << std::endl;
+      break;
+    }
+
+    const bool got = verifier.GetFoundBlocks("file.data", &blocks);
+    if (got != verifyafter || (verifyafter && blocks != std::vector<bool>{true, true}))
+    {
+      std::cerr << "verifyafter=" << verifyafter << " GetFoundBlocks=" << got << std::endl;
+      ok = false;
+      break;
+    }
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3816,6 +3878,11 @@ int main() {
 
   if (testVolumesFlagLatch()) {
     std::cerr << "FAILED: testVolumesFlagLatch" << std::endl;
+    return 1;
+  }
+
+  if (testOutsideCopyReadback()) {
+    std::cerr << "FAILED: testOutsideCopyReadback" << std::endl;
     return 1;
   }
 
