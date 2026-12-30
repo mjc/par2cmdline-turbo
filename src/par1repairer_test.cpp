@@ -1,0 +1,389 @@
+//  This file is part of par2cmdline (a PAR 2.0 compatible file verification and
+//  repair tool). See http://parchive.sourceforge.net for details of PAR 2.0.
+//
+//  Copyright (c) 2026 Michael Nightingale
+//
+//  par2cmdline is free software; you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation; either version 2 of the License, or
+//  (at your option) any later version.
+//
+//  par2cmdline is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program; if not, write to the Free Software
+//  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+
+#include "libpar2internal.h"
+
+#include <par2/cli.h>
+#include <par2/libpar2.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <iostream>
+#include <new>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <direct.h>
+#include <process.h>
+#include "utf8.h"
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+using namespace par2;
+
+static_assert(sizeof(PAR1FILEHEADER) == 96, "PAR1FILEHEADER must be 96 bytes");
+static_assert(sizeof(PAR1FILEENTRY) == 56, "PAR1FILEENTRY fixed header must be 56 bytes");
+
+static const size_t kMemoryLimit = 16 * 1024 * 1024;
+static const u32 kFileVersion10 = 0x00010000;
+static const u32 kProgramVersionOther = 0x01000000;
+
+static void RemoveTree(const std::string &path)
+{
+#ifdef _WIN32
+  std::unique_ptr<std::list<std::string>> files = DiskFile::FindFiles(path, "*", false);
+  if (files)
+  {
+    for (const std::string &f : *files)
+    {
+      DiskFile df;
+      if (df.Open(f))
+      {
+        df.Close();
+        df.Delete();
+      }
+    }
+  }
+  std::wstring wpath;
+  if (utf8::Utf8ToWide(path, wpath))
+    _wrmdir(wpath.c_str());
+#else
+  DIR *dir = opendir(path.c_str());
+  if (!dir)
+    return;
+  while (struct dirent *entry = readdir(dir))
+  {
+    if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0)
+      continue;
+    std::string child = path + PATHSEP + entry->d_name;
+    struct stat st;
+    if (lstat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+      RemoveTree(child);
+    else
+      unlink(child.c_str());
+  }
+  closedir(dir);
+  rmdir(path.c_str());
+#endif
+}
+
+class TempDir
+{
+public:
+  explicit TempDir(const char *tag)
+  {
+#ifdef _WIN32
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "par1_test_%s_%d", tag, _getpid());
+    std::wstring wbuf;
+    if (utf8::Utf8ToWide(buf, wbuf) && _wmkdir(wbuf.c_str()) == 0)
+      path = buf;
+#else
+    std::string tmpl = std::string("/tmp/par1_test_") + tag + "_XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (mkdtemp(buf.data()) != 0)
+      path = buf.data();
+#endif
+  }
+
+  ~TempDir(void)
+  {
+    if (!path.empty())
+      RemoveTree(path);
+  }
+
+  TempDir(const TempDir &) = delete;
+  TempDir &operator=(const TempDir &) = delete;
+
+  bool Valid(void) const { return !path.empty(); }
+  const std::string &Path(void) const { return path; }
+  std::string Join(const std::string &name) const { return path + PATHSEP + name; }
+
+private:
+  std::string path;
+};
+
+static MD5Hash Md5(const void *data, size_t size)
+{
+  MD5Context ctx;
+  if (size > 0)
+    ctx.Update(data, size);
+  MD5Hash hash;
+  ctx.Final(hash);
+  return hash;
+}
+
+static MD5Hash Md5(const std::vector<u8> &data)
+{
+  return Md5(data.empty() ? 0 : data.data(), data.size());
+}
+
+static MD5Hash FillHash(u8 value)
+{
+  MD5Hash h;
+  std::memset(h.hash, value, sizeof(h.hash));
+  return h;
+}
+
+static bool Write(const std::string &filename, const void *data, size_t size)
+{
+  DiskFile df;
+  if (!df.Create(filename, size))
+    return false;
+  if (size > 0 && !df.Write(0, data, size))
+  {
+    df.Close();
+    return false;
+  }
+  return df.Close();
+}
+
+static bool Write(const std::string &filename, const std::vector<u8> &data)
+{
+  return Write(filename, data.empty() ? 0 : data.data(), data.size());
+}
+
+static std::vector<u16> Utf16(const std::string &s)
+{
+  std::vector<u16> out;
+  out.reserve(s.size());
+  for (char c : s)
+    out.push_back(static_cast<u16>(static_cast<unsigned char>(c)));
+  return out;
+}
+
+static void AppendEntry(std::vector<u8> &filelist,
+                        u64 status,
+                        u64 filesize,
+                        const MD5Hash &hashfull,
+                        const MD5Hash &hash16k,
+                        const std::vector<u16> &name,
+                        u64 entrysize_override = 0)
+{
+  size_t minsize = sizeof(PAR1FILEENTRY) + name.size() * sizeof(u16);
+  u64 entrysize = entrysize_override ? entrysize_override : minsize;
+  size_t allocsize = static_cast<size_t>(entrysize);
+  if (allocsize < minsize)
+    allocsize = minsize;
+
+  size_t offset = filelist.size();
+  filelist.resize(offset + allocsize, 0);
+
+  PAR1FILEENTRY entry;
+  entry.entrysize = entrysize;
+  entry.status = status;
+  entry.filesize = filesize;
+  entry.hashfull = hashfull;
+  entry.hash16k = hash16k;
+  std::memcpy(filelist.data() + offset, &entry, sizeof(entry));
+
+  for (size_t i = 0; i < name.size(); ++i)
+  {
+    leu16 codeunit;
+    codeunit = name[i];
+    std::memcpy(filelist.data() + offset + sizeof(PAR1FILEENTRY) + i * sizeof(u16),
+                &codeunit,
+                sizeof(codeunit));
+  }
+}
+
+static std::vector<u8> BuildPar1(u32 programversion,
+                                 u64 volumenumber,
+                                 u64 numberoffiles,
+                                 const std::vector<u8> &filelist,
+                                 u64 dataoffset,
+                                 u64 datasize,
+                                 const std::vector<u8> &data)
+{
+  std::vector<u8> buf(sizeof(PAR1FILEHEADER) + filelist.size() + data.size(), 0);
+
+  PAR1FILEHEADER header;
+  std::memset(&header, 0, sizeof(header));
+  header.magic = par1_magic;
+  header.fileversion = kFileVersion10;
+  header.programversion = programversion;
+  header.sethash = Md5(filelist);
+  header.volumenumber = volumenumber;
+  header.numberoffiles = numberoffiles;
+  header.filelistoffset = sizeof(PAR1FILEHEADER);
+  header.filelistsize = filelist.size();
+  header.dataoffset = dataoffset;
+  header.datasize = datasize;
+
+  std::memcpy(buf.data(), &header, sizeof(header));
+  if (!filelist.empty())
+    std::memcpy(buf.data() + sizeof(PAR1FILEHEADER), filelist.data(), filelist.size());
+  if (!data.empty())
+    std::memcpy(buf.data() + sizeof(PAR1FILEHEADER) + filelist.size(), data.data(), data.size());
+
+  MD5Hash control = Md5(buf.data() + offsetof(PAR1FILEHEADER, sethash),
+                        buf.size() - offsetof(PAR1FILEHEADER, sethash));
+  std::memcpy(buf.data() + offsetof(PAR1FILEHEADER, controlhash), &control, sizeof(control));
+  return buf;
+}
+
+static Result RunPar1(const std::string &parpath,
+                      const std::vector<std::string> &extrafiles,
+                      bool dorepair)
+{
+  std::ostringstream sout;
+  std::ostringstream serr;
+  Backends backends;
+  return par1repair(sout, serr, nlSilent, kMemoryLimit, 1, parpath, extrafiles, dorepair, false, 0, backends);
+}
+
+class Par1Accessor : public Par1Repairer
+{
+public:
+  Par1Accessor(std::ostream &sout, std::ostream &serr, const Backends &backends)
+    : Par1Repairer(sout, serr, nlSilent, 0, backends)
+  {
+  }
+
+  bool TestAllocateBuffersWrap(void)
+  {
+    ErrorLog log;
+    u8 raw[sizeof(PAR1FILEENTRY) + 2];
+    std::vector<u8> entry;
+    AppendEntry(entry, INPARITYVOLUME, 16, FillHash(1), FillHash(1), Utf16("a"));
+    std::memcpy(raw, entry.data(), sizeof(raw));
+    Par1RepairerSourceFile sf1(&log, reinterpret_cast<PAR1FILEENTRY *>(raw), "");
+    Par1RepairerSourceFile sf2(&log, reinterpret_cast<PAR1FILEENTRY *>(raw), "");
+    blocksize = (1ULL << 63) + 16;
+    verifylist.push_back(&sf1);
+    verifylist.push_back(&sf2);
+    try
+    {
+      bool ok = AllocateBuffers(4096);
+      return ok && chunksize == 2048;
+    }
+    catch (const std::bad_alloc &)
+    {
+      return false;
+    }
+  }
+};
+
+// Pair 1: 64-bit wrap in dataoffset + datasize and blocksize * verifylist.size().
+static bool test_offset_and_alloc_wrap(void)
+{
+  TempDir dir("wrap");
+  if (!dir.Valid())
+    return false;
+
+  const u64 kHuge = 0x8000000000000000ULL;
+  std::vector<u8> filelist;
+  AppendEntry(filelist, INPARITYVOLUME, 16, FillHash(0x11), FillHash(0x11), Utf16("a"));
+  AppendEntry(filelist, INPARITYVOLUME, 16, FillHash(0x22), FillHash(0x22), Utf16("b"));
+  AppendEntry(filelist, 0, kHuge, FillHash(0x33), FillHash(0x33), Utf16("c"));
+
+  const u64 expected_size = sizeof(PAR1FILEHEADER) + filelist.size();
+  const u64 wrapped_offset = kHuge + expected_size;
+  std::string par_path = dir.Join("set.par");
+  std::string p01_path = dir.Join("set.p01");
+  std::string p02_path = dir.Join("set.p02");
+  if (!Write(par_path, BuildPar1(kProgramVersionOther, 0, 3, filelist, 0, 0, {})) ||
+      !Write(p01_path, BuildPar1(kProgramVersionOther, 1, 3, filelist, wrapped_offset, kHuge, {})) ||
+      !Write(p02_path, BuildPar1(kProgramVersionOther, 2, 3, filelist, wrapped_offset, kHuge, {})))
+    return false;
+
+  bool ok = true;
+  Result verify_result = RunPar1(par_path, {}, false);
+  if (verify_result != eRepairNotPossible)
+  {
+    std::cout << "  verify returned " << verify_result
+              << " (expected " << eRepairNotPossible << ")" << std::endl;
+    ok = false;
+  }
+
+  try
+  {
+    Result repair_result = RunPar1(par_path, {}, true);
+    if (repair_result != eRepairNotPossible)
+    {
+      std::cout << "  repair returned " << repair_result
+                << " (expected " << eRepairNotPossible << ")" << std::endl;
+      ok = false;
+    }
+  }
+  catch (const std::bad_alloc &)
+  {
+    std::cout << "  repair threw std::bad_alloc" << std::endl;
+    ok = false;
+  }
+
+  std::ostringstream sout;
+  std::ostringstream serr;
+  Backends backends;
+  Par1Accessor accessor(sout, serr, backends);
+  if (!accessor.TestAllocateBuffersWrap())
+  {
+    std::cout << "  AllocateBuffers wrapped blocksize * verifylist.size()" << std::endl;
+    ok = false;
+  }
+
+  return ok;
+}
+
+int main(void)
+{
+  struct TestCase
+  {
+    const char *name;
+    bool (*fn)(void);
+  };
+
+  const TestCase tests[] = {
+    {"test_offset_and_alloc_wrap", test_offset_and_alloc_wrap},
+  };
+
+  int failed = 0;
+  int total = static_cast<int>(sizeof(tests) / sizeof(tests[0]));
+
+  for (int i = 0; i < total; ++i)
+  {
+    bool passed = false;
+    try
+    {
+      passed = tests[i].fn();
+    }
+    catch (const std::exception &ex)
+    {
+      std::cout << "  unhandled exception: " << ex.what() << std::endl;
+    }
+    std::cout << (passed ? "PASS: " : "FAIL: ") << tests[i].name << std::endl;
+    if (!passed)
+      ++failed;
+  }
+
+  std::cout << "Summary: " << (total - failed) << "/" << total << " passed, "
+            << failed << " failed." << std::endl;
+  return failed == 0 ? 0 : 1;
+}
