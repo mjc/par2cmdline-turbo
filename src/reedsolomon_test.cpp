@@ -699,6 +699,31 @@ int test10() {
 #endif
 }
 
+template<typename gtype>
+int check_setinput_rejects(u32 count) {
+  ReedSolomon<gtype> by_count;
+  if (by_count.SetInput(count) || (by_count.SetOutput(false, 1) && by_count.Compute(0)))
+    return 1;
+
+  ReedSolomon<gtype> by_vec;
+  if (by_vec.SetInput(std::vector<bool>(count, true)) || (by_vec.SetOutput(false, 1) && by_vec.Compute(0)))
+    return 1;
+
+  return 0;
+}
+
+// Galois8 has 255 nonzero bases and Galois16 has 32768 coprime log bases.
+int test11() {
+  ReedSolomon<Galois8> ok8;
+  ReedSolomon<Galois16> ok16;
+  if (!ok8.SetInput(Galois8::Limit) || !ok16.SetInput(MAX_SOURCE_BLOCKS))
+    return 1;
+
+  return check_setinput_rejects<Galois8>(Galois8::Limit + 1)
+      || check_setinput_rejects<Galois8>(Galois8::Limit + 2)
+      || check_setinput_rejects<Galois16>(MAX_SOURCE_BLOCKS + 1);
+}
+
 int main() {
   if (test1<Galois8,u8>()) {
     std::cerr << "FAILED: test1(8)" << std::endl;
@@ -765,6 +790,11 @@ int main() {
 
   if (test10()) {
     std::cerr << "FAILED: test10" << std::endl;
+    return 1;
+  }
+
+  if (test11()) {
+    std::cerr << "FAILED: test11" << std::endl;
     return 1;
   }
 
