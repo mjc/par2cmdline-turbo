@@ -66,6 +66,11 @@ par2_add_unit_test(crc_test SOURCES ${PROJECT_SOURCE_DIR}/src/crc.cpp)
 par2_add_unit_test(md5_test SOURCES ${PROJECT_SOURCE_DIR}/src/md5.cpp)
 par2_add_unit_test(galois_test SOURCES ${PROJECT_SOURCE_DIR}/src/galois.cpp)
 par2_add_unit_test(reedsolomon_test SOURCES ${PROJECT_SOURCE_DIR}/src/reedsolomon.cpp)
+par2_add_unit_test(gf16_reference_test SOURCES
+  ${PROJECT_SOURCE_DIR}/src/galois.cpp
+  ${PROJECT_SOURCE_DIR}/src/reedsolomon.cpp)
+target_include_directories(gf16_reference_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
 par2_add_unit_test(utf8_test SOURCES
   ${PROJECT_SOURCE_DIR}/src/utf8.cpp
   ${PROJECT_SOURCE_DIR}/src/wargs.cpp)

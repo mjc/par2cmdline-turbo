@@ -38,4 +38,6 @@ jobs:
         cmake --build build-cmake
 
     - name: Run Tests
+      env:
+        PAR2_GF16_SWEEP: reduced
       run: ctest --test-dir build-cmake --output-on-failure
