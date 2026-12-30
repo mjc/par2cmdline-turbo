@@ -302,6 +302,36 @@ static bool IsAscii(const std::string &name)
   return std::none_of(name.begin(), name.end(), [](char ch) { return (unsigned char)ch >= 0x80; });
 }
 
+#ifndef _WIN32
+static int HexValue(char ch)
+{
+  if (ch >= '0' && ch <= '9')
+    return ch - '0';
+  if (ch >= 'A' && ch <= 'F')
+    return ch - 'A' + 10;
+  return -1;
+}
+
+// FilenameToUtf8 percent-encodes undefined Windows-1252 bytes using uppercase
+// hex, so an ASCII name carrying one can match a non-UTF-8 name on disk.
+static bool HasEncodedUndefinedWindows1252(const std::string &name)
+{
+  for (size_t i = 0; i + 2 < name.size(); ++i)
+  {
+    if (name[i] != '%')
+      continue;
+    const int high = HexValue(name[i + 1]);
+    const int low = HexValue(name[i + 2]);
+    if (high < 0 || low < 0)
+      continue;
+    const unsigned int byte = (unsigned int)((high << 4) | low);
+    if (byte >= 0x80 && byte < 0xA0 && windows1252[byte - 0x80] == 0)
+      return true;
+  }
+  return false;
+}
+#endif
+
 const std::map<std::string, std::string>& FilenameMatcher::Read(const std::string &path, const bool directories)
 {
   std::map<std::string, std::map<std::string, std::string> > &listings = directories ? directorylistings : filelistings;
@@ -330,8 +360,13 @@ const std::map<std::string, std::string>& FilenameMatcher::Read(const std::strin
 
 std::string FilenameMatcher::Find(const std::string &path, const std::string &name, const bool directory)
 {
+#ifdef _WIN32
   if (IsAscii(name))
     return std::string();
+#else
+  if (IsAscii(name) && !HasEncodedUndefinedWindows1252(name))
+    return std::string();
+#endif
 
   const std::map<std::string, std::string> &spellings = Read(path, directory);
 
@@ -354,7 +389,7 @@ std::string FilenameMatcher::ResolveDirectory(const std::string &path)
   std::string parent;
   std::string name;
   DiskFile::SplitFilename(trimmed, parent, name);
-  if (parent.size() >= trimmed.size() || name.empty())
+  if (parent == trimmed || name.empty() || (parent == "." PATHSEP && trimmed == "."))
     return std::string();
 
   const std::string directory = ResolveDirectory(parent);
