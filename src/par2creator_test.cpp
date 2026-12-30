@@ -22,22 +22,9 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
-#include <sstream>
-#include <string>
-#include <vector>
 
-#ifdef _WIN32
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
-#include <thread>
-#include <windows.h>
-#else
+#ifndef _WIN32
 #include <csignal>
-#include <cstdio>
-#include <cstdlib>
-#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -370,317 +357,100 @@ int test3() {
   return failed;
 }
 
-// Run a callback in an isolated child process with a timeout on POSIX, or a
-// detached thread on Windows, so hangs, asserts, and signals fail fast.
-static bool RunIsolated(const std::function<bool(std::string &)> &fn,
-                        unsigned int timeout_seconds,
-                        std::string &detail)
-{
-#ifndef _WIN32
+// Remove files in the test's working directory matching prefix on scope exit,
+// even when a forked child exits via signal.
+struct ScopedPrefix {
+  std::string prefix;
+  explicit ScopedPrefix(const std::string &p) : prefix(p) {}
+  ~ScopedPrefix() {
+    auto files = DiskFile::FindFiles(".", prefix + "*", false);
+    if (files) {
+      for (const std::string &f : *files)
+        remove(f.c_str());
+    }
+  }
+};
+
+// Run fn in a forked child with an alarm on POSIX so hangs, asserts, and
+// signals fail fast. shortcut: runs in-process on Windows; add a watchdog
+// thread if Windows CI ever needs hang/crash isolation for these cases.
+static bool RunIsolated(const std::function<bool()> &fn, unsigned int timeout_seconds, const char *name) {
+#ifdef _WIN32
+  (void)timeout_seconds;
+  (void)name;
+  return fn();
+#else
   std::cout.flush();
   std::cerr.flush();
 
-  int pipefd[2] = {-1, -1};
-  if (::pipe(pipefd) != 0)
-  {
-    detail = "pipe() failed";
-    return false;
-  }
-
   const pid_t pid = ::fork();
-  if (pid < 0)
-  {
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
-    detail = "fork() failed";
+  if (pid < 0) {
+    std::cerr << name << ": fork() failed" << std::endl;
     return false;
   }
-
-  if (pid == 0)
-  {
-    ::close(pipefd[0]);
+  if (pid == 0) {
     if (timeout_seconds > 0)
       ::alarm(timeout_seconds);
-
-    std::string child_detail;
-    const bool ok = fn(child_detail);
-    const std::string payload = ok ? "OK" : ("FAIL:" + child_detail);
-    size_t off = 0;
-    while (off < payload.size())
-    {
-      const ssize_t n = ::write(pipefd[1], payload.data() + off, payload.size() - off);
-      if (n <= 0)
-        break;
-      off += (size_t)n;
-    }
-    ::close(pipefd[1]);
+    const bool ok = fn();
+    std::cerr.flush();
     ::_exit(ok ? 0 : 1);
   }
 
-  ::close(pipefd[1]);
-  std::string payload;
-  char buf[256];
-  for (;;)
-  {
-    const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
-    if (n <= 0)
-      break;
-    payload.append(buf, (size_t)n);
-    if (payload.size() > 4096)
-      break;
-  }
-  ::close(pipefd[0]);
-
   int status = 0;
-  if (::waitpid(pid, &status, 0) != pid)
-  {
-    detail = "waitpid() failed";
+  if (::waitpid(pid, &status, 0) != pid) {
+    std::cerr << name << ": waitpid() failed" << std::endl;
     return false;
   }
-
-  if (WIFSIGNALED(status))
-  {
-    const int sig = WTERMSIG(status);
-    std::ostringstream oss;
-    if (sig == SIGALRM)
-      oss << "timed out after " << timeout_seconds << "s (SIGALRM)";
-    else if (sig == SIGFPE)
-      oss << "terminated by signal " << sig << " (SIGFPE)";
-    else
-      oss << "terminated by signal " << sig;
-    detail = oss.str();
+  if (WIFSIGNALED(status)) {
+    std::cerr << name << ": terminated by signal " << WTERMSIG(status) << std::endl;
     return false;
   }
-
-  if (WIFEXITED(status))
-  {
-    const int code = WEXITSTATUS(status);
-    if (code == 0 && payload == "OK")
-      return true;
-    if (payload.compare(0, 5, "FAIL:") == 0)
-      detail = payload.substr(5);
-    else
-      detail = "child exited with status " + std::to_string(code);
-    return false;
-  }
-
-  detail = "child stopped abnormally";
-  return false;
-#else
-  struct SharedState
-  {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool done = false;
-    bool ok = false;
-    std::string detail;
-  };
-
-  std::shared_ptr<SharedState> state(new SharedState);
-  std::thread worker([state, fn]() {
-    std::string local_detail;
-    const bool ok = fn(local_detail);
-    {
-      std::lock_guard<std::mutex> lock(state->mu);
-      state->ok = ok;
-      state->detail = local_detail;
-      state->done = true;
-    }
-    state->cv.notify_all();
-  });
-
-  if (timeout_seconds == 0)
-  {
-    worker.join();
-    detail = state->detail;
-    return state->ok;
-  }
-
-  bool finished = false;
-  {
-    std::unique_lock<std::mutex> lock(state->mu);
-    finished = state->cv.wait_for(
-      lock,
-      std::chrono::seconds(timeout_seconds),
-      [state]() { return state->done; });
-    if (finished)
-      detail = state->detail;
-  }
-
-  if (!finished)
-  {
-    worker.detach();
-    detail = "timed out after " + std::to_string(timeout_seconds) + "s";
-    return false;
-  }
-
-  worker.join();
-  return state->ok;
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
 }
-
-// Temporary directory that removes its files when destroyed.
-class TempDir
-{
-public:
-  TempDir() : owns_(false) {}
-  ~TempDir() { Cleanup(); }
-
-  bool Create(std::string &error)
-  {
-#ifdef _WIN32
-    char tempbase[MAX_PATH];
-    const DWORD len = ::GetTempPathA(MAX_PATH, tempbase);
-    if (len == 0 || len >= MAX_PATH)
-    {
-      error = "GetTempPathA failed";
-      return false;
-    }
-    static std::atomic<unsigned int> counter(0);
-    for (int attempt = 0; attempt < 32; ++attempt)
-    {
-      std::ostringstream oss;
-      oss << tempbase << "par2creator_test_" << ::GetCurrentProcessId() << "_" << counter++;
-      const std::string candidate = oss.str();
-      if (::CreateDirectoryA(candidate.c_str(), NULL))
-      {
-        path_ = candidate;
-        owns_ = true;
-        return true;
-      }
-    }
-    error = "CreateDirectoryA failed";
-    return false;
-#else
-    const char *envtmp = std::getenv("TMPDIR");
-    std::string base = (envtmp && envtmp[0] != '\0') ? envtmp : "/tmp";
-    if (!base.empty() && base.back() == '/')
-      base.pop_back();
-    std::string tmpl = base + "/par2creator_test_XXXXXX";
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    char *created = ::mkdtemp(buf.data());
-    if (!created)
-    {
-      error = "mkdtemp failed";
-      return false;
-    }
-    path_ = created;
-    owns_ = true;
-    return true;
-#endif
-  }
-
-  const std::string &Path() const { return path_; }
-
-  std::string Join(const std::string &name) const
-  {
-    if (path_.empty())
-      return name;
-    const char last = path_.back();
-    if (last == '/' || last == '\\')
-      return path_ + name;
-    return path_ + PATHSEP + name;
-  }
-
-  std::string BasePathWithSep() const
-  {
-    if (path_.empty())
-      return "";
-    const char last = path_.back();
-    if (last == '/' || last == '\\')
-      return path_;
-    return path_ + PATHSEP;
-  }
-
-  void Disown() { owns_ = false; }
-
-  void Cleanup()
-  {
-    if (!owns_ || path_.empty())
-      return;
-    std::unique_ptr<std::list<std::string> > files = DiskFile::FindFiles(path_, "*", false);
-    if (files)
-    {
-      for (const std::string &f : *files)
-        std::remove(f.c_str());
-    }
-#ifdef _WIN32
-    ::RemoveDirectoryA(path_.c_str());
-#else
-    ::rmdir(path_.c_str());
-#endif
-    owns_ = false;
-    path_.clear();
-  }
-
-private:
-  TempDir(const TempDir &) = delete;
-  TempDir &operator=(const TempDir &) = delete;
-
-  std::string path_;
-  bool owns_;
-};
 
 // AllocateRecoveryBlocks with scVariable and recoveryfilecount >= 32 must be
 // rejected instead of shifting by 32 and hanging.
 int testScVariable32() {
-  std::string detail;
-  const bool ok = RunIsolated([](std::string &out_detail) -> bool {
+  return RunIsolated([]() {
     std::string err;
     u64 size = 0;
-    if (ComputeRecoveryFilesSize(&err, &size, scVariable, 32, 32, 4096, 4096, 100))
-    {
-      out_detail = "ComputeRecoveryFilesSize returned true instead of false";
+    if (ComputeRecoveryFilesSize(&err, &size, scVariable, 32, 32, 4096, 4096, 100)) {
+      std::cerr << "testScVariable32: ComputeRecoveryFilesSize returned true" << std::endl;
       return false;
     }
     return true;
-  }, 2, detail);
-
-  if (!ok)
-  {
-    std::cerr << "testScVariable32: " << detail << std::endl;
-    return 1;
-  }
-  return 0;
+  }, 2, "testScVariable32") ? 0 : 1;
 }
 
 // Par2Creator with scVariable, recoveryblockcount=5 and recoveryfilecount=5
-// must not fail with eFileIOError from duplicate set.vol5+0.par2 filenames.
+// must not fail with eFileIOError from duplicate vol5+0.par2 filenames.
 int testScVariableDuplicateVol() {
-  TempDir dir;
-  std::string err;
-  if (!dir.Create(err))
-  {
-    std::cerr << "testScVariableDuplicateVol: " << err << std::endl;
-    return 1;
-  }
+  const std::string prefix = "par2creator_test_scvar";
+  ScopedPrefix cleanup(prefix);
+  const std::string datafile = prefix + ".data";
+  const std::string parfile = prefix + ".par2";
+  WriteTestFile(datafile, 2048);
 
-  const std::string src_path = dir.Join("data.bin");
-  WriteTestFile(src_path, 2048);
-  const std::string par_path = dir.Join("set.par2");
-
-  Par2Creator creator(dir.Path());
-  creator.SetSourceFiles({src_path});
+  Par2Creator creator("");
+  creator.SetSourceFiles({datafile});
   creator.SetBlockSize(512);
   creator.SetRecoveryBlockCount(5);
   creator.SetRecoveryFileScheme(scVariable, 5);
   creator.SetThreadCounts(1, 1);
 
-  const Result res = creator.Create(par_path);
+  const Result res = creator.Create(parfile);
   if (res == eInvalidCommandLineArguments)
     return 0;
 
-  if (res == eSuccess)
-  {
-    Par2Verifier verifier(dir.Path());
+  if (res == eSuccess) {
+    Par2Verifier verifier("");
     verifier.SetThreadCounts(1, 1);
-    const Result add_res = verifier.AddPar2File(par_path, true);
     Par2SetInfo info;
-    if (add_res == eSuccess && verifier.GetSetInfo(&info) && info.recoveryblockcount == 5)
+    if (verifier.AddPar2File(parfile, true) == eSuccess &&
+        verifier.GetSetInfo(&info) && info.recoveryblockcount == 5)
       return 0;
-    std::cerr << "testScVariableDuplicateVol: invalid set after create, add=" << add_res
-              << " recoveryblockcount=" << info.recoveryblockcount << std::endl;
+    std::cerr << "testScVariableDuplicateVol: created invalid set" << std::endl;
     return 1;
   }
 
@@ -695,180 +465,94 @@ int testScVariableDuplicateVol() {
 // Par2SetCreator::CalculateProcessBlockSize must reject memory limits too small
 // for a 4-byte chunk instead of setting chunksize = 0 and hanging forever.
 int testZeroChunkSizeHang() {
-  TempDir dir;
-  std::string err;
-  if (!dir.Create(err))
-  {
-    std::cerr << "testZeroChunkSizeHang: " << err << std::endl;
-    return 1;
-  }
+  const std::string prefix = "par2creator_test_zerochunk";
+  ScopedPrefix cleanup(prefix);
+  const std::string datafile = prefix + ".data";
+  WriteTestFile(datafile, 4096);
 
-  const std::string src = dir.Join("input.bin");
-  WriteTestFile(src, 4096);
-  const std::string basepath = dir.BasePathWithSep();
-  const std::string parname = dir.Join("out");
-
-  std::string detail;
-  const bool ok = RunIsolated([&dir, &basepath, &parname, &src](std::string &out_detail) -> bool {
-    dir.Disown();
+  return RunIsolated([&]() {
     Par2SetCreator creator;
-    const Result res = creator.Process(0, basepath, 1, 1, parname, {src}, 4096, 0, scUniform, 1, 4);
-    if (res == eSuccess)
-    {
-      out_detail = "Process returned eSuccess with memorylimit=0 and recoveryblockcount=4";
+    if (creator.Process(0, "", 1, 1, prefix, {datafile}, 4096, 0, scUniform, 1, 4) == eSuccess) {
+      std::cerr << "testZeroChunkSizeHang: Process returned eSuccess with memorylimit=0" << std::endl;
       return false;
     }
     return true;
-  }, 2, detail);
-
-  if (!ok)
-  {
-    std::cerr << "testZeroChunkSizeHang: " << detail << std::endl;
-    return 1;
-  }
-  return 0;
+  }, 2, "testZeroChunkSizeHang") ? 0 : 1;
 }
 
 // Huge blocksize (~(u64)3) on a 5-byte file must not wrap u64 ceiling
 // division to 0 and trigger SIGFPE in ComputeRecoveryFileCount(scLimited).
 int testBlockSizeOverflowSigfpe() {
-  TempDir dir;
-  std::string err;
-  if (!dir.Create(err))
-  {
-    std::cerr << "testBlockSizeOverflowSigfpe: " << err << std::endl;
-    return 1;
-  }
+  const std::string prefix = "par2creator_test_overflow";
+  ScopedPrefix cleanup(prefix);
+  const std::string datafile = prefix + ".data";
+  WriteTestFile(datafile, 5);
 
-  const std::string src_path = dir.Join("five.bin");
-  WriteTestFile(src_path, 5);
-  const std::string out_path = dir.Join("overflow.par2");
-
-  std::string detail;
-  const bool ok = RunIsolated([&dir, &src_path, &out_path](std::string &out_detail) -> bool {
-    dir.Disown();
-    Par2Creator creator(dir.Path());
-    creator.SetSourceFiles({src_path});
-    creator.SetBlockSize(~static_cast<u64>(3));
+  return RunIsolated([&]() {
+    Par2Creator creator("");
+    creator.SetSourceFiles({datafile});
+    creator.SetBlockSize(~(u64)3);
     creator.SetRecoveryBlockCount(1);
     creator.SetRecoveryFileScheme(scLimited);
-    const Result rc = creator.Create(out_path);
-    if (rc != eInvalidCommandLineArguments)
-    {
-      out_detail = "expected eInvalidCommandLineArguments, got " + std::to_string((int)rc);
+    const Result rc = creator.Create(prefix + ".par2");
+    if (rc != eInvalidCommandLineArguments) {
+      std::cerr << "testBlockSizeOverflowSigfpe: expected eInvalidCommandLineArguments, got " << rc << std::endl;
       return false;
     }
     return true;
-  }, 5, detail);
-
-  if (!ok)
-  {
-    std::cerr << "testBlockSizeOverflowSigfpe: " << detail << std::endl;
-    return 1;
-  }
-  return 0;
-}
-
-static void WriteFirstByteFile(const std::string &path, size_t size, u8 first_byte) {
-  std::vector<u8> data(size, 0);
-  if (size > 0)
-    data[0] = first_byte;
-  std::ofstream file(path, std::ofstream::out | std::ofstream::binary);
-  if (!data.empty())
-    file.write(reinterpret_cast<const char *>(data.data()), (std::streamsize)data.size());
+  }, 5, "testBlockSizeOverflowSigfpe") ? 0 : 1;
 }
 
 // Zero-byte source files must not trigger assert/heap-buffer-overflow in
 // Par2CreatorSourceFile::Open or corrupt sibling hashes in ProcessData.
 int testZeroByteSourceFiles() {
-  TempDir dir;
-  std::string err;
-  if (!dir.Create(err))
-  {
-    std::cerr << "testZeroByteSourceFiles: " << err << std::endl;
-    return 1;
-  }
-
-  const std::string empty_file = dir.Join("aaa_empty");
-  const std::string nonempty_a = dir.Join("zzz_nonempty");
-  const std::string nonempty_b = dir.Join("non2");
+  const std::string prefix = "par2creator_test_empty";
+  ScopedPrefix cleanup(prefix);
+  const std::string emptyfile = prefix + ".aaa_empty";
+  const std::string nonempty_a = prefix + ".zzz_nonempty";
+  const std::string nonempty_b = prefix + ".non2";
 
   // First bytes 30 and 130 (zero-padded to 4096) place aaa_empty first in
   // FileId sort order so deferhashcomputation in ProcessData visits the
   // zero-block file before a non-empty block.
-  WriteFirstByteFile(empty_file, 0, 0);
-  WriteFirstByteFile(nonempty_a, 4096, 30);
-  WriteFirstByteFile(nonempty_b, 4096, 130);
+  WriteTestFile(emptyfile, 0);
+  for (const auto &entry : {std::make_pair(nonempty_a, (u8)30), std::make_pair(nonempty_b, (u8)130)}) {
+    std::vector<u8> data(4096, 0);
+    data[0] = entry.second;
+    std::ofstream file(entry.first, std::ofstream::out | std::ofstream::binary);
+    file.write(reinterpret_cast<const char *>(data.data()), (std::streamsize)data.size());
+  }
 
-  std::string detail_open;
-  const bool open_ok = RunIsolated([&dir, &empty_file](std::string &out_detail) -> bool {
-    dir.Disown();
+  const bool open_ok = RunIsolated([&]() {
     ProgressMeter<u64> progress(0, phHashing, 0);
     Par2CreatorSourceFile sf;
-    if (!sf.Open(empty_file, 4096, false, false, "", progress, Backends()))
-    {
-      out_detail = "Par2CreatorSourceFile::Open returned false for 0-byte file";
-      return false;
-    }
-    if (sf.BlockCount() != 0)
-    {
-      out_detail = "expected BlockCount()==0, got " + std::to_string(sf.BlockCount());
+    if (!sf.Open(emptyfile, 4096, false, false, "", progress, Backends()) || sf.BlockCount() != 0) {
+      std::cerr << "testZeroByteSourceFiles: Open failed or BlockCount != 0" << std::endl;
       return false;
     }
     sf.Close();
     return true;
-  }, 2, detail_open);
+  }, 2, "testZeroByteSourceFiles(Open)");
 
-  const std::string basepath = dir.BasePathWithSep();
-  const std::string parname = dir.Join("zeroset");
-  std::string detail_process;
-  const bool process_ok = RunIsolated([&dir, &basepath, &parname, &empty_file, &nonempty_a, &nonempty_b](std::string &out_detail) -> bool {
-    dir.Disown();
+  const bool process_ok = RunIsolated([&]() {
     Par2SetCreator creator;
     const Result res = creator.Process(
-      smallestlimit,
-      basepath,
-      1,
-      1,
-      parname,
-      {empty_file, nonempty_a, nonempty_b},
-      4096,
-      0,
-      scUniform,
-      1,
-      2);
-    if (res != eSuccess)
-    {
-      out_detail = "Par2SetCreator::Process returned " + std::to_string((int)res);
+      smallestlimit, "", 1, 1, prefix, {emptyfile, nonempty_a, nonempty_b}, 4096, 0, scUniform, 1, 2);
+    if (res != eSuccess) {
+      std::cerr << "testZeroByteSourceFiles: Process returned " << res << std::endl;
       return false;
     }
 
-    Par2Verifier verifier(basepath);
+    Par2Verifier verifier("");
     verifier.SetThreadCounts(1, 1);
-    const Result add_res = verifier.AddPar2File(parname + ".par2", true);
-    if (add_res != eSuccess)
-    {
-      out_detail = "AddPar2File returned " + std::to_string((int)add_res);
-      return false;
-    }
-    const Result ver_res = verifier.Verify();
-    if (ver_res != eSuccess)
-    {
-      out_detail = "Verify returned " + std::to_string((int)ver_res);
+    if (verifier.AddPar2File(prefix + ".par2", true) != eSuccess || verifier.Verify() != eSuccess) {
+      std::cerr << "testZeroByteSourceFiles: Verify failed" << std::endl;
       return false;
     }
     return true;
-  }, 2, detail_process);
+  }, 2, "testZeroByteSourceFiles(Process)");
 
-  if (!open_ok || !process_ok)
-  {
-    if (!open_ok)
-      std::cerr << "testZeroByteSourceFiles (Open): " << detail_open << std::endl;
-    if (!process_ok)
-      std::cerr << "testZeroByteSourceFiles (Process): " << detail_process << std::endl;
-    return 1;
-  }
-  return 0;
+  return (open_ok && process_ok) ? 0 : 1;
 }
 
 int main() {
