@@ -1133,6 +1133,40 @@ int test11() {
   return 0;
 }
 
+// Basepath prefix checks must respect directory separator boundaries.
+int test12() {
+  const std::string root = DiskFile::GetCanonicalPathname("test12_root") + fs;
+  const std::string base = root + "t_foo";
+  const std::string sibling = root + "t_foobar" + fs + "secret.bin";
+  const std::string inside = base + fs + "secret.bin";
+
+  std::string checked = sibling;
+  if (DiskFile::IsUnderBasePath(base, checked) || checked != sibling) {
+    std::cout << "IsUnderBasePath matched sibling prefix without separator" << std::endl;
+    return 1;
+  }
+  checked = inside;
+  if (!DiskFile::IsUnderBasePath(base, checked) || checked != inside) {
+    std::cout << "IsUnderBasePath rejected file under basepath without trailing separator" << std::endl;
+    return 1;
+  }
+  checked = base;
+  if (DiskFile::IsUnderBasePath(base, checked)) {
+    std::cout << "IsUnderBasePath matched basepath itself without trailing separator" << std::endl;
+    return 1;
+  }
+  if (!DiskFile::HasLinkedDirectory(base, sibling)) {
+    std::cout << "HasLinkedDirectory returned false for sibling prefix without separator" << std::endl;
+    return 1;
+  }
+  if (DiskFile::HasLinkedDirectory(base, inside)) {
+    std::cout << "HasLinkedDirectory returned true for direct child under basepath" << std::endl;
+    return 1;
+  }
+
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -1176,6 +1210,10 @@ int main() {
   }
   if (test11()) {
     std::cerr << "FAILED: test11" << std::endl;
+    return 1;
+  }
+  if (test12()) {
+    std::cerr << "FAILED: test12" << std::endl;
     return 1;
   }
 
