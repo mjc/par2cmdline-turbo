@@ -113,6 +113,8 @@ bool DiskFile::CreateParentDirectory(std::string _pathname)
       std::string::npos != (where = _pathname.find_last_of(ALTPATHSEP)))
   {
     std::string path = _pathname.substr(0, where);
+    while (!path.empty() && IsPathSep(path.back()))
+      path.pop_back();
 
     // Handle Windows root path (e.g., "C:" or empty path from "\file")
     // If path is empty or is a drive letter (e.g., "C:"), the root already exists
@@ -725,6 +727,8 @@ bool DiskFile::CreateParentDirectory(std::string _pathname)
       std::string::npos != (where = _pathname.find_last_of(ALTPATHSEP)))
   {
     std::string path = _pathname.substr(0, where);
+    while (!path.empty() && IsPathSep(path.back()))
+      path.pop_back();
 
     // Handle root path - if path is empty, the root already exists
     if (path.empty())
