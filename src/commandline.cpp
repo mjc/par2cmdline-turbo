@@ -1385,6 +1385,12 @@ bool CommandLine::SetParFilename(std::string filename)
 {
   bool result = false;
 
+  if (filename.empty())
+  {
+    serr << "par2 file must not be empty." << std::endl;
+    return result;
+  }
+
 #ifndef _WIN32
   std::string::size_type where;
 
