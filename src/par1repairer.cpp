@@ -455,7 +455,8 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
             break;
 
           // Check the length of the filename
-          if (fileentry->entrysize <= sizeof(PAR1FILEENTRY))
+          if (fileentry->entrysize <= sizeof(PAR1FILEENTRY) ||
+              ((fileentry->entrysize - sizeof(PAR1FILEENTRY)) % 2) != 0)
             break;
 
           // Check the file size
@@ -467,6 +468,11 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
 
           // Create source file and add it to the appropriate list
           Par1RepairerSourceFile *sourcefile = new Par1RepairerSourceFile(&errorlog, fileentry, searchpath);
+          if (sourcefile->FileName().empty())
+          {
+            delete sourcefile;
+            break;
+          }
           if (fileentry->status & INPARITYVOLUME)
           {
             sourcefiles.push_back(sourcefile);

@@ -41,22 +41,13 @@ Par1RepairerSourceFile::Par1RepairerSourceFile(const ErrorLog *errorlog, PAR1FIL
 
   filesize = fileentry->filesize;
 
-  u32 namelen = (u32)((fileentry->entrysize - offsetof(PAR1FILEENTRY, name)) / 2);
+  size_t namelen = (size_t)(fileentry->entrysize - offsetof(PAR1FILEENTRY, name)) / 2;
+  const u8 *units = reinterpret_cast<const u8*>(fileentry->name);
 
-  for (u32 index=0; index<namelen; index++)
+  if (namelen == 0 || !UnicodeFilenamePacket::Utf16ToUtf8(units, namelen, filename))
   {
-    // We can't deal with Unicode characters!
-    u16 ch = fileentry->name[index];
-    if (ch >= 256)
-    {
-      // Convert the Unicode character to two characters
-      filename += ch & 255;
-      filename += ch >> 8;
-    }
-    else
-    {
-      filename += ch & 255;
-    }
+    filename.clear();
+    return;
   }
 
   // Translate any characters the OS does not like;
@@ -74,7 +65,8 @@ Par1RepairerSourceFile::Par1RepairerSourceFile(const ErrorLog *errorlog, PAR1FIL
     filename = filename.substr(where+1);
   }
 
-  filename = searchpath + filename;
+  if (!filename.empty())
+    filename = searchpath + filename;
 }
 
 Par1RepairerSourceFile::~Par1RepairerSourceFile(void)
