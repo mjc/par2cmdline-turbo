@@ -2301,6 +2301,34 @@ int test22() {
   return 0;
 }
 
+// Leading UTF-8 BOM in @listfile must not drop the first listed file.
+int test23() {
+  std::ofstream("test23_f1.bin") << "file1 payload\n";
+  std::ofstream("test23_f2.bin") << "file2 payload\n";
+  {
+    std::ofstream list("test23_list.txt", std::ios::binary);
+    list << "\xEF\xBB\xBF" << "test23_f1.bin\ntest23_f2.bin\n";
+  }
+
+  std::ostringstream sout, serr;
+  CommandLine cl(sout, serr);
+  const char *argv[] = {"par2", "create", "test23.par2", "@test23_list.txt"};
+  const bool ok = cl.Parse(4, argv);
+
+  remove("test23_f1.bin");
+  remove("test23_f2.bin");
+  remove("test23_list.txt");
+
+  const std::string expected1 = DiskFile::GetCanonicalPathname("test23_f1.bin");
+  const std::vector<std::string> &extra = cl.GetExtraFiles();
+  if (!ok || extra.size() != 2 || extra[0] != expected1) {
+    std::cerr << "test23 expected 2 files starting with " << expected1
+              << ", got ok=" << ok << ", extrafiles.size()=" << extra.size() << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
 
@@ -2376,6 +2404,10 @@ int main() {
   }
   if (test22()) {
     std::cerr << "FAILED: test22" << std::endl;
+    return 1;
+  }
+  if (test23()) {
+    std::cerr << "FAILED: test23" << std::endl;
     return 1;
   }
 
