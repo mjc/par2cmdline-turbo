@@ -363,12 +363,12 @@ inline const VerificationHashEntry* VerificationHashTable::FindMatch(const Verif
       // Is the checksum correct
       if (checksum == suggestedentry->Checksum())
       {
-        havehash = true;
-        // Get a short hash from the checksummer
-        hash = checksummer.ShortHash(length);
+        // Get a short hash from the checksummer without overwriting the
+        // full-block hash used for subsequent table lookups.
+        MD5Hash shorthash = checksummer.ShortHash(length);
 
         // If the hash matches as well, then return it
-        if (hash == suggestedentry->Hash())
+        if (shorthash == suggestedentry->Hash())
         {
           return suggestedentry;
         }
