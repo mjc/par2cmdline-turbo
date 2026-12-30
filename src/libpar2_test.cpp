@@ -3470,6 +3470,30 @@ int testPaddedSlices()
   return ok ? 0 : 1;
 }
 
+// ComputeBlockSizeFromCount must reject block counts over the 32768 limit,
+// empty file sets, and zero-byte inputs instead of returning blocksize == 0
+// or bypassing the block limit.
+int testComputeBlockSizeFromCountBounds() {
+  std::string err;
+  u64 bs1 = 999, bs2 = 999, bs3 = 999, bs4 = 999;
+
+  const bool r1 = ComputeBlockSizeFromCount(&err, &bs1, 60000, {200000});
+  const bool r2 = ComputeBlockSizeFromCount(&err, &bs2, 1, {0});
+  const bool r3 = ComputeBlockSizeFromCount(&err, &bs3, 0, {});
+  const bool r4 = ComputeBlockSizeFromCount(&err, &bs4, 4, {0});
+
+  if (r1 || r2 || r3 || r4) {
+    std::cerr << "ComputeBlockSizeFromCount accepted invalid inputs:"
+              << " r1=" << r1 << "(bs=" << bs1 << ")"
+              << " r2=" << r2 << "(bs=" << bs2 << ")"
+              << " r3=" << r3 << "(bs=" << bs3 << ")"
+              << " r4=" << r4 << "(bs=" << bs4 << ")" << std::endl;
+    return 1;
+  }
+
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3632,6 +3656,11 @@ int main() {
 
   if (testPaddedSlices()) {
     std::cerr << "FAILED: testPaddedSlices" << std::endl;
+    return 1;
+  }
+
+  if (testComputeBlockSizeFromCountBounds()) {
+    std::cerr << "FAILED: testComputeBlockSizeFromCountBounds" << std::endl;
     return 1;
   }
 
