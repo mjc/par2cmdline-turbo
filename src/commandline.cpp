@@ -1163,11 +1163,13 @@ bool CommandLine::CheckValuesAndSetDefaults() {
         // In that case check to see if the file exists, and if it does
         // assume that you wish to create par2 files for it.
 
+        std::string filename = parfilename;
         u64 filesize = 0;
-        if (DiskFile::FileExists(parfilename) &&
-            (filesize = DiskFile::GetFileSize(parfilename)) > 0)
+        if (DiskFile::FileExists(filename) &&
+            DiskFile::IsUnderBasePath(basepath, filename) &&
+            (filesize = DiskFile::GetFileSize(filename)) > 0)
         {
-          extrafiles.push_back(parfilename);
+          extrafiles.push_back(filename);
         }
         else
         {
