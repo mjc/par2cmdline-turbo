@@ -1415,7 +1415,7 @@ bool CommandLine::SetParFilename(std::string filename)
         version = verPar1;
       }
 
-      if (DiskFile::FileExists(filename)) {
+      if (version != verUnknown && DiskFile::FileExists(filename)) {
         result = true;
       }
     }
