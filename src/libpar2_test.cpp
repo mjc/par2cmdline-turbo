@@ -3519,9 +3519,18 @@ int testAddPar2UnicodeRestarts()
   const std::string unicode = name + "_caf\xc3\xa9.bin";
   const std::string p1 = name + "_p1.par2";
   const std::string p2 = name + "_p2.par2";
+  auto removeUtf8 = [](const std::string &path) {
+#ifdef _WIN32
+    std::wstring wpath;
+    if (utf8::Utf8ToWide(path, wpath))
+      ::DeleteFileW(wpath.c_str());
+#else
+    remove(path.c_str());
+#endif
+  };
   auto cleanup = [&]() {
     for (const std::string &f : {ascii, unicode, p1, p2})
-      remove(f.c_str());
+      removeUtf8(f);
   };
   cleanup();
 
@@ -3572,10 +3581,11 @@ int testAddPar2UnicodeRestarts()
   // After VerifyFile(), adding p2 restarts and replays the scanned file.
   if (ok)
   {
-    remove(unicode.c_str());
+    removeUtf8(unicode);
     WriteTestFile(ascii, data);
     Par2Verifier verifier("");
-    ok = verifier.AddPar2File(p1, false) == eSuccess
+    ok = !DiskFile::FileExists(unicode)
+         && verifier.AddPar2File(p1, false) == eSuccess
          && verifier.VerifyFile(ascii) == eSuccess
          && verifier.AddPar2File(p2, false) == eSuccess
          && verifier.Repair() == eSuccess
