@@ -737,7 +737,7 @@ try
   if (result != eFileIOError && result != eCancelled)
   {
     if (known != state->par2files.end())
-      known->second = true;
+      known->second = known->second || volumes;
     else
       state->par2files.push_back(std::make_pair(parfilename, volumes));
   }
