@@ -2198,7 +2198,7 @@ bool Par2Repairer::MatchDataFile(DiskFile *diskfile, Par2RepairerSourceFile *&so
   if (!unverifiablesourcefiles.empty())
   {
     // Would we have already computed the file hashes
-    if (!blockverifiable && !hashed && !HashWholeFile(diskfile, progress, hashfull, hash16k))
+    if ((!blockverifiable || !result.scanned) && !hashed && !HashWholeFile(diskfile, progress, hashfull, hash16k))
       return false;
 
     // Compare the hash values of each source file for a match
@@ -2327,7 +2327,8 @@ bool Par2Repairer::ScanDataFileAligned(DiskFile               *diskfile,   // [i
 
   matched.assign(blockcount, 0);
 
-  FileHasher filehasher(backends, fullhash);
+  const bool needfullhash = fullhash || !unverifiablesourcefiles.empty();
+  FileHasher filehasher(backends, needfullhash);
 
   const u32 bufferblocks = (u32)(scanbuffers.Size() / blocksize);
 
@@ -2461,7 +2462,7 @@ bool Par2Repairer::ScanDataFileAligned(DiskFile               *diskfile,   // [i
   // whole file is computed by the thread reading it, so none of them wait when
   // it is wanted
   std::unique_lock<std::mutex> turn(readturn, std::defer_lock);
-  if (!fullhash && blockcount > bufferblocks)
+  if (!needfullhash && blockcount > bufferblocks)
     turn.lock();
 
   for (u32 first = 0; first < blockcount; first += bufferblocks)
