@@ -3669,6 +3669,74 @@ int testVerifyInPlaceNullIfsc() {
 #endif
 }
 
+// RenameTargetFiles must not clobber unscanned existing files or abort on
+// duplicate translated target paths.
+int testRenameTargetFilesSafety() {
+#ifdef _WIN32
+  return 0;
+#else
+  int failed = 0;
+
+  // 3A: Renaming a verified copy must not overwrite an unscanned target file.
+  {
+    TestTempDir tmp("rename_unscanned");
+    if (!tmp.Valid())
+      return 1;
+    const std::string valid = TestData(512, 21);
+    const std::string precious = "PRECIOUS";
+    const std::string par_path = tmp.Join("set.par2");
+    const std::string target_path = tmp.Join("target.bin");
+    const std::string copy_path = tmp.Join("copy.bin");
+    WriteCustomSet(par_path, 512, {{"target.bin", "", valid, true, true}});
+    WriteTestFile(target_path, precious);
+    WriteTestFile(copy_path, valid);
+
+    Par2Verifier verifier(tmp.path);
+    if (verifier.AddPar2File(par_path) != eSuccess)
+      return 1;
+    verifier.VerifyFile(copy_path);
+    const Result r = verifier.Repair();
+    const std::vector<char> after = ReadFile(target_path);
+    if (r != eFileIOError || std::string(after.begin(), after.end()) != precious) {
+      std::cerr << "RenameTargetFiles overwrote unscanned target: repair=" << r << std::endl;
+      failed = 1;
+    }
+  }
+
+  // 3B: Two missing entries translating to the same POSIX path must not abort.
+  {
+    TestTempDir tmp("rename_collide");
+    if (!tmp.Valid())
+      return 1;
+    const std::string data1 = TestData(512, 22);
+    const std::string data2 = TestData(512, 23);
+    const std::string par_path = tmp.Join("set.par2");
+    const std::string copy1 = tmp.Join("copy1.bin");
+    const std::string copy2 = tmp.Join("copy2.bin");
+    if (mkdir(tmp.Join("sub").c_str(), 0755) != 0)
+      return 1;
+    WriteCustomSet(par_path, 512, {{"sub\\file.bin", "", data1, true, true},
+                                   {"sub/file.bin", "", data2, true, true}});
+    WriteTestFile(copy1, data1);
+    WriteTestFile(copy2, data2);
+
+    const bool ok = RunForkGuarded([&]() {
+      Par2Verifier verifier(tmp.path);
+      if (verifier.AddPar2File(par_path) != eSuccess)
+        return false;
+      verifier.Verify({copy1, copy2});
+      return verifier.Repair() == eFileIOError;
+    });
+    if (!ok) {
+      std::cerr << "RenameTargetFiles failed on duplicate translated target path" << std::endl;
+      failed = 1;
+    }
+  }
+
+  return failed;
+#endif
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3841,6 +3909,11 @@ int main() {
 
   if (testVerifyInPlaceNullIfsc()) {
     std::cerr << "FAILED: testVerifyInPlaceNullIfsc" << std::endl;
+    return 1;
+  }
+
+  if (testRenameTargetFilesSafety()) {
+    std::cerr << "FAILED: testRenameTargetFilesSafety" << std::endl;
     return 1;
   }
 
