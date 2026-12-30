@@ -866,7 +866,24 @@ bool DiskFile::Open(const std::string &_filename, u64 _filesize)
   }
 
   struct stat st;
-  modified = (0 == fstat(fd, &st)) ? ModifiedTime(st) : 0;
+  if (fstat(fd, &st) != 0)
+  {
+    const int error = errno;
+    close(fd);
+    fd = -1;
+    Failure(*this, ecFileOpenFailed, _filename) << "Could not open " << _filename << ": " << strerror(error);
+    return false;
+  }
+  if (!S_ISREG(st.st_mode))
+  {
+    close(fd);
+    fd = -1;
+    Failure(*this, ecFileOpenFailed, _filename) << "Could not open " << _filename << ": "
+      << (S_ISDIR(st.st_mode) ? strerror(EISDIR) : "not a regular file");
+    return false;
+  }
+
+  modified = ModifiedTime(st);
 
   exists = true;
 
