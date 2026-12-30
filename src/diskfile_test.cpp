@@ -1194,6 +1194,39 @@ int test13() {
   return 0;
 }
 
+// POSIX GetCanonicalPathname must normalize absolute paths, trailing . / ..,
+// and consecutive slashes.
+int test14() {
+#ifndef _WIN32
+  std::string dir, name;
+  DiskFile::SplitFilename(DiskFile::GetCanonicalPathname("data.bin"), dir, name);
+
+  struct Case {
+    std::string input;
+    std::string expected;
+  };
+  const Case cases[] = {
+    {"/tmp/a/../b", "/tmp/b"},
+    {"/tmp/a/.", "/tmp/a"},
+    {"/..", "/"},
+    {"a/.", dir + "a"},
+    {"a/b/..", dir + "a"},
+    {"sub//../data.bin", dir + "data.bin"},
+    {"sub//data.bin", dir + "sub/data.bin"},
+    {"dir/", dir + "dir/"},
+  };
+  for (const Case &c : cases) {
+    const std::string got = DiskFile::GetCanonicalPathname(c.input);
+    if (got != c.expected) {
+      std::cout << "GetCanonicalPathname(\"" << c.input << "\") gave \""
+                << got << "\", expected \"" << c.expected << "\"" << std::endl;
+      return 1;
+    }
+  }
+#endif
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -1245,6 +1278,10 @@ int main() {
   }
   if (test13()) {
     std::cerr << "FAILED: test13" << std::endl;
+    return 1;
+  }
+  if (test14()) {
+    std::cerr << "FAILED: test14" << std::endl;
     return 1;
   }
 
