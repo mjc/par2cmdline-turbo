@@ -3387,6 +3387,46 @@ bool Par2Repairer::RenameTargetFiles(const std::string &basepath)
                         targetfile->FileName(),
                         "       " + reason + "\n");
 
+          if (sf >= recoverableend)
+          {
+            const u64 filesize = targetfile->FileSize();
+            const bool wasopen = targetfile->IsOpen();
+            auto *newfile = new DiskFile(&errorlog);
+            const bool created = (wasopen || targetfile->Open()) && newfile->Create(targetname, filesize);
+            bool copied = created;
+            if (copied && filesize > 0)
+            {
+              std::vector<char> buffer(65536);
+              for (u64 offset = 0; copied && offset < filesize; )
+              {
+                const size_t chunk = (size_t)std::min<u64>(buffer.size(), filesize - offset);
+                copied = targetfile->Read(offset, buffer.data(), chunk)
+                         && newfile->Write(offset, buffer.data(), chunk);
+                offset += chunk;
+              }
+            }
+            if (!wasopen && targetfile->IsOpen())
+              targetfile->Close();
+            if (newfile->IsOpen())
+              newfile->Close();
+            if (!copied)
+            {
+              if (created)
+                newfile->Delete();
+              delete newfile;
+              return false;
+            }
+            const bool inserted = diskFileMap.Insert(newfile);
+            assert(inserted);
+            (void)inserted;
+            sourcefile->SetTargetExists(true);
+            sourcefile->SetTargetFile(newfile);
+            sourcefile->SetCompleteFile(newfile);
+            completefilecount++;
+            if (renamedfilecount > 0)
+              renamedfilecount--;
+          }
+
           ++sf;
           ++filenumber;
           continue;
