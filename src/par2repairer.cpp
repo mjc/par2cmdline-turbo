@@ -2575,6 +2575,10 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
   // Whether a matched block was already claimed by another file
   bool reclaimed = false;
 
+  // Whether block claiming is deferred because an ambiguous first block in
+  // rename-only mode did not match any full candidate file
+  bool deferclaim = false;
+
   // Total number of bytes that were skipped whilst scanning
   u64 skippeddata = 0;
 
@@ -2764,8 +2768,18 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
       const VerificationHashEntry *head = verificationhashtable.Lookup(filechecksummer.Checksum());
       if (head != 0)
         head = verificationhashtable.Lookup(head, filechecksummer.Hash());
-      if (head != 0 && head->Same() != 0)
+      int firstblock_candidates = 0;
+      for (const VerificationHashEntry *cand = head; cand != 0; cand = cand->Same())
       {
+        Par2RepairerSourceFile *sf = cand->SourceFile();
+        if (cand->FirstBlock() && sf->GetCompleteFile() == 0 &&
+            sf->GetDescriptionPacket()->FileSize() == filesize &&
+            ++firstblock_candidates >= 2)
+          break;
+      }
+      if (firstblock_candidates >= 2)
+      {
+        bool foundcandidate = false;
         std::vector<char> buf((size_t)blocksize);
         for (const VerificationHashEntry *cand = head; cand != 0; cand = cand->Same())
         {
@@ -2801,9 +2815,11 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
           if (matches)
           {
             currententry = cand;
+            foundcandidate = true;
             break;
           }
         }
+        deferclaim = !foundcandidate;
       }
     }
 
@@ -2881,8 +2897,8 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
       if (blocksallocated)
       {
         // Do not overwrite an already-claimed block from a partial match, and
-        // do not claim blocks in rename-only mode before confirming a full match.
-        if (!renameonly && !currententry->IsSet())
+        // defer claiming when rename-only hit an ambiguous unmatched block 0.
+        if (!deferclaim && !currententry->IsSet())
           currententry->SetBlock(diskfile, filechecksummer.Offset());
         else if (currententry->IsSet())
           reclaimed = true;
@@ -3038,7 +3054,7 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
     matchtype = eNoMatch;
   }
 
-  if (matchtype == eFullMatch && blocksallocated && (renameonly || reclaimed))
+  if (matchtype == eFullMatch && blocksallocated && (deferclaim || reclaimed))
   {
     std::lock_guard<std::mutex> claim(blockClaimMutex);
     if (sourcefile->GetCompleteFile() == 0)
