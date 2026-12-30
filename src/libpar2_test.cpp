@@ -717,7 +717,8 @@ int test8() {
     } else if (eSuccess != verifier.AddPar2File("libpar2_test8.vol1+2.par2")
 	       || !verifier.GetSetInfo(&info)) {
       std::cerr << "the volumes beside it could not be read" << std::endl;
-    } else if (loads.count != 3 || info.recoveryblockcount != 3) {
+    } else if (loads.count != 4 || info.recoveryblockcount != 3) {
+      // vol1+2 (alone), vol1+2 (reread), vol0+1, and the main index libpar2_test8.par2
       std::cerr << "asking for the volumes read " << loads.count << " files and "
 		<< info.recoveryblockcount << " recovery blocks" << std::endl;
     } else {
@@ -3470,6 +3471,150 @@ int testPaddedSlices()
   return ok ? 0 : 1;
 }
 
+int testLoadPacketsFromOtherFiles()
+{
+  const std::string arch_base = "libpar2_loadother_archive";
+  const std::string movie_base = "libpar2_loadother_movie";
+  const std::string my_base = "libpar2_loadother_mytest";
+  const std::string arch_data = arch_base + ".bin";
+  const std::string movie_data = movie_base + ".bin";
+  const std::string my_data = my_base + ".bin";
+  const std::string arch_par = arch_base + ".unrelated.par2";
+  const std::string movie_par = movie_base + ".2025.par2";
+  const std::string my_index = my_base + ".par2";
+  const std::string my_index_mixed = my_base + ".Par2";
+  const std::string my_vol = my_base + ".vol0+2.par2";
+  const std::string my_vol_mixed = my_base + ".vol0+2.Par2";
+  const std::string arch_vol = arch_base + ".unrelated.vol0+1.par2";
+  const std::string movie_vol = movie_base + ".2025.vol0+1.par2";
+
+  auto cleanup = [&]() {
+    for (const auto &f : {arch_data, movie_data, my_data, arch_par, arch_vol,
+                          movie_par, movie_vol, my_index, my_index_mixed,
+                          my_vol, my_vol_mixed})
+      remove(f.c_str());
+  };
+  cleanup();
+
+  auto make_set = [&](const std::string &data, int seed, const std::string &par, u32 rec) {
+    WriteTestFile(data, TestData(2048, seed));
+    Par2Creator creator("");
+    creator.SetSourceFiles({data});
+    creator.SetBlockSize(512);
+    creator.SetRecoveryBlockCount(rec);
+    creator.SetRecoveryFileScheme(scUniform, 1);
+    return creator.Create(par) == eSuccess;
+  };
+
+  int failed = 0;
+  if (!make_set(arch_data, 3, arch_par, 1) ||
+      !make_set(movie_data, 5, movie_par, 1) ||
+      !make_set(my_data, 7, my_index, 2))
+  {
+    std::cerr << "LoadPacketsFromOtherFiles: failed to create fixtures" << std::endl;
+    cleanup();
+    return 1;
+  }
+
+  // Invalid .vol suffixes and non-.par2 extensions must not be stripped.
+  const std::vector<std::string> bad_names = {
+    arch_base + ".v.par2",
+    arch_base + ".vo.par2",
+    arch_base + ".vol.par2",
+    arch_base + ".vol1.par2",
+    arch_base + "..par2",
+    arch_base + ".vol+.par2",
+    arch_base + ".vol1+.par2",
+    arch_base + ".vol+1.par2",
+    movie_base + ".2026.mkv",
+  };
+  for (const auto &name : bad_names)
+  {
+    Par2Verifier verifier("");
+    const Result rc = verifier.AddPar2File(name, true);
+    if (rc != eFileIOError)
+    {
+      std::cerr << "LoadPacketsFromOtherFiles: " << name
+                << " returned " << (int)rc << " (expected eFileIOError)" << std::endl;
+      failed = 1;
+    }
+  }
+
+  // Keep only recovery packets in vol so AddPar2File(vol, true) must find index.
+  {
+    const std::vector<char> raw = ReadFile(my_vol);
+    std::ofstream out(my_vol, std::ofstream::out | std::ofstream::binary);
+    for (size_t offset = 0; offset < raw.size(); )
+    {
+      PACKET_HEADER header;
+      memcpy(&header, &raw[offset], sizeof(header));
+      const size_t length = (size_t)(u64)header.length;
+      if (header.type == recoveryblockpacket_type)
+        out.write(&raw[offset], (std::streamsize)length);
+      offset += length;
+    }
+  }
+
+  // Starting from volume must discover main index mytest.par2.
+  {
+    Par2Verifier verifier("");
+    const Result rc = verifier.AddPar2File(my_vol, true);
+    if (rc != eSuccess)
+    {
+      std::cerr << "LoadPacketsFromOtherFiles: volume failed to discover " << my_index
+                << " (rc=" << (int)rc << ")" << std::endl;
+      failed = 1;
+    }
+  }
+
+  // Starting from main index must discover mixed-case volume mytest.vol0+2.Par2.
+  if (rename(my_vol.c_str(), my_vol_mixed.c_str()) != 0)
+  {
+    std::cerr << "LoadPacketsFromOtherFiles: failed to rename volume" << std::endl;
+    failed = 1;
+  }
+  else
+  {
+    std::string damaged = TestData(2048, 7);
+    damaged[0] = (char)(damaged[0] ^ 0xff);
+    WriteTestFile(my_data, damaged);
+
+    Par2Verifier verifier("");
+    const Result add_rc = verifier.AddPar2File(my_index, true);
+    const Result ver_rc = verifier.Verify();
+    Par2VerifyResult vr;
+    const bool got_vr = verifier.GetVerifyResult(&vr);
+    if (add_rc != eSuccess || ver_rc != eRepairPossible || !got_vr || vr.recoveryblockcount != 2)
+    {
+      std::cerr << "LoadPacketsFromOtherFiles: index failed to discover " << my_vol_mixed
+                << " (add=" << (int)add_rc << " ver=" << (int)ver_rc
+                << " rec=" << (got_vr ? vr.recoveryblockcount : 0) << ")" << std::endl;
+      failed = 1;
+    }
+  }
+
+  // Starting from mixed-case volume must discover mixed-case index mytest.Par2.
+  if (rename(my_index.c_str(), my_index_mixed.c_str()) != 0)
+  {
+    std::cerr << "LoadPacketsFromOtherFiles: failed to rename index" << std::endl;
+    failed = 1;
+  }
+  else
+  {
+    Par2Verifier verifier("");
+    const Result rc = verifier.AddPar2File(my_vol_mixed, true);
+    if (rc != eSuccess)
+    {
+      std::cerr << "LoadPacketsFromOtherFiles: volume failed to discover " << my_index_mixed
+                << " (rc=" << (int)rc << ")" << std::endl;
+      failed = 1;
+    }
+  }
+
+  cleanup();
+  return failed;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3632,6 +3777,11 @@ int main() {
 
   if (testPaddedSlices()) {
     std::cerr << "FAILED: testPaddedSlices" << std::endl;
+    return 1;
+  }
+
+  if (testLoadPacketsFromOtherFiles()) {
+    std::cerr << "FAILED: testLoadPacketsFromOtherFiles" << std::endl;
     return 1;
   }
 

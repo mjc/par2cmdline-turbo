@@ -79,7 +79,7 @@ bool Par1Repairer::IsParFilename(const std::string &filename)
     return false;
 
   std::string tail = filename.substr(where + 1);
-  if (tail.size() < 3)
+  if (tail.size() != 3)
     return false;
 
   if (tail[0] != 'P' && tail[0] != 'p')
@@ -150,6 +150,9 @@ try
   // Load any extra PAR files specified on the command line
   if (!LoadExtraRecoveryFiles(extrafiles))
     return eLogicError;
+
+  if (filelist == 0)
+    return eInsufficientCriticalData;
 
   if (noiselevel > nlQuiet)
     sout << "\nVerifying source files:\n" << std::endl;
@@ -321,8 +324,7 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
     sout << "Loading \"" << name << "\"." << std::endl;
   }
 
-  parlist.push_back(filename);
-
+  bool valid = false;
   bool havevolume = false;
   u32 volumenumber = 0;
 
@@ -531,10 +533,15 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
           havevolume = true;
         }
       }
+
+      valid = true;
     } while (false);
 
     delete [] buffer;
   }
+
+  if (valid)
+    parlist.push_back(filename);
 
   // We have finished with the file for now
   diskfile->Close();
