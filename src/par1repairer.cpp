@@ -351,7 +351,8 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
       if (fileheader.fileversion != 0x00010000)
         break;
 
-      ignore16kfilehash = (fileheader.programversion == smartpar11);
+      const bool newignore16kfilehash = (fileheader.programversion == smartpar11);
+      u64 newblocksize = blocksize;
 
       // Prepare to carry out MD5 Hash check of the Control Hash
       std::unique_ptr<MD5Stream> md5 = NewMD5Stream(backends);
@@ -460,8 +461,8 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
             break;
 
           // Check the file size
-          if (blocksize < fileentry->filesize)
-            blocksize = fileentry->filesize;
+          if (newblocksize < fileentry->filesize)
+            newblocksize = fileentry->filesize;
 
           // Copy whole of file entry
           memcpy((void*)fileentry, (void*)current, (size_t)(u64)fileentry->entrysize);
@@ -517,6 +518,7 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
 
         filelist = temp;
         filelistsize = (u32)fileheader.filelistsize;
+        blocksize = newblocksize;
       }
 
       // Is this a recovery volume?
@@ -543,6 +545,8 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
           havevolume = true;
         }
       }
+
+      ignore16kfilehash = newignore16kfilehash;
     } while (false);
 
     delete [] buffer;
