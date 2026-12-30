@@ -288,6 +288,51 @@ static bool test_par1_is_par_filename_and_purge(void)
   return ok;
 }
 
+// Pair 2: verify -p on a corrupt PAR1 file returns eInsufficientCriticalData
+// without printing "All files are correct" or deleting the file.
+static bool test_par1_corrupt_verify_purge(void)
+{
+  TempDir dir("corrupt");
+  if (!dir.Valid())
+  {
+    std::cout << "  failed to create temp dir" << std::endl;
+    return false;
+  }
+
+  const std::string par_path = dir.Join("corrupt.par");
+  if (!WriteText(par_path, "NOT A VALID PAR1"))
+  {
+    std::cout << "  failed to write corrupt.par" << std::endl;
+    return false;
+  }
+
+  std::ostringstream sout;
+  std::ostringstream serr;
+  const char *argv[] = {"par2", "verify", "-p", par_path.c_str()};
+  const Result rc = run(4, argv, sout, serr);
+  const bool exists = DiskFile::FileExists(par_path);
+  const bool claimed_ok = sout.str().find("All files are correct") != std::string::npos;
+
+  bool ok = true;
+  if (rc != eInsufficientCriticalData)
+  {
+    std::cout << "  verify returned " << static_cast<int>(rc)
+              << " (expected " << static_cast<int>(eInsufficientCriticalData) << ")" << std::endl;
+    ok = false;
+  }
+  if (!exists)
+  {
+    std::cout << "  corrupt.par was deleted by verify -p" << std::endl;
+    ok = false;
+  }
+  if (claimed_ok)
+  {
+    std::cout << "  verify printed \"All files are correct\" for corrupt.par" << std::endl;
+    ok = false;
+  }
+  return ok;
+}
+
 int main(void)
 {
   bool all_ok = true;
@@ -300,6 +345,16 @@ int main(void)
   else
   {
     std::cout << "PASS test_par1_is_par_filename_and_purge" << std::endl;
+  }
+
+  if (!test_par1_corrupt_verify_purge())
+  {
+    std::cout << "FAIL test_par1_corrupt_verify_purge" << std::endl;
+    all_ok = false;
+  }
+  else
+  {
+    std::cout << "PASS test_par1_corrupt_verify_purge" << std::endl;
   }
 
   return all_ok ? 0 : 1;
