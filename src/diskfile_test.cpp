@@ -22,11 +22,13 @@
 #include <iterator>
 #include <memory>
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utime.h>
 #endif
 
 #include "libpar2internal.h"
+#include <par2/libpar2.h>
 
 using namespace par2;
 
@@ -1042,6 +1044,266 @@ int test10() {
   return ok ? 0 : 1;
 }
 
+// POSIX DiskFile::Open must reject directories.
+int test11() {
+#ifndef _WIN32
+  const std::string base = "test11_dir";
+  const std::string sub = base + "/sub";
+  const std::string foo = base + "/foo";
+  const std::string foo1 = base + "/foo.1";
+  const std::string important = foo + "/important.txt";
+  const std::string set_path = base + "/set.par2";
+  const std::string vol_path = base + "/set.vol0+8.par2";
+  const std::string out_path = base + "/out.par2";
+  const std::string out_vol = base + "/out.vol0+1.par2";
+
+  auto cleanup = [&]() {
+    remove(important.c_str());
+    remove((foo1 + "/important.txt").c_str());
+    rmdir(foo1.c_str());
+    remove(foo.c_str());
+    rmdir(foo.c_str());
+    rmdir(sub.c_str());
+    remove(set_path.c_str());
+    remove(vol_path.c_str());
+    remove(out_path.c_str());
+    remove(out_vol.c_str());
+    rmdir(base.c_str());
+  };
+  auto fail = [&](const char *message) {
+    std::cout << message << std::endl;
+    cleanup();
+    return 1;
+  };
+
+  cleanup();
+  if (mkdir(base.c_str(), 0755) != 0 || mkdir(sub.c_str(), 0755) != 0)
+    return fail("test11: failed to create test directories");
+
+  // Direct Open on a directory must fail.
+  {
+    DiskFile df(0);
+    if (df.Open(sub) || df.IsOpen() || df.Exists()) {
+      if (df.IsOpen())
+        df.Close();
+      return fail("DiskFile::Open succeeded on a directory");
+    }
+  }
+
+  // Par2Creator must reject a directory source.
+  {
+    Par2Creator creator(base);
+    creator.SetSourceFiles({sub});
+    creator.SetBlockSize(512);
+    creator.SetRecoveryBlockCount(1);
+    creator.SetRecoveryFileScheme(scUniform, 1);
+    if (creator.Create(out_path) == eSuccess)
+      return fail("Par2Creator::Create succeeded for a directory source");
+  }
+
+  // Par2Verifier::Repair must leave directory foo/ intact.
+  std::string pattern(4096, 'x');
+  for (size_t i = 0; i < pattern.size(); ++i)
+    pattern[i] = static_cast<char>((i * 37u + 11u) & 0xffu);
+  std::ofstream(foo.c_str(), std::ofstream::binary) << pattern;
+
+  Par2Creator creator(base);
+  creator.SetSourceFiles({foo});
+  creator.SetBlockSize(512);
+  creator.SetRecoveryBlockCount(8);
+  creator.SetRecoveryFileScheme(scUniform, 1);
+  if (creator.Create(set_path) != eSuccess)
+    return fail("test11: failed to create recovery set");
+
+  if (remove(foo.c_str()) != 0 || mkdir(foo.c_str(), 0755) != 0)
+    return fail("test11: failed to replace foo with directory");
+  std::ofstream(important.c_str(), std::ofstream::binary) << "keep";
+
+  Par2Verifier verifier(base);
+  const Result add_rc = verifier.AddPar2File(set_path, true);
+  const Result verify_rc = (add_rc == eSuccess) ? verifier.Verify() : add_rc;
+  const Result repair_rc = (verify_rc == eRepairPossible) ? verifier.Repair(true) : verify_rc;
+
+  if (repair_rc == eSuccess || !DiskFile::DirectoryExists(foo) ||
+      DiskFile::DirectoryExists(foo1) || !DiskFile::FileExists(important))
+    return fail("Repair did not leave directory foo/ intact");
+
+  cleanup();
+#endif
+  return 0;
+}
+
+// Basepath prefix checks must respect directory separator boundaries.
+int test12() {
+  const std::string root = DiskFile::GetCanonicalPathname("test12_root") + fs;
+  const std::string base = root + "t_foo";
+  const std::string sibling = root + "t_foobar" + fs + "secret.bin";
+  const std::string inside = base + fs + "secret.bin";
+
+  std::string checked = sibling;
+  if (DiskFile::IsUnderBasePath(base, checked) || checked != sibling) {
+    std::cout << "IsUnderBasePath matched sibling prefix without separator" << std::endl;
+    return 1;
+  }
+  checked = inside;
+  if (!DiskFile::IsUnderBasePath(base, checked) || checked != inside) {
+    std::cout << "IsUnderBasePath rejected file under basepath without trailing separator" << std::endl;
+    return 1;
+  }
+  checked = base;
+  if (DiskFile::IsUnderBasePath(base, checked)) {
+    std::cout << "IsUnderBasePath matched basepath itself without trailing separator" << std::endl;
+    return 1;
+  }
+  if (!DiskFile::HasLinkedDirectory(base, sibling)) {
+    std::cout << "HasLinkedDirectory returned false for sibling prefix without separator" << std::endl;
+    return 1;
+  }
+  if (DiskFile::HasLinkedDirectory(base, inside)) {
+    std::cout << "HasLinkedDirectory returned true for direct child under basepath" << std::endl;
+    return 1;
+  }
+
+  return 0;
+}
+
+// SplitRelativeFilename must leave paths outside basepath intact.
+int test13() {
+  struct Case {
+    std::string filename;
+    std::string basepath;
+    std::string expected;
+  };
+  const std::string root = fs + "tmp" + fs;
+  const Case cases[] = {
+    {root + "outside" + fs + "important.bin", root + "base_dir" + fs,
+     root + "outside" + fs + "important.bin"},
+    {root + "a.bin", root + "very_long_basepath_directory" + fs, root + "a.bin"},
+    {root + "foobar" + fs + "secret.bin", root + "foo", root + "foobar" + fs + "secret.bin"},
+    {root + "foo" + fs + "sub" + fs + "a.txt", root + "foo", "sub" + fs + "a.txt"},
+  };
+  for (const Case &c : cases) {
+    std::string name;
+    DiskFile::SplitRelativeFilename(c.filename, c.basepath, name);
+    if (name != c.expected) {
+      std::cout << "SplitRelativeFilename(" << c.filename << ", " << c.basepath
+                << ") gave \"" << name << "\", expected \"" << c.expected << "\"" << std::endl;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// POSIX GetCanonicalPathname must normalize absolute paths, trailing . / ..,
+// and consecutive slashes.
+int test14() {
+#ifndef _WIN32
+  std::string dir, name;
+  DiskFile::SplitFilename(DiskFile::GetCanonicalPathname("data.bin"), dir, name);
+
+  struct Case {
+    std::string input;
+    std::string expected;
+  };
+  const Case cases[] = {
+    {"/tmp/a/../b", "/tmp/b"},
+    {"/tmp/a/.", "/tmp/a"},
+    {"/..", "/"},
+    {"a/.", dir + "a"},
+    {"a/b/..", dir + "a"},
+    {"sub//../data.bin", dir + "data.bin"},
+    {"sub//data.bin", dir + "sub/data.bin"},
+    {"dir/", dir + "dir/"},
+  };
+  for (const Case &c : cases) {
+    const std::string got = DiskFile::GetCanonicalPathname(c.input);
+    if (got != c.expected) {
+      std::cout << "GetCanonicalPathname(\"" << c.input << "\") gave \""
+                << got << "\", expected \"" << c.expected << "\"" << std::endl;
+      return 1;
+    }
+  }
+#endif
+  return 0;
+}
+
+// CreateParentDirectory must handle consecutive separators without EEXIST.
+int test15() {
+  const std::string dir = "tmp_cpd_dir";
+  auto cleanup = [&]() {
+#ifdef _WIN32
+    ::RemoveDirectoryA(dir.c_str());
+#else
+    rmdir(dir.c_str());
+#endif
+  };
+
+  cleanup();
+  DiskFile df(0);
+  const bool ok = df.CreateParentDirectory(dir + fs + fs + "file.txt");
+  const bool exists = DiskFile::DirectoryExists(dir);
+  cleanup();
+
+  if (!ok || !exists) {
+    std::cout << "CreateParentDirectory failed on consecutive separators" << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
+// SplitFilename and CreateParentDirectory must treat backslash as literal on
+// POSIX and handle mixed separators on Windows.
+int test16() {
+  std::string path, name;
+#ifdef _WIN32
+  DiskFile::SplitFilename("a\\b/c.txt", path, name);
+  if (path != "a\\b/" || name != "c.txt") {
+    std::cout << "SplitFilename dropped / after \\ on Windows" << std::endl;
+    return 1;
+  }
+  DiskFile::SplitFilename("a/b\\c.txt", path, name);
+  if (path != "a/b\\" || name != "c.txt") {
+    std::cout << "SplitFilename dropped \\ after / on Windows" << std::endl;
+    return 1;
+  }
+#else
+  const std::string dir = "test16_foo";
+  rmdir(dir.c_str());
+
+  DiskFile::SplitFilename(dir + "\\bar.txt", path, name);
+  DiskFile df(0);
+  const bool ok = df.CreateParentDirectory(dir + "\\bar.txt");
+  const bool created = DiskFile::DirectoryExists(dir);
+  rmdir(dir.c_str());
+
+  if (path != "./" || name != dir + "\\bar.txt" || !ok || created) {
+    std::cout << "POSIX treated backslash as path separator" << std::endl;
+    return 1;
+  }
+#endif
+  return 0;
+}
+
+// FindFiles and FindDirectories must handle an empty path without dereferencing rbegin().
+int test17() {
+  // Move cleared heap strings so the callee retains the heap buffer.
+  std::string empty_files(128, 'x');
+  empty_files.clear();
+  std::string empty_dirs(128, 'x');
+  empty_dirs.clear();
+
+  std::unique_ptr< std::list<std::string> > files =
+    DiskFile::FindFiles(std::move(empty_files), "*", false);
+  std::unique_ptr< std::list<std::string> > dirs =
+    DiskFile::FindDirectories(std::move(empty_dirs));
+
+  if (!files || !files->empty() || !dirs || !dirs->empty()) {
+    std::cout << "FindFiles or FindDirectories returned entries for empty path" << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -1081,6 +1343,34 @@ int main() {
   }
   if (test10()) {
     std::cerr << "FAILED: test10" << std::endl;
+    return 1;
+  }
+  if (test11()) {
+    std::cerr << "FAILED: test11" << std::endl;
+    return 1;
+  }
+  if (test12()) {
+    std::cerr << "FAILED: test12" << std::endl;
+    return 1;
+  }
+  if (test13()) {
+    std::cerr << "FAILED: test13" << std::endl;
+    return 1;
+  }
+  if (test14()) {
+    std::cerr << "FAILED: test14" << std::endl;
+    return 1;
+  }
+  if (test15()) {
+    std::cerr << "FAILED: test15" << std::endl;
+    return 1;
+  }
+  if (test16()) {
+    std::cerr << "FAILED: test16" << std::endl;
+    return 1;
+  }
+  if (test17()) {
+    std::cerr << "FAILED: test17" << std::endl;
     return 1;
   }
 

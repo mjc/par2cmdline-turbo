@@ -61,6 +61,33 @@ DiskFile::Failure::~Failure(void)
     file.errorlog->Record(code, message.str(), name);
 }
 
+static bool IsPathSep(char ch)
+{
+#ifdef _WIN32
+  return ch == PATHSEP[0] || ch == ALTPATHSEP[0];
+#else
+  return ch == PATHSEP[0];
+#endif
+}
+
+static std::string::size_type FindLastPathSep(const std::string &path)
+{
+#ifdef _WIN32
+  return path.find_last_of(PATHSEP ALTPATHSEP);
+#else
+  return path.find_last_of(PATHSEP);
+#endif
+}
+
+static bool HasBasePathPrefix(const std::string &basepath, const std::string &filename)
+{
+  if (basepath.empty() || filename.compare(0, basepath.size(), basepath) != 0)
+    return false;
+
+  return IsPathSep(basepath.back()) ||
+         (filename.size() > basepath.size() && IsPathSep(filename[basepath.size()]));
+}
+
 
 #ifdef _WIN32
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -90,11 +117,12 @@ DiskFile::~DiskFile(void)
 bool DiskFile::CreateParentDirectory(std::string _pathname)
 {
   // do we have a path separator in the filename ?
-  std::string::size_type where;
-  if (std::string::npos != (where = _pathname.find_last_of(PATHSEP)) ||
-      std::string::npos != (where = _pathname.find_last_of(ALTPATHSEP)))
+  const std::string::size_type where = FindLastPathSep(_pathname);
+  if (where != std::string::npos)
   {
     std::string path = _pathname.substr(0, where);
+    while (!path.empty() && IsPathSep(path.back()))
+      path.pop_back();
 
     // Handle Windows root path (e.g., "C:" or empty path from "\file")
     // If path is empty or is a drive letter (e.g., "C:"), the root already exists
@@ -438,13 +466,15 @@ std::string DiskFile::GetCanonicalPathname(std::string filename)
 
 std::unique_ptr< std::list<std::string> > DiskFile::FindFiles(std::string path, std::string wildcard, bool recursive, bool followlinks)
 {
+  std::list<std::string> *matches = new std::list<std::string>;
+  if (path.empty())
+    return std::unique_ptr< std::list<std::string> >(matches);
+
   // check path, if not ending with path separator, add one
-  char pathend = *path.rbegin();
-  if (pathend != PATHSEP[0])
+  if (path.back() != PATHSEP[0])
   {
     path += PATHSEP;
   }
-  std::list<std::string> *matches = new std::list<std::string>;
 
   std::wstring wwildcard;
   if (!utf8::Utf8ToWide(path + wildcard, wwildcard))
@@ -583,10 +613,12 @@ bool DiskFile::FileExists(std::string filename)
 
 bool DiskFile::HasLinkedDirectory(const std::string &basepath, const std::string &filename)
 {
-  if (filename.compare(0, basepath.size(), basepath) != 0)
+  if (!HasBasePathPrefix(basepath, filename))
     return true;
 
   std::string::size_type offset = basepath.size();
+  while (offset < filename.size() && IsPathSep(filename[offset]))
+    ++offset;
   for (;;)
   {
     std::string::size_type sep = filename.find(PATHSEP[0], offset);
@@ -631,10 +663,12 @@ bool DiskFile::DirectoryExists(std::string path)
 
 std::unique_ptr< std::list<std::string> > DiskFile::FindDirectories(std::string path)
 {
-  if (*path.rbegin() != PATHSEP[0])
-    path += PATHSEP;
-
   std::list<std::string> *matches = new std::list<std::string>;
+  if (path.empty())
+    return std::unique_ptr< std::list<std::string> >(matches);
+
+  if (path.back() != PATHSEP[0])
+    path += PATHSEP;
 
   std::wstring wwildcard;
   if (!utf8::Utf8ToWide(path + "*", wwildcard))
@@ -700,11 +734,12 @@ DiskFile::~DiskFile(void)
 bool DiskFile::CreateParentDirectory(std::string _pathname)
 {
   // do we have a path separator in the filename ?
-  std::string::size_type where;
-  if (std::string::npos != (where = _pathname.find_last_of(PATHSEP)) ||
-      std::string::npos != (where = _pathname.find_last_of(ALTPATHSEP)))
+  const std::string::size_type where = FindLastPathSep(_pathname);
+  if (where != std::string::npos)
   {
     std::string path = _pathname.substr(0, where);
+    while (!path.empty() && IsPathSep(path.back()))
+      path.pop_back();
 
     // Handle root path - if path is empty, the root already exists
     if (path.empty())
@@ -866,7 +901,24 @@ bool DiskFile::Open(const std::string &_filename, u64 _filesize)
   }
 
   struct stat st;
-  modified = (0 == fstat(fd, &st)) ? ModifiedTime(st) : 0;
+  if (fstat(fd, &st) != 0)
+  {
+    const int error = errno;
+    close(fd);
+    fd = -1;
+    Failure(*this, ecFileOpenFailed, _filename) << "Could not open " << _filename << ": " << strerror(error);
+    return false;
+  }
+  if (!S_ISREG(st.st_mode))
+  {
+    close(fd);
+    fd = -1;
+    Failure(*this, ecFileOpenFailed, _filename) << "Could not open " << _filename << ": "
+      << (S_ISDIR(st.st_mode) ? strerror(EISDIR) : "not a regular file");
+    return false;
+  }
+
+  modified = ModifiedTime(st);
 
   exists = true;
 
@@ -974,72 +1026,76 @@ bool DiskFile::Close(void)
 // Attempt to get the full pathname of the file
 std::string DiskFile::GetCanonicalPathname(std::string filename)
 {
-  // Is the supplied path already an absolute one
-  if (filename.size() == 0 || filename[0] == '/')
+  if (filename.empty())
     return filename;
 
-  // Get the current directory
+  std::string full;
+  if (filename[0] == '/')
+  {
+    full = std::move(filename);
+  }
+  else
+  {
+    // Get the current directory
 #ifdef PATH_MAX
-  char curdir[PATH_MAX];
-  if (0 == getcwd(curdir, sizeof(curdir)))
+    char curdir[PATH_MAX];
+    if (0 == getcwd(curdir, sizeof(curdir)))
 #else
-  // Avoid unconditional use of PATH_MAX (not defined on hurd)
-  char *curdir = get_current_dir_name();
-  if (curdir == NULL)
+    // Avoid unconditional use of PATH_MAX (not defined on hurd)
+    char *curdir = get_current_dir_name();
+    if (curdir == NULL)
 #endif
-  {
-    return filename;
-  }
+    {
+      return filename;
+    }
 
-
-  // Allocate a work buffer and copy the resulting full path into it.
-  char *work = new char[strlen(curdir) + filename.size() + 2];
-  strcpy(work, curdir);
+    full = curdir;
 #ifndef PATH_MAX
-  free(curdir);
+    free(curdir);
 #endif
-  if (work[strlen(work)-1] != '/')
-    strcat(work, "/");
-  strcat(work, filename.c_str());
-
-  char *in = work;
-  char *out = work;
-
-  while (*in)
-  {
-    if (*in == '/')
-    {
-      if (in[1] == '.' && in[2] == '/')
-      {
-        // skip the input past /./
-        in += 2;
-      }
-      else if (in[1] == '.' && in[2] == '.' && in[3] == '/')
-      {
-        // backtrack the output if /../ was found on the input
-        in += 3;
-        if (out > work)
-        {
-          do
-          {
-            out--;
-          } while (out > work && *out != '/');
-        }
-      }
-      else
-      {
-        *out++ = *in++;
-      }
-    }
-    else
-    {
-      *out++ = *in++;
-    }
+    if (full.empty() || full.back() != '/')
+      full += '/';
+    full += filename;
   }
-  *out = 0;
 
-  std::string result = work;
-  delete [] work;
+  std::string result;
+  result.reserve(full.size() + 1);
+
+  std::string::size_type i = 0;
+  while (i < full.size())
+  {
+    if (full[i] == '/')
+    {
+      ++i;
+      continue;
+    }
+
+    const std::string::size_type start = i;
+    while (i < full.size() && full[i] != '/')
+      ++i;
+
+    const std::string::size_type len = i - start;
+    if (len == 1 && full[start] == '.')
+      continue;
+    if (len == 2 && full[start] == '.' && full[start + 1] == '.')
+    {
+      const std::string::size_type slash = result.rfind('/');
+      if (slash != std::string::npos)
+        result.resize(slash);
+      else
+        result.clear();
+      continue;
+    }
+
+    result.push_back('/');
+    result.append(full, start, len);
+  }
+
+  if (result.empty())
+    return "/";
+
+  if (full.back() == '/')
+    result.push_back('/');
 
   return result;
 }
@@ -1087,13 +1143,15 @@ static bool MatchesWildcard(const std::string &name, const std::string &wildcard
 
 std::unique_ptr< std::list<std::string> > DiskFile::FindFiles(std::string path, std::string wildcard, bool recursive, bool followlinks)
 {
+  std::list<std::string> *matches = new std::list<std::string>;
+  if (path.empty())
+    return std::unique_ptr< std::list<std::string> >(matches);
+
   // check path, if not ending with path separator, add one
-  char pathend = *path.rbegin();
-  if (pathend != '/')
+  if (path.back() != '/')
   {
     path += '/';
   }
-  std::list<std::string> *matches = new std::list<std::string>;
 
   if (wildcard.find_first_of("*?") != std::string::npos)
   {
@@ -1199,10 +1257,12 @@ bool DiskFile::FileExists(std::string filename)
 
 bool DiskFile::HasLinkedDirectory(const std::string &basepath, const std::string &filename)
 {
-  if (filename.compare(0, basepath.size(), basepath) != 0)
+  if (!HasBasePathPrefix(basepath, filename))
     return true;
 
   std::string::size_type offset = basepath.size();
+  while (offset < filename.size() && IsPathSep(filename[offset]))
+    ++offset;
   for (;;)
   {
     std::string::size_type sep = filename.find(PATHSEP[0], offset);
@@ -1225,10 +1285,12 @@ bool DiskFile::DirectoryExists(std::string path)
 
 std::unique_ptr< std::list<std::string> > DiskFile::FindDirectories(std::string path)
 {
-  if (*path.rbegin() != '/')
-    path += '/';
-
   std::list<std::string> *matches = new std::list<std::string>;
+  if (path.empty())
+    return std::unique_ptr< std::list<std::string> >(matches);
+
+  if (path.back() != '/')
+    path += '/';
 
   DIR *dirp = opendir(path.c_str());
   if (dirp != 0)
@@ -1309,10 +1371,8 @@ bool DiskFile::Delete(void)
 
 void DiskFile::SplitFilename(std::string filename, std::string &path, std::string &name)
 {
-  std::string::size_type where;
-
-  if (std::string::npos != (where = filename.find_last_of(PATHSEP)) ||
-      std::string::npos != (where = filename.find_last_of(ALTPATHSEP)))
+  const std::string::size_type where = FindLastPathSep(filename);
+  if (where != std::string::npos)
   {
     path = filename.substr(0, where+1);
     name = filename.substr(where+1);
@@ -1327,7 +1387,16 @@ void DiskFile::SplitFilename(std::string filename, std::string &path, std::strin
 void DiskFile::SplitRelativeFilename(std::string filename, std::string basepath, std::string &name)
 {
   name = filename;
-  name.erase(0, basepath.length());
+  if (HasBasePathPrefix(basepath, filename))
+  {
+    std::string::size_type prefix = basepath.length();
+    if (!IsPathSep(basepath.back()))
+    {
+      while (prefix < name.length() && IsPathSep(name[prefix]))
+        ++prefix;
+    }
+    name.erase(0, prefix);
+  }
 }
 
 #ifdef _WIN32
@@ -1362,19 +1431,27 @@ static bool IsSameDirectory(const std::wstring &first, const std::wstring &secon
 
 bool DiskFile::IsUnderBasePath(const std::string &basepath, std::string &filename)
 {
-  if (filename.compare(0, basepath.size(), basepath) == 0)
+  if (HasBasePathPrefix(basepath, filename))
     return true;
 
 #ifdef _WIN32
+  if (basepath.empty())
+    return false;
+
   // Found by its separators, as a letter can take a different number of bytes
   // in the other case
+  const bool trailing = IsPathSep(basepath.back());
   std::string::size_type end = 0;
-  for (auto count = std::count(basepath.begin(), basepath.end(), PATHSEP[0]); count > 0; --count)
+  auto count = std::count_if(basepath.begin(), basepath.end(), IsPathSep);
+  if (!trailing)
+    ++count;
+  for (; count > 0; --count)
   {
-    end = filename.find(PATHSEP[0], end);
+    end = filename.find_first_of(PATHSEP ALTPATHSEP, end);
     if (end == std::string::npos)
       return false;
-    ++end;
+    if (count > 1 || trailing)
+      ++end;
   }
 
   std::wstring wbasepath;
