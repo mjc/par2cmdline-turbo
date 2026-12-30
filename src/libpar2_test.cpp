@@ -3588,6 +3588,57 @@ int testAddPar2UnicodeRestarts()
   return ok ? 0 : 1;
 }
 
+// Re-adding a known PAR2 file with volumes=false while another file is cut
+// must not latch known->second so a later AddPar2File(par, true) loads volumes.
+int testVolumesFlagLatch()
+{
+  const std::string name = "libpar2_vol_latch";
+  const std::string data = name + ".data";
+  const std::string other = name + ".other";
+  const std::string setpar = name + ".par2";
+  const std::string volpar = name + ".vol0+1.par2";
+  const std::string otherpar = name + "_other.par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {data, other, setpar, volpar, otherpar})
+      remove(f.c_str());
+  };
+  cleanup();
+
+  WriteTestFile(data, TestData(4096, 37));
+  WriteTestFile(other, TestData(512, 91));
+  WriteSet(otherpar, {other}, 0);
+
+  Par2Creator creator("");
+  creator.SetSourceFiles({data});
+  creator.SetBlockSize(4096);
+  creator.SetRecoveryBlockCount(1);
+  creator.SetRecoveryFileScheme(scUniform, 1);
+
+  Par2Verifier verifier("");
+  Par2SetInfo info{};
+  bool ok = creator.Create(setpar) == eSuccess
+            && verifier.AddPar2File(setpar, false) == eSuccess;
+  if (ok)
+  {
+    verifier.Cancel();
+    ok = verifier.AddPar2File(otherpar, false) == eCancelled;
+    verifier.ClearCancel();
+  }
+  if (ok)
+  {
+    ok = verifier.AddPar2File(setpar, false) == eSuccess
+         && verifier.AddPar2File(otherpar, false) == eSuccess
+         && verifier.AddPar2File(setpar, true) == eSuccess
+         && verifier.GetSetInfo(&info)
+         && info.recoveryblockcount == 1;
+    if (!ok)
+      std::cerr << "recoveryblockcount=" << info.recoveryblockcount << ", expected 1" << std::endl;
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3760,6 +3811,11 @@ int main() {
 
   if (testAddPar2UnicodeRestarts()) {
     std::cerr << "FAILED: testAddPar2UnicodeRestarts" << std::endl;
+    return 1;
+  }
+
+  if (testVolumesFlagLatch()) {
+    std::cerr << "FAILED: testVolumesFlagLatch" << std::endl;
     return 1;
   }
 
