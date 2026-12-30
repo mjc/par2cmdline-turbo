@@ -1863,6 +1863,19 @@ int test12() {
     return 1;
   }
 
+  // Two separate version flags must include copyright text just like -VV.
+  const char *double_version_cases[][3] = {
+    {"par2", "-V", "-V"},
+    {"par2", "--version", "--version"},
+  };
+  for (const char *const *argv : double_version_cases) {
+    std::ostringstream sout, serr;
+    CommandLine cl(sout, serr);
+    if (!cl.Parse(3, argv) || sout.str().find("Copyright") == std::string::npos) {
+      std::cerr << "test12 expected Copyright for " << argv[1] << " " << argv[2] << std::endl;
+      return 1;
+    }
+  }
 
   return 0;
 }
