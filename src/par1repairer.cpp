@@ -764,6 +764,19 @@ bool Par1Repairer::VerifyDataFile(DiskFile *diskfile, Par1RepairerSourceFile *so
 
   if (filesize == 0)
   {
+    if (sourcefile != 0 && sourcefile->FileSize() == 0)
+    {
+      MD5Hash emptyhash = FinalMD5(*NewMD5Stream(backends));
+      if (sourcefile->HashFull() == emptyhash &&
+          (ignore16kfilehash || sourcefile->Hash16k() == emptyhash))
+      {
+        sourcefile->SetCompleteFile(diskfile);
+        if (noiselevel > nlSilent)
+          sout << "Target: \"" << name << "\" - found." << std::endl;
+        return true;
+      }
+    }
+
     if (noiselevel > nlSilent)
     {
       sout << "Target: \"" << name << "\" - empty." << std::endl;
