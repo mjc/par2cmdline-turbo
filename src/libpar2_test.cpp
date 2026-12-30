@@ -3745,6 +3745,77 @@ int testDoRepairDamagedRangesSync()
   return ok ? 0 : 1;
 }
 
+// If impl->Add throws std::bad_alloc inside Par2Verifier::Restart(),
+// state->restarting must reset so Cancel() forwards and the observer must be
+// restored on impl.
+int testRestartBadAlloc()
+{
+  const std::string name = "libpar2_restart_oom";
+  const std::string datafile = name + ".data";
+  const std::string setpar = name + ".par2";
+  const std::string volpar = name + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {datafile, setpar, volpar})
+      remove(f.c_str());
+  };
+  cleanup();
+
+  WriteTestFile(datafile, TestData(4096, 67));
+  Par2Creator creator("");
+  creator.SetSourceFiles({datafile});
+  creator.SetBlockSize(4096);
+  creator.SetRecoveryBlockCount(1);
+  creator.SetRecoveryFileScheme(scUniform, 1);
+  if (creator.Create(setpar) != eSuccess)
+  {
+    cleanup();
+    return 1;
+  }
+
+  std::atomic<bool> arm(false);
+  std::atomic<bool> threw(false);
+  struct Observer : public Par2Observer
+  {
+    std::atomic<bool> &arm;
+    int filedone = 0;
+    explicit Observer(std::atomic<bool> &a) : arm(a) {}
+    void OnSetInfo(const Par2SetInfo &) override { arm.store(true); }
+    void OnFileDone(Phase, const Par2FileResult &) override { ++filedone; }
+  } observer(arm);
+
+  Backends backends;
+  backends.md5stream = [&arm, &threw]() -> std::unique_ptr<MD5Stream> {
+    bool expected = false;
+    if (arm.load() && threw.compare_exchange_strong(expected, true))
+      throw std::bad_alloc();
+    return nullptr;
+  };
+
+  Par2Verifier verifier("", backends);
+  verifier.SetObserver(&observer);
+
+  bool ok = verifier.VerifyFile(datafile) == eInsufficientCriticalData
+            && verifier.AddPar2File(setpar, false) == eMemoryError
+            && threw.load();
+  if (ok)
+  {
+    verifier.Cancel();
+    const Result after_cancel = verifier.AddPar2File(volpar, false);
+    verifier.ClearCancel();
+    const int before_done = observer.filedone;
+    const Result after_clear = verifier.AddPar2File(volpar, false);
+    ok = after_cancel == eCancelled
+         && after_clear == eSuccess
+         && observer.filedone > before_done;
+    if (!ok)
+      std::cerr << "after_cancel=" << after_cancel << " after_clear=" << after_clear
+                << " filedone_delta=" << (observer.filedone - before_done) << std::endl;
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3932,6 +4003,11 @@ int main() {
 
   if (testDoRepairDamagedRangesSync()) {
     std::cerr << "FAILED: testDoRepairDamagedRangesSync" << std::endl;
+    return 1;
+  }
+
+  if (testRestartBadAlloc()) {
+    std::cerr << "FAILED: testRestartBadAlloc" << std::endl;
     return 1;
   }
 
