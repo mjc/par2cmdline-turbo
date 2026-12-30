@@ -2189,6 +2189,36 @@ int test19() {
   return 0;
 }
 
+// Single-file create fallback must reject a file outside -B basepath.
+int test20() {
+#ifdef _WIN32
+  ::CreateDirectoryW(L"test20_otherdir", NULL);
+#else
+  mkdir("test20_otherdir", 0755);
+#endif
+  std::ofstream("test20_input.txt") << "outside basepath\n";
+
+  std::ostringstream sout, serr;
+  CommandLine cl(sout, serr);
+  const char *argv[] = {"par2", "create", "-B", "test20_otherdir", "test20_input.txt"};
+  const bool ok = cl.Parse(5, argv);
+
+  remove("test20_input.txt");
+#ifdef _WIN32
+  ::RemoveDirectoryW(L"test20_otherdir");
+#else
+  rmdir("test20_otherdir");
+#endif
+
+  if (ok) {
+    std::cerr << "test20 expected Parse to reject file outside -B basepath"
+              << ", got basepath=\"" << cl.GetBasePath() << "\""
+              << ", extrafiles.size()=" << cl.GetExtraFiles().size() << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
 
@@ -2252,6 +2282,10 @@ int main() {
   }
   if (test19()) {
     std::cerr << "FAILED: test19" << std::endl;
+    return 1;
+  }
+  if (test20()) {
+    std::cerr << "FAILED: test20" << std::endl;
     return 1;
   }
 
