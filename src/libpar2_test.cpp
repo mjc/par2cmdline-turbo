@@ -3470,6 +3470,46 @@ int testPaddedSlices()
   return ok ? 0 : 1;
 }
 
+// VerifyFile finding the target file complete clears any stale renamedlist
+// entry left by an earlier scan of a copy under another name.
+int testStaleRenamedList()
+{
+  const std::string name = "libpar2_stale_renamed";
+  const std::string target = name + ".data";
+  const std::string copy = name + ".copy";
+  const std::string par = name + ".par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {target, copy, par})
+      remove(f.c_str());
+  };
+  cleanup();
+
+  const std::string data = TestData(4096, 71);
+  WriteTestFile(target, data);
+  WriteTestFile(copy, data);
+  WriteSet(par, {target}, 1);
+  remove(target.c_str());
+
+  Par2Verifier verifier("");
+  bool ok = verifier.AddPar2File(par) == eSuccess;
+  if (ok)
+  {
+    verifier.VerifyFile(copy);
+    WriteTestFile(target, data);
+    verifier.VerifyFile(target);
+    Par2VerifyResult vr{};
+    ok = verifier.GetVerifyResult(&vr)
+         && vr.completefilecount == 1
+         && vr.renamedfilecount == 0
+         && verifier.GetRenamedFiles().empty();
+    if (!ok)
+      std::cerr << "complete=" << vr.completefilecount << " renamed=" << vr.renamedfilecount
+                << " renamedlist=" << verifier.GetRenamedFiles().size() << std::endl;
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3632,6 +3672,11 @@ int main() {
 
   if (testPaddedSlices()) {
     std::cerr << "FAILED: testPaddedSlices" << std::endl;
+    return 1;
+  }
+
+  if (testStaleRenamedList()) {
+    std::cerr << "FAILED: testStaleRenamedList" << std::endl;
     return 1;
   }
 
