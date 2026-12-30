@@ -2178,10 +2178,15 @@ bool Par2Repairer::MatchDataFile(DiskFile *diskfile, Par2RepairerSourceFile *&so
 
     if (matchtype == eFullMatch)
     {
-      // We found a perfect match.
-      sourcefile->SetCompleteFile(diskfile);
+      std::lock_guard<std::mutex> claim(blockClaimMutex);
+      if (sourcefile->GetCompleteFile() == 0)
+      {
+        // We found a perfect match.
+        sourcefile->SetCompleteFile(diskfile);
 
-      return true;
+        return true;
+      }
+      result.complete = false;
     }
   }
 
