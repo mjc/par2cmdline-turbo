@@ -3575,6 +3575,9 @@ struct TestTempDir {
 
 template <typename Fn>
 static bool RunForkGuarded(Fn fn) {
+#ifdef _WIN32
+  return fn();
+#else
   std::cout.flush();
   std::cerr.flush();
   const pid_t pid = fork();
@@ -3589,6 +3592,7 @@ static bool RunForkGuarded(Fn fn) {
   int status = 0;
   while (waitpid(pid, &status, 0) < 0) {}
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
 }
 
 // In-place repair must refuse to open a target file through a symlinked subdir.
