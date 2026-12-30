@@ -136,6 +136,7 @@ Result Par1Repairer::Process(const size_t memorylimit,
 try
 {
   // Determine the searchpath from the location of the main PAR file
+  parfilename = DiskFile::GetCanonicalPathname(parfilename);
   std::string name;
   DiskFile::SplitFilename(parfilename, searchpath, name);
 
@@ -296,6 +297,8 @@ catch (...)
 
 bool Par1Repairer::LoadRecoveryFile(std::string filename)
 {
+  filename = DiskFile::GetCanonicalPathname(filename);
+
   // Skip the file if it has already been processed
   if (diskfilemap.Find(filename) != 0)
   {
