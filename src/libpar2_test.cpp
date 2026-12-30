@@ -18,6 +18,7 @@
 //  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 
 
+#include <cstdint>
 #include <iostream>
 #include <fstream>
 #include <iterator>
@@ -3470,6 +3471,20 @@ int testPaddedSlices()
   return ok ? 0 : 1;
 }
 
+int testVerificationPacketOverflow() {
+#if SIZE_MAX <= 0xffffffffu
+  VerificationPacket vp;
+  if (vp.Create(214748365u)) {
+    std::cerr << "VerificationPacket::Create(214748365u) overflowed 32-bit size_t" << std::endl;
+    return 1;
+  }
+  return 0;
+#else
+  std::cout << "SKIP: testVerificationPacketOverflow (64-bit size_t)" << std::endl;
+  return 0;
+#endif
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3632,6 +3647,11 @@ int main() {
 
   if (testPaddedSlices()) {
     std::cerr << "FAILED: testPaddedSlices" << std::endl;
+    return 1;
+  }
+
+  if (testVerificationPacketOverflow()) {
+    std::cerr << "FAILED: testVerificationPacketOverflow" << std::endl;
     return 1;
   }
 
