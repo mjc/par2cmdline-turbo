@@ -13,7 +13,9 @@ package gf16 where
 lean_lib GF16 where
   roots := #[`GF16]
 
--- Running lake build generate_ref also builds the program that prints
--- the C++ header. Building it alone does not overwrite the checked-in file.
+-- Running lake build generate_ref builds the program that prints the C++
+-- header without running GF16.lean's #guard_msgs axiom checks. Use
+-- lake build or lake build GF16 generate_ref for both. Building it alone
+-- does not overwrite the checked-in file.
 lean_exe generate_ref where
   root := `GF16.Generate

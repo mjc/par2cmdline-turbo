@@ -9,7 +9,7 @@
   Pick recovery exponent 1 so each constant stays unchanged.
 
     input word    factor    contribution using Field.lean
-    0x8000          2       0x100B    (the shift example in Poly.lean)
+    0x8000          2       0x100B    (shiftStep in Field.lean; Poly.lean has the long-division example)
     0x0003          4       0x000C    (shift left twice)
 
   The recovery word is the “sum of the contributions from each input slice”.
@@ -252,8 +252,12 @@ theorem gfMul_one_left {a : Nat} (ha : a < 0x10000) : gfMul 1 a = a := by
 
 -- Start at 1 and repeatedly multiply by the same nonzero word.
 -- Count the steps until we first reach 1 again. That count is the
--- word's multiplicative order. To check large powers,
--- reuse the squarings from Field.lean. Each doubles the exponent.
+-- word's multiplicative order. The spec avoids shorter-cycle constants
+-- because they can prevent recovery matrices from being invertible;
+-- order 65,535 removes that cause without guaranteeing every recovery
+-- set works (for example, constants 2 and 16 with recovery exponents 0
+-- and 21845 both yield 350, giving a singular matrix). To check large
+-- powers, reuse the squarings from Field.lean. Each doubles the exponent.
 -- For example, gfPow_2_p4 uses exponent 2^4 = 16 and yields 4107.
 private theorem gfMul_eq_sm {a b c : Nat} (ha : a < 0x10000) (hb : b < 0x10000)
     (h : shiftXorMul a b = c) : gfMul a b = c := by
@@ -599,14 +603,16 @@ theorem isValidExp_iff_coprime (e : Nat) :
 def validExponents : List Nat := (List.range 65535).filter isValidExp
 
 /-- The 32768 PAR2 input constants, in order of increasing exponent.
-    Marked `noncomputable` to avoid calling the quadratic spec definition at runtime;
-    use `fastInputConstants` (proven equal via `fastInputConstants_eq`). -/
+    `noncomputable` prevents compiled code from calling the slow quadratic
+    spec definition; `Generate.lean` provides `fastInputConstants` (proven
+    equal via `fastInputConstants_eq`). -/
 noncomputable def inputConstants : List Nat := validExponents.map (gfPow 2)
 
 -- The spec says “There are 32768 valid constants.” We can check the
 -- count without evaluating thousands of powers. Count the exponents
 -- that pass, then show their powers stay distinct.
-/-- Count multiples of `d > 0` in `[0, n)`: equals `(n + d - 1) / d` (and `n / d` when `d ∣ n`). -/
+/-- Count multiples of `d > 0` in `[0, n)`. Only the multiple-of-`d` case
+    `countMult (d * t) d = t` is proved here (`countMult_mul`). -/
 private def countMult (n d : Nat) : Nat :=
   ((List.range n).filter (fun x => x % d == 0)).length
 
@@ -684,9 +690,11 @@ private theorem sum_count_dvd (d : Nat) (hd : 0 < d) (hdvd : d ∣ 65535) :
   rw [← hmul, countMult_mul d _ hd, Nat.mul_div_cancel_left _ hd]
 
 -- Start with 65535 candidates. Subtract each group of failures.
--- This subtracts 15 twice, so add the overlaps back. Correct for triple
--- and four-way overlaps the same way. The expression hpt checks the
--- accounting for one candidate x. ind gives 1 for a match and 0 otherwise.
+-- This subtracts multiples of 15 twice, so add the overlaps back. Correct
+-- for triple and four-way overlaps the same way. The expression hpt checks
+-- the accounting for one candidate x. ind gives 1 for a match and 0
+-- otherwise. φ(65535) is Euler's totient: the count of numbers in
+-- [0, 65535) coprime to 65535.
 /-- Fast kernel proof that `φ(65535) = 32768` via inclusion-exclusion on
     `65535 = 3 * 5 * 17 * 257`. -/
 theorem validExponents_length : validExponents.length = 32768 := by
@@ -773,6 +781,10 @@ theorem inputConstants_nodup : inputConstants.Nodup := by
 -- Why do the tests select exactly the right constants? Multiplying
 -- by 2^e advances e positions at a time in the run of powers of 2.
 -- For example, steps of 3 get back to 1 after just 21845 steps.
+-- Order 65,535 avoids shorter cycles that can make recovery matrices
+-- singular, though it does not guarantee invertibility on its own:
+-- constants 2 and 16 with recovery exponents 0 and 21845 both yield
+-- 350, making the 2x2 matrix singular.
 /-- A power `2^e` has multiplicative order `65535` if and only if `isValidExp e = true`. -/
 theorem order_65535_iff_isValidExp (e : Nat) :
     (gfPow (gfPow 2 e) 65535 = 1 ∧ ∀ k, 0 < k → k < 65535 → gfPow (gfPow 2 e) k ≠ 1) ↔
@@ -826,7 +838,7 @@ theorem inputConstants_order_65535 {c : Nat} (hc : c ∈ inputConstants) :
 -- Now return to the example at the top. If the second input is lost,
 -- XOR the known first contribution into 0x1007. That leaves 0x000C.
 -- Multiply by the inverse of 4 to recover 0x0003. The proof below
--- generalizes the last step to many words and many missing inputs.
+-- generalizes this recovery step to many words and many missing inputs.
 /-! ### Conditional repair correctness theorem -/
 
 -- gfSum adds words. We need to split and reorder sums because a
@@ -908,14 +920,17 @@ theorem matVec_matVec {r k c : Nat} (A : Fin r → Fin k → GF16)
   exact (GF16.mul_assoc (A i l) (B l j) (x j)).symm
 
 -- Read hinv as a requirement on the proposed decoder R. In the example
--- E_used could have rows [1, 0] and [2, 4], and the desired row is [0, 1].
--- The proof accepts any tables satisfying the equality. It leaves open
--- how to construct the PAR2 rows, find R, or decide whether R exists.
+-- E_used could have rows [1, 0] (the surviving first input) and [2, 4]
+-- (the recovery slice), and the desired row is [0, 1] (the missing
+-- second input). The proof accepts any tables satisfying the equality.
+-- It leaves open how to construct the PAR2 rows, find R, or decide
+-- whether R exists.
 /-- Conditional repair correctness theorem:
-    Let `E_used` be the encoding rows for the surviving inputs and chosen
-    recovery blocks, and `E_missing` the identity rows selecting the missing
-    inputs. If `R * E_used = E_missing`, then applying `R` to the available
-    data `E_used * x` restores every missing block for every possible input `x`. -/
+    For any matrices `E_used`, `E_missing`, and `R` with `R * E_used = E_missing`,
+    applying `R` to `E_used * x` yields `E_missing * x` for every `x` (where `x`
+    holds one word per slice). `repair_correct` does not require `E_missing` to
+    consist of identity rows; `repair_restores_missing_blocks` supplies
+    `identityRows` to select the missing slices. -/
 theorem repair_correct {n u m : Nat}
     (E_used : Fin u → Fin n → GF16)
     (E_missing : Fin m → Fin n → GF16)
@@ -927,7 +942,7 @@ theorem repair_correct {n u m : Nat}
 
 -- A row like [0, 1] returns just the second input. The proof checks
 -- that the selected column occurs once and all other terms are zero.
-/-- Single-row identity selector helper: `E_missing` with row `i` selecting input `idx i`. -/
+/-- m-row identity selector helper: `E_missing` with row `i` selecting input `idx i`. -/
 def identityRows {n m : Nat} (idx : Fin m → Fin n) : Fin m → Fin n → GF16 :=
   fun i j => if j = idx i then GF16.one else GF16.zero
 

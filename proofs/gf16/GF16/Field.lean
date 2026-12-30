@@ -24,8 +24,11 @@ import GF16.Poly
 
 namespace GF16Proof
 
--- Leading zeros change nothing. The 17th bit marks where reduction
--- starts. Bits 12, 3, 1 and 0 tell us which lower bits to toggle.
+-- Leading zeros change nothing. Bit 16 (the 17th bit from the right) marks
+-- where reduction starts. Bits 12, 3, 1 and 0 tell us which lower bits to
+-- toggle. (The PAR 2.0 spec calls 0x0001100B the "generator"; here we call
+-- it the divisor or defining polynomial to keep it separate from 2, which
+-- is a multiplicative generator of order 65535.)
 /-- The PAR2 defining polynomial `x^16 + x^12 + x^3 + x + 1`. -/
 def poly : Nat := 0x1100B
 
@@ -123,9 +126,9 @@ theorem pPowSpec_mul (m a i j : Nat) (hm : m ≠ 0) :
   | succ j ih =>
     rw [Nat.mul_succ, pPowSpec_add m a (i * j) i hm, ih, pPowSpec]
 
--- Squaring (a + b) gives a² + ab + ba + b². The middle two terms
--- are identical and cancel under XOR. This makes squaring especially
--- useful for checking the divisor.
+-- Squaring (a + b) gives a² + ab + ba + b². In characteristic 2 (meaning
+-- 1 + 1 = 0, so a term added to itself cancels under XOR), the middle two
+-- terms vanish. This makes squaring especially useful for checking the divisor.
 /-- `a ↦ a^2 mod m` is additive in characteristic 2. -/
 theorem pPow2_xor_mod (a b m : Nat) (hm : m ≠ 0) :
     pRem (pMul (a ^^^ b) (a ^^^ b)) m =
@@ -137,8 +140,9 @@ theorem pPow2_xor_mod (a b m : Nat) (hm : m ≠ 0) :
   rw [hsimp, pRem_xor _ _ _ hm]
 
 -- Each squaring doubles the exponent. Starting at x we get x², x⁴,
--- x⁸ and so on. frobPow counts squarings. The next proofs show we
--- can split the count into stages and square sums and products in parts.
+-- x⁸ and so on. frobPow counts squarings (the Frobenius map in
+-- characteristic 2). The next proofs show we can split the count into
+-- stages and square sums and products in parts.
 /-- Repeated squaring `k` times modulo `m`: computes `a^(2^k) mod m`. -/
 def frobPow (m a : Nat) : Nat → Nat
   | 0 => pRem a m
@@ -741,7 +745,9 @@ private theorem frob_rem_bound {f d t r : Nat} (hf0 : f ≠ 0) (hd : f.log2 = d)
     rwa [hreq] at hsub
   exact frob_small_bound hf0 hd hxr hr_lt hr_pos
 
--- Rabin's test uses these two checks to rule out smaller factors.
+-- Rabin's irreducibility test makes two checks: 16 squarings return x,
+-- and x^(2^8) + x shares no factor with poly. (The two helpers above
+-- use those checks to rule out smaller factors.)
 -- Now check PAR2's actual divisor. Starting with x (the word 2), each
 -- sq line squares the previous result. After eight steps we get 2863.
 -- XOR with the starting 2 gives 2861. After sixteen we are back at 2.
@@ -963,7 +969,9 @@ end GF16
 
 -- A structure groups related facts under one name. Read FieldLaws
 -- as a checklist. gf16FieldLaws fills each entry with a proof above.
--- Reference.lean uses these rules to combine words from several slices.
+-- Reference.lean uses the addition and multiplication rules above
+-- (not gf16FieldLaws or exists_inv itself) to combine words from
+-- several slices.
 /-- Pure-Lean bundle of field axioms for a characteristic-2 field. -/
 structure FieldLaws (α : Type) (zero one : α) (add mul : α → α → α) : Prop where
   add_comm    : ∀ a b : α, add a b = add b a

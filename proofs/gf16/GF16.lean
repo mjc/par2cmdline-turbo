@@ -23,8 +23,13 @@
     4. Generate.lean   Produce the same constants with a single pass.
 
   The checked-in header lets C++ use the values without installing Lean.
-  These proofs concern the definitions here. They do not check a C++ build,
-  the text emitted by the generator, or how a decoder finds its factors.
+  What is covered here:
+    - GF(2^16) arithmetic mod 0x1100B (shift-and-XOR, irreducibility, inverses)
+    - the 31-power reference multiply (`kPow2`)
+    - the 32,768 order-65535 input constants (`kInputConstants`) and the
+      linear-time generator list matching them
+    - conditional recovery: if `R * E_used` equals the identity rows
+      selecting the missing slices, `R` restores each missing word
 -/
 import GF16.Poly
 import GF16.Field
@@ -99,8 +104,8 @@ info: 'GF16Proof.refMul_eq_shiftXorMul' depends on axioms: [propext, Classical.c
 #guard_msgs in
 #print axioms GF16Proof.refMul_eq_shiftXorMul
 
--- Does the rule for choosing constants cover the whole cycle exactly
--- as intended? Check its length, distinctness and the order of each word.
+-- Does the rule for choosing constants scan the whole cycle and keep the
+-- right 32768? Check its length, distinctness and the order of each word.
 /--
 info: 'GF16Proof.two_order_65535' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/

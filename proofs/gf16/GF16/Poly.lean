@@ -9,11 +9,13 @@
   two-byte word from each input slice, multiplies each word by a factor,
   then adds the results. The spec calls for a “16-bit Galois Field (GF)
   with generator 0x0001100B”. That tells us which arithmetic to use.
-  It leaves the choice of algorithms to us.
+  It leaves the choice of algorithms to us. These proofs start from 16-bit
+  words; anything else is out of scope.
 
   Start with the bits. Number them from the right, starting at zero.
-  Write a term x^k for each bit k that is on. The letter x just keeps
-  track of the position. We never have to pick a number to put in for x.
+  Write a term x^k for each bit k that is on (using x^0 = 1 and x^1 = x).
+  The letter x just keeps track of the position. We never have to pick
+  a number to put in for x.
 
     bits      positions     polynomial (the list of terms added together)
     0011      0, 1          1 + x
@@ -22,7 +24,7 @@
 
   GF(2) means we add the bits in each position modulo two. That is,
   keep the low bit of the sum and discard the carry. Two ones give zero,
-  so two copies of a term cancel. Look at the rightmost column above.
+  so two copies of a term cancel. Look at the rightmost bit.
   Both inputs have a one there and the result has a zero. In full,
   adding the first two rows gives the third. This is bitwise XOR (^^^).
   Adding the same row again undoes the addition, so subtraction is XOR too.
@@ -36,14 +38,18 @@
 
   Reading Lean
     Nat holds a nonnegative integer. We use its bits and let intermediate
-    results grow as wide as needed. In Lean code ^ means raising to a power.
+    results grow as wide as needed. In Lean code ^ means raising to a power
+    (unlike C++, where ^ is XOR; Lean writes ^^^ for XOR).
     A def gives a rule. A theorem states a claim, followed by its proof.
-    Read up to := by first. The indented lines tell Lean how to check it.
+    Read up to := (often := by) first. What follows tells Lean how to check it.
     Names in braces are inputs Lean can infer. A name like ha labels a
     fact about a. For example, (ha : a ≠ 0) means we assume a is nonzero.
-    Read pMul a b like a function call pMul(a, b). A let gives a name
-    to a value. A have gives a name to an intermediate fact. An obtain
-    unpacks a fact into parts that we can use separately.
+    Read → as “implies” (or “maps input to output”), ∀ as “for every”, and
+    Nat × Nat as a pair of two Nats. Read pMul a b like a function call
+    pMul(a, b). A let gives a name to a value. A have gives a name to an
+    intermediate fact. An obtain or rcases splits a value or fact into
+    cases or parts. ▸ rewrites along an equality, and .mp / .mpr select
+    the forward or backward direction of ↔.
 -/
 
 namespace GF16Proof
@@ -320,7 +326,7 @@ theorem pMul_assoc (a b c : Nat) : pMul (pMul a b) c = pMul a (pMul b c) := by
 -- The degree is the highest occupied position. For example, 0101 has
 -- degree 2. Lean calls that position log2. The zero pattern has no top
 -- bit, which is why these proofs often ask for evidence that p ≠ 0.
-/-- Degree helpers: `p ≠ 0 → 2 ^ p.log2 ≤ p ∧ p < 2 ^ (p.log2 + 1)`. -/
+/-- For `p ≠ 0`, bit `p.log2` (the highest set bit) is `true`. -/
 theorem testBit_log2 {p : Nat} (hp : p ≠ 0) : p.testBit p.log2 = true := by
   rw [Nat.testBit_eq_decide_div_mod_eq]
   have h1 : 2 ^ p.log2 ≤ p := Nat.log2_self_le hp
@@ -463,8 +469,7 @@ theorem log2_le_of_pDvd {d a : Nat} (ha : a ≠ 0) (hd : pDvd d a) : d.log2 ≤ 
 -- For example, multiplying 0x8000 by 2 gives 0x10000 before division.
 -- The divisor 0x1100B already lines up. One XOR gives 0x100B, which
 -- fits in 16 bits. Simply dropping the high bit would have given zero.
-/-- Polynomial Euclidean division over GF(2): returns `(q, r)` with
-    `a = pMul b q ^^^ r` and `r < 2 ^ b.log2` (for `b ≠ 0`). -/
+-- Recursive loop helper for pDivMod.
 def pDivModGo (fuel a b q : Nat) : Nat × Nat :=
   match fuel with
   | 0 => (q, a)
@@ -477,6 +482,8 @@ def pDivModGo (fuel a b q : Nat) : Nat × Nat :=
 -- fuel counts steps left. Clearing a top bit each time gives us enough
 -- steps. The b = 0 case gives the function a value on every input.
 -- The division guarantees below require a nonzero divisor.
+/-- Polynomial Euclidean division over GF(2): returns `(q, r)` with
+    `a = pMul b q ^^^ r` and `r < 2 ^ b.log2` (for `b ≠ 0`). -/
 def pDivMod (a b : Nat) : Nat × Nat :=
   if b = 0 then (0, a)
   else pDivModGo (a.log2 + 2) a b 0
@@ -560,7 +567,7 @@ theorem pRem_lt_pow2 (a b : Nat) (hb : b ≠ 0) : pRem a b < 2 ^ b.log2 := by
     · exact (Nat.log2_lt hz).mp hlt
 
 -- There is only one possible remainder. If two answers differ by a
--- multiple of b, their XOR would have to reach the top bit of b.
+-- nonzero multiple of b, their XOR would have to reach the top bit of b.
 -- Both answers are already too short, so their XOR must be zero.
 theorem pRem_unique {b r1 r2 : Nat}
     (hr1 : r1 < 2 ^ b.log2) (hr2 : r2 < 2 ^ b.log2)
@@ -662,8 +669,7 @@ theorem pRem_pMul_right (a b m : Nat) (hm : m ≠ 0) :
 -- rebuild it from the original inputs as (s times a) XOR (t times b).
 -- When r1 reaches zero, return r0 and its multipliers. Field.lean shows
 -- when that last nonzero value must be 1.
-/-- Extended Euclidean algorithm in GF(2)[x]:
-    returns `(g, u, v)` such that `pMul u a ^^^ pMul v b = g`, `pDvd g a`, `pDvd g b`. -/
+-- Recursive loop helper for pEgcd.
 def pEgcdGo (fuel r0 r1 s0 s1 t0 t1 : Nat) : Nat × Nat × Nat :=
   match fuel with
   | 0 => (r0, s0, t0)
@@ -674,6 +680,8 @@ def pEgcdGo (fuel r0 r1 s0 s1 t0 t1 : Nat) : Nat × Nat × Nat :=
       pEgcdGo fuel' r1 qr.2 s1 (s0 ^^^ pMul qr.1 s1) t1 (t0 ^^^ pMul qr.1 t1)
 
 -- Initially r0 is a (multipliers 1, 0) and r1 is b (0, 1).
+/-- Extended Euclidean algorithm in GF(2)[x]:
+    returns `(g, u, v)` such that `pMul u a ^^^ pMul v b = g`, `pDvd g a`, `pDvd g b`. -/
 def pEgcd (a b : Nat) : Nat × Nat × Nat :=
   pEgcdGo (b.log2 + 3) a b 1 0 0 1
 
