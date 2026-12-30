@@ -70,6 +70,15 @@ static bool IsPathSep(char ch)
 #endif
 }
 
+static std::string::size_type FindLastPathSep(const std::string &path)
+{
+#ifdef _WIN32
+  return path.find_last_of(PATHSEP ALTPATHSEP);
+#else
+  return path.find_last_of(PATHSEP);
+#endif
+}
+
 static bool HasBasePathPrefix(const std::string &basepath, const std::string &filename)
 {
   if (basepath.empty() || filename.compare(0, basepath.size(), basepath) != 0)
@@ -108,9 +117,8 @@ DiskFile::~DiskFile(void)
 bool DiskFile::CreateParentDirectory(std::string _pathname)
 {
   // do we have a path separator in the filename ?
-  std::string::size_type where;
-  if (std::string::npos != (where = _pathname.find_last_of(PATHSEP)) ||
-      std::string::npos != (where = _pathname.find_last_of(ALTPATHSEP)))
+  const std::string::size_type where = FindLastPathSep(_pathname);
+  if (where != std::string::npos)
   {
     std::string path = _pathname.substr(0, where);
     while (!path.empty() && IsPathSep(path.back()))
@@ -722,9 +730,8 @@ DiskFile::~DiskFile(void)
 bool DiskFile::CreateParentDirectory(std::string _pathname)
 {
   // do we have a path separator in the filename ?
-  std::string::size_type where;
-  if (std::string::npos != (where = _pathname.find_last_of(PATHSEP)) ||
-      std::string::npos != (where = _pathname.find_last_of(ALTPATHSEP)))
+  const std::string::size_type where = FindLastPathSep(_pathname);
+  if (where != std::string::npos)
   {
     std::string path = _pathname.substr(0, where);
     while (!path.empty() && IsPathSep(path.back()))
@@ -1356,10 +1363,8 @@ bool DiskFile::Delete(void)
 
 void DiskFile::SplitFilename(std::string filename, std::string &path, std::string &name)
 {
-  std::string::size_type where;
-
-  if (std::string::npos != (where = filename.find_last_of(PATHSEP)) ||
-      std::string::npos != (where = filename.find_last_of(ALTPATHSEP)))
+  const std::string::size_type where = FindLastPathSep(filename);
+  if (where != std::string::npos)
   {
     path = filename.substr(0, where+1);
     name = filename.substr(where+1);
