@@ -2219,6 +2219,66 @@ int test20() {
   return 0;
 }
 
+// "--" must protect "@<file>" and bare "@" from list-file parsing.
+int test21() {
+  std::ofstream("@test21_input.txt") << "literal at-prefixed file\n";
+  std::ofstream("@") << "literal bare at file\n";
+  std::ofstream("test21_decoy.txt") << "decoy list entry\n";
+
+  bool failed = false;
+
+  {
+    std::ostringstream sout, serr;
+    CommandLine cl(sout, serr);
+    const char *argv[] = {"par2", "create", "test21_foo.par2", "--", "@test21_input.txt"};
+    const bool ok = cl.Parse(5, argv);
+    const std::string expected = DiskFile::GetCanonicalPathname("@test21_input.txt");
+    const std::vector<std::string> &extra = cl.GetExtraFiles();
+    if (!ok || extra.size() != 1 || extra[0] != expected) {
+      std::cerr << "test21 @file after --: ok=" << ok << ", extrafiles.size()=" << extra.size()
+                << std::endl;
+      failed = true;
+    }
+  }
+
+  {
+    std::istringstream fake_stdin("test21_decoy.txt\n");
+    std::streambuf *orig_cin = std::cin.rdbuf(fake_stdin.rdbuf());
+    std::ostringstream sout, serr;
+    CommandLine cl(sout, serr);
+    const char *argv[] = {"par2", "create", "test21_foo2.par2", "--", "@"};
+    const bool ok = cl.Parse(5, argv);
+    std::cin.rdbuf(orig_cin);
+
+    const std::string expected = DiskFile::GetCanonicalPathname("@");
+    const std::vector<std::string> &extra = cl.GetExtraFiles();
+    if (!ok || extra.size() != 1 || extra[0] != expected) {
+      std::cerr << "test21 bare @ after --: ok=" << ok << ", extrafiles.size()=" << extra.size()
+                << std::endl;
+      failed = true;
+    }
+  }
+
+  {
+    std::ostringstream sout, serr;
+    CommandLine cl(sout, serr);
+    const char *argv[] = {"par2", "create", "-a", "test21_foo3.par2", "--", "@test21_input.txt"};
+    const bool ok = cl.Parse(6, argv);
+    const std::string expected = DiskFile::GetCanonicalPathname("@test21_input.txt");
+    const std::vector<std::string> &extra = cl.GetExtraFiles();
+    if (!ok || extra.size() != 1 || extra[0] != expected) {
+      std::cerr << "test21 -a with @file after --: ok=" << ok
+                << ", extrafiles.size()=" << extra.size() << std::endl;
+      failed = true;
+    }
+  }
+
+  remove("@test21_input.txt");
+  remove("@");
+  remove("test21_decoy.txt");
+  return failed ? 1 : 0;
+}
+
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
 
@@ -2286,6 +2346,10 @@ int main() {
   }
   if (test20()) {
     std::cerr << "FAILED: test20" << std::endl;
+    return 1;
+  }
+  if (test21()) {
+    std::cerr << "FAILED: test21" << std::endl;
     return 1;
   }
 
