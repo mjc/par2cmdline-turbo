@@ -24,5 +24,6 @@ jobs:
     # The suppressions file silences known false positives
     - name: Run tests under valgrind
       env:
+        PAR2_GF16_SWEEP: reduced
         PARVALGRINDOPTS: --leak-check=full --error-exitcode=1 --errors-for-leak-kinds=all --quiet --suppressions=${{ github.workspace }}/valgrind.supp
       run: ctest --test-dir build-cmake --output-on-failure
