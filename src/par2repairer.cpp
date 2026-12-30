@@ -1199,10 +1199,6 @@ void Par2Repairer::AddPacketFile(PacketFile &file)
     if (file.found.ending == PacketsRead::atend)
       emptypar2files.insert(file.filename);
   }
-  else
-  {
-    packetfiles.insert(file.diskfile);
-  }
 
   if (file.found.ending == PacketsRead::atend)
     cutpar2files.erase(file.filename);
