@@ -3737,6 +3737,43 @@ int testRenameTargetFilesSafety() {
 #endif
 }
 
+// othernamedfiles must not capture another source file's TargetFileName() and
+// move a damaged non-recoverable file into backuplist.
+int testOtherNamedFilesNonRecoverableBackup() {
+#ifdef _WIN32
+  return 0;
+#else
+  TestTempDir tmp("nonrec_backup");
+  if (!tmp.Valid())
+    return 1;
+  const size_t blocksize = 64;
+  const std::string a0 = TestData(blocksize, 51);
+  const std::string b0 = TestData(blocksize, 52);
+  const std::string bad = TestData(blocksize, 53);
+  const std::string par_path = tmp.Join("set.par2");
+  const std::string b_path = tmp.Join("B_nonrec");
+  WriteCustomSet(par_path, blocksize,
+                 {{"B_nonrec", "A_uni", a0, true, true},
+                  {"B_nonrec", "", b0 + a0, false, false}},
+                 {{0u, a0}});
+  WriteTestFile(b_path, bad + a0);
+
+  Par2Verifier verifier(tmp.path);
+  if (verifier.AddPar2File(par_path) != eSuccess)
+    return 1;
+  verifier.Verify();
+  verifier.Repair();
+
+  const std::vector<std::string> backups = verifier.GetBackupFiles();
+  if (!backups.empty() || !DiskFile::FileExists(b_path)) {
+    std::cerr << "non-recoverable target backed up: backups=" << backups.size()
+              << " exists=" << DiskFile::FileExists(b_path) << std::endl;
+    return 1;
+  }
+  return 0;
+#endif
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3914,6 +3951,11 @@ int main() {
 
   if (testRenameTargetFilesSafety()) {
     std::cerr << "FAILED: testRenameTargetFilesSafety" << std::endl;
+    return 1;
+  }
+
+  if (testOtherNamedFilesNonRecoverableBackup()) {
+    std::cerr << "FAILED: testOtherNamedFilesNonRecoverableBackup" << std::endl;
     return 1;
   }
 
