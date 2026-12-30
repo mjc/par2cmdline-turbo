@@ -3833,6 +3833,47 @@ int testNonRecRenameFailedCopied() {
 #endif
 }
 
+// HasRenamableCopy must enforce a path separator boundary on basepath.
+int testHasRenamableCopyBoundary() {
+#ifdef _WIN32
+  return 0;
+#else
+  TestTempDir tmp("copy_boundary");
+  if (!tmp.Valid())
+    return 1;
+  const std::string base = tmp.Join("t_foo");
+  const std::string sibling = tmp.Join("t_foobar");
+  const std::string inside_path = base + "/copy.bin";
+  const std::string outside_path = sibling + "/copy.bin";
+  if (mkdir(base.c_str(), 0755) != 0 || mkdir(sibling.c_str(), 0755) != 0)
+    return 1;
+  WriteTestFile(inside_path, "inside");
+  WriteTestFile(outside_path, "outside");
+
+  DiskFile inside;
+  DiskFile outside;
+  if (!inside.Open(inside_path) || !outside.Open(outside_path))
+    return 1;
+
+  struct Probe : Par2Repairer {
+    bool Check(const std::string &bp, DiskFile *copy) {
+      basepath = bp;
+      Par2RepairerSourceFile sf(0, 0);
+      sf.SetCompleteFile(copy);
+      return HasRenamableCopy(&sf);
+    }
+  } probe;
+
+  if (probe.Check(base, &outside) || !probe.Check(base, &inside) ||
+      probe.Check(base + PATHSEP, &outside) || !probe.Check(base + PATHSEP, &inside) ||
+      probe.Check("", &inside) || probe.Check(base, 0)) {
+    std::cerr << "HasRenamableCopy failed separator boundary check" << std::endl;
+    return 1;
+  }
+  return 0;
+#endif
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -4020,6 +4061,11 @@ int main() {
 
   if (testNonRecRenameFailedCopied()) {
     std::cerr << "FAILED: testNonRecRenameFailedCopied" << std::endl;
+    return 1;
+  }
+
+  if (testHasRenamableCopyBoundary()) {
+    std::cerr << "FAILED: testHasRenamableCopyBoundary" << std::endl;
     return 1;
   }
 
