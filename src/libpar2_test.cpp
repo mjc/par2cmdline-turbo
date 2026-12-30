@@ -3573,6 +3573,24 @@ struct TestTempDir {
 };
 #endif
 
+template <typename Fn>
+static bool RunForkGuarded(Fn fn) {
+  std::cout.flush();
+  std::cerr.flush();
+  const pid_t pid = fork();
+  if (pid < 0)
+    return false;
+  if (pid == 0) {
+    const bool ok = fn();
+    std::cout.flush();
+    std::cerr.flush();
+    _exit(ok ? 0 : 1);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) {}
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 // In-place repair must refuse to open a target file through a symlinked subdir.
 int testInPlaceSymlinkDirEscape() {
 #ifdef _WIN32
@@ -3611,6 +3629,43 @@ int testInPlaceSymlinkDirEscape() {
     return 1;
   }
   return 0;
+#endif
+}
+
+// VerifyInPlaceFile must not dereference a null VerificationPacket when
+// SetDamagedRanges precedes AddPar2File for a file without an IFSC packet.
+int testVerifyInPlaceNullIfsc() {
+#ifdef _WIN32
+  return 0;
+#else
+  TestTempDir tmp("null_ifsc");
+  if (!tmp.Valid())
+    return 1;
+  const size_t blocksize = 512;
+  const std::string d0 = TestData(blocksize, 11);
+  const std::string d1 = TestData(blocksize, 12);
+  const std::string orig = d0 + d1;
+  std::string damaged = orig;
+  damaged[0] = (char)(damaged[0] ^ 0xff);
+  damaged[768] = (char)(damaged[768] ^ 0xff);
+
+  const std::string par_path = tmp.Join("set.par2");
+  WriteCustomSet(par_path, blocksize, {{"f0.bin", "", orig, true, false}},
+                 {{0u, XorBytes(d0, d1)}});
+  WriteTestFile(tmp.Join("f0.bin"), damaged);
+
+  const bool ok = RunForkGuarded([&]() {
+    Par2Verifier verifier(tmp.path);
+    verifier.SetInPlaceRepair(true);
+    verifier.SetThreadCounts(1, 1);
+    if (!verifier.SetDamagedRanges("f0.bin", {{0, 2}, {768, 2}}))
+      return false;
+    if (verifier.AddPar2File(par_path) != eSuccess)
+      return false;
+    verifier.Verify();
+    return verifier.Repair(true) == eSuccess;
+  });
+  return ok ? 0 : 1;
 #endif
 }
 
@@ -3781,6 +3836,11 @@ int main() {
 
   if (testInPlaceSymlinkDirEscape()) {
     std::cerr << "FAILED: testInPlaceSymlinkDirEscape" << std::endl;
+    return 1;
+  }
+
+  if (testVerifyInPlaceNullIfsc()) {
+    std::cerr << "FAILED: testVerifyInPlaceNullIfsc" << std::endl;
     return 1;
   }
 
