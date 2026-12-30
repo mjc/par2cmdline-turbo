@@ -87,10 +87,9 @@ public:
   explicit TempDir(const char *tag) : path()
   {
 #ifdef _WIN32
-    char buf[256];
-    std::snprintf(buf, sizeof(buf), "par1_purge_%s_%d", tag, _getpid());
-    if (_mkdir(buf) == 0)
-      path = buf;
+    const std::string dir = std::string("par1_purge_") + tag + "_" + std::to_string(_getpid());
+    if (_mkdir(dir.c_str()) == 0)
+      path = dir;
 #else
     std::string tmpl = std::string("/tmp/par1_purge_") + tag + "_XXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());

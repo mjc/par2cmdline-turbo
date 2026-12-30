@@ -1400,55 +1400,55 @@ bool Par2Repairer::LoadPacketsFromOtherFiles(std::string filename)
   std::string name;
   DiskFile::SplitFilename(filename, path, name);
 
-  // Trim ".par2" (case-insensitive) off the end of the original name
-  if (!IsPar2Filename(name))
-    return true;
-  name.resize(name.size() - 5);
-
-  // If what is left ends in ".volNNN-NNN" or ".volNNN+NNN" strip that as well
-  std::string::size_type where;
-
-  // Is there another "."
-  if (std::string::npos != (where = name.find_last_of('.')))
+  // Trim ".par2" (case-insensitive) and an optional ".volNNN-NNN" or
+  // ".volNNN+NNN" suffix. Names without ".par2" are searched as bare set
+  // prefixes (e.g. "consumer" matching "consumer.par2").
+  if (IsPar2Filename(name))
   {
-    // What follows the "."
-    std::string tail = name.substr(where+1);
+    name.resize(name.size() - 5);
 
-    // Scan what follows the last "." to see if it matches vol123-456 or vol123+456
-    int n = 0;
-    bool havedigit1 = false;
-    bool havedigit2 = false;
-    std::string::const_iterator p;
-    for (p=tail.begin(); p!=tail.end(); ++p)
+    std::string::size_type where;
+    if (std::string::npos != (where = name.find_last_of('.')))
     {
-      unsigned char ch = static_cast<unsigned char>(*p);
+      // What follows the "."
+      std::string tail = name.substr(where+1);
 
-      if (0 == n)
+      // Scan what follows the last "." to see if it matches vol123-456 or vol123+456
+      int n = 0;
+      bool havedigit1 = false;
+      bool havedigit2 = false;
+      std::string::const_iterator p;
+      for (p=tail.begin(); p!=tail.end(); ++p)
       {
-        if (tolower(ch) == 'v') { n++; } else { break; }
-      }
-      else if (1 == n)
-      {
-        if (tolower(ch) == 'o') { n++; } else { break; }
-      }
-      else if (2 == n)
-      {
-        if (tolower(ch) == 'l') { n++; } else { break; }
-      }
-      else if (3 == n)
-      {
-        if (isdigit(ch)) { havedigit1 = true; } else if (ch == '-' || ch == '+') { n++; } else { break; }
-      }
-      else if (4 == n)
-      {
-        if (isdigit(ch)) { havedigit2 = true; } else { break; }
-      }
-    }
+        unsigned char ch = static_cast<unsigned char>(*p);
 
-    // If we matched then retain only what precedes the "."
-    if (p == tail.end() && n == 4 && havedigit1 && havedigit2)
-    {
-      name = name.substr(0,where);
+        if (0 == n)
+        {
+          if (tolower(ch) == 'v') { n++; } else { break; }
+        }
+        else if (1 == n)
+        {
+          if (tolower(ch) == 'o') { n++; } else { break; }
+        }
+        else if (2 == n)
+        {
+          if (tolower(ch) == 'l') { n++; } else { break; }
+        }
+        else if (3 == n)
+        {
+          if (isdigit(ch)) { havedigit1 = true; } else if (ch == '-' || ch == '+') { n++; } else { break; }
+        }
+        else if (4 == n)
+        {
+          if (isdigit(ch)) { havedigit2 = true; } else { break; }
+        }
+      }
+
+      // If we matched then retain only what precedes the "."
+      if (p == tail.end() && n == 4 && havedigit1 && havedigit2)
+      {
+        name = name.substr(0,where);
+      }
     }
   }
 
