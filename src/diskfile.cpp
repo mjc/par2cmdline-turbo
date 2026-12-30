@@ -1366,7 +1366,16 @@ void DiskFile::SplitFilename(std::string filename, std::string &path, std::strin
 void DiskFile::SplitRelativeFilename(std::string filename, std::string basepath, std::string &name)
 {
   name = filename;
-  name.erase(0, basepath.length());
+  if (HasBasePathPrefix(basepath, filename))
+  {
+    std::string::size_type prefix = basepath.length();
+    if (!IsPathSep(basepath.back()))
+    {
+      while (prefix < name.length() && IsPathSep(name[prefix]))
+        ++prefix;
+    }
+    name.erase(0, prefix);
+  }
 }
 
 #ifdef _WIN32
