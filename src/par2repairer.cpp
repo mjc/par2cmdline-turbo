@@ -2702,7 +2702,7 @@ bool Par2Repairer::ScanDataFile(DiskFile                *diskfile,    // [in]
 
   // How far will we scan the file (1 byte at a time)
   // before skipping ahead looking for the next block
-  u64 scandistance = std::min(skipleaway<<1, blocksize);
+  u64 scandistance = skipleaway > blocksize / 2 ? blocksize : (skipleaway << 1);
 
   // Distance to skip forward if we don't find a block
   u64 scanskip = skipdata ? blocksize - scandistance : 0;
