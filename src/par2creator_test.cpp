@@ -35,6 +35,8 @@
 #include <windows.h>
 #else
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -517,6 +519,109 @@ static bool RunIsolated(const std::function<bool(std::string &)> &fn,
 #endif
 }
 
+// Temporary directory that removes its files when destroyed.
+class TempDir
+{
+public:
+  TempDir() : owns_(false) {}
+  ~TempDir() { Cleanup(); }
+
+  bool Create(std::string &error)
+  {
+#ifdef _WIN32
+    char tempbase[MAX_PATH];
+    const DWORD len = ::GetTempPathA(MAX_PATH, tempbase);
+    if (len == 0 || len >= MAX_PATH)
+    {
+      error = "GetTempPathA failed";
+      return false;
+    }
+    static std::atomic<unsigned int> counter(0);
+    for (int attempt = 0; attempt < 32; ++attempt)
+    {
+      std::ostringstream oss;
+      oss << tempbase << "par2creator_test_" << ::GetCurrentProcessId() << "_" << counter++;
+      const std::string candidate = oss.str();
+      if (::CreateDirectoryA(candidate.c_str(), NULL))
+      {
+        path_ = candidate;
+        owns_ = true;
+        return true;
+      }
+    }
+    error = "CreateDirectoryA failed";
+    return false;
+#else
+    const char *envtmp = std::getenv("TMPDIR");
+    std::string base = (envtmp && envtmp[0] != '\0') ? envtmp : "/tmp";
+    if (!base.empty() && base.back() == '/')
+      base.pop_back();
+    std::string tmpl = base + "/par2creator_test_XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    char *created = ::mkdtemp(buf.data());
+    if (!created)
+    {
+      error = "mkdtemp failed";
+      return false;
+    }
+    path_ = created;
+    owns_ = true;
+    return true;
+#endif
+  }
+
+  const std::string &Path() const { return path_; }
+
+  std::string Join(const std::string &name) const
+  {
+    if (path_.empty())
+      return name;
+    const char last = path_.back();
+    if (last == '/' || last == '\\')
+      return path_ + name;
+    return path_ + PATHSEP + name;
+  }
+
+  std::string BasePathWithSep() const
+  {
+    if (path_.empty())
+      return "";
+    const char last = path_.back();
+    if (last == '/' || last == '\\')
+      return path_;
+    return path_ + PATHSEP;
+  }
+
+  void Disown() { owns_ = false; }
+
+  void Cleanup()
+  {
+    if (!owns_ || path_.empty())
+      return;
+    std::unique_ptr<std::list<std::string> > files = DiskFile::FindFiles(path_, "*", false);
+    if (files)
+    {
+      for (const std::string &f : *files)
+        std::remove(f.c_str());
+    }
+#ifdef _WIN32
+    ::RemoveDirectoryA(path_.c_str());
+#else
+    ::rmdir(path_.c_str());
+#endif
+    owns_ = false;
+    path_.clear();
+  }
+
+private:
+  TempDir(const TempDir &) = delete;
+  TempDir &operator=(const TempDir &) = delete;
+
+  std::string path_;
+  bool owns_;
+};
+
 // AllocateRecoveryBlocks with scVariable and recoveryfilecount >= 32 must be
 // rejected instead of shifting by 32 and hanging.
 int testScVariable32() {
@@ -540,6 +645,53 @@ int testScVariable32() {
   return 0;
 }
 
+// Par2Creator with scVariable, recoveryblockcount=5 and recoveryfilecount=5
+// must not fail with eFileIOError from duplicate set.vol5+0.par2 filenames.
+int testScVariableDuplicateVol() {
+  TempDir dir;
+  std::string err;
+  if (!dir.Create(err))
+  {
+    std::cerr << "testScVariableDuplicateVol: " << err << std::endl;
+    return 1;
+  }
+
+  const std::string src_path = dir.Join("data.bin");
+  WriteTestFile(src_path, 2048);
+  const std::string par_path = dir.Join("set.par2");
+
+  Par2Creator creator(dir.Path());
+  creator.SetSourceFiles({src_path});
+  creator.SetBlockSize(512);
+  creator.SetRecoveryBlockCount(5);
+  creator.SetRecoveryFileScheme(scVariable, 5);
+  creator.SetThreadCounts(1, 1);
+
+  const Result res = creator.Create(par_path);
+  if (res == eInvalidCommandLineArguments)
+    return 0;
+
+  if (res == eSuccess)
+  {
+    Par2Verifier verifier(dir.Path());
+    verifier.SetThreadCounts(1, 1);
+    const Result add_res = verifier.AddPar2File(par_path, true);
+    Par2SetInfo info;
+    if (add_res == eSuccess && verifier.GetSetInfo(&info) && info.recoveryblockcount == 5)
+      return 0;
+    std::cerr << "testScVariableDuplicateVol: invalid set after create, add=" << add_res
+              << " recoveryblockcount=" << info.recoveryblockcount << std::endl;
+    return 1;
+  }
+
+  Par2Error last;
+  std::cerr << "testScVariableDuplicateVol: unexpected result " << res;
+  if (creator.GetLastError(&last))
+    std::cerr << " (" << last.message << ")";
+  std::cerr << std::endl;
+  return 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -558,6 +710,11 @@ int main() {
 
   if (testScVariable32()) {
     std::cerr << "FAILED: testScVariable32" << std::endl;
+    return 1;
+  }
+
+  if (testScVariableDuplicateVol()) {
+    std::cerr << "FAILED: testScVariableDuplicateVol" << std::endl;
     return 1;
   }
 
