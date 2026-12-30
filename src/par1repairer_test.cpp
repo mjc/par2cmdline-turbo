@@ -145,6 +145,82 @@ static MD5Hash Md5(const std::vector<u8> &data)
   return Md5(data.empty() ? 0 : data.data(), data.size());
 }
 
+static MD5Hash Md5_16k(const std::vector<u8> &data)
+{
+  size_t len = data.size() < 16384 ? data.size() : 16384;
+  return Md5(data.empty() ? 0 : data.data(), len);
+}
+
+static std::vector<u8> MakePattern(size_t size, u8 seed)
+{
+  std::vector<u8> data(size);
+  u32 state = 0x2468ace1u ^ (static_cast<u32>(seed) * 2654435761u);
+  for (size_t i = 0; i < size; ++i)
+  {
+    state = state * 1664525u + 1013904223u;
+    data[i] = static_cast<u8>((state >> 24) ^ (i & 0xff));
+  }
+  return data;
+}
+
+static std::string GetCurrentDir(void)
+{
+#ifdef _WIN32
+  wchar_t *wbuf = _wgetcwd(0, 0);
+  if (!wbuf)
+    return std::string();
+  std::string out;
+  const bool ok = utf8::WideToUtf8(wbuf, out);
+  std::free(wbuf);
+  return ok ? out : std::string();
+#else
+  std::vector<char> buf(1024);
+  for (;;)
+  {
+    if (getcwd(buf.data(), buf.size()) != 0)
+      return std::string(buf.data());
+    if (errno != ERANGE || buf.size() >= (1u << 20))
+      return std::string();
+    buf.resize(buf.size() * 2);
+  }
+#endif
+}
+
+static bool SetCurrentDir(const std::string &dir)
+{
+#ifdef _WIN32
+  std::wstring wdir;
+  return utf8::Utf8ToWide(dir, wdir) && _wchdir(wdir.c_str()) == 0;
+#else
+  return chdir(dir.c_str()) == 0;
+#endif
+}
+
+class CwdGuard
+{
+public:
+  explicit CwdGuard(const std::string &target) : saved(GetCurrentDir()), active(false)
+  {
+    if (!saved.empty())
+      active = SetCurrentDir(target);
+  }
+
+  ~CwdGuard(void)
+  {
+    if (active && !saved.empty())
+      (void)SetCurrentDir(saved);
+  }
+
+  CwdGuard(const CwdGuard &) = delete;
+  CwdGuard &operator=(const CwdGuard &) = delete;
+
+  bool Active(void) const { return active; }
+
+private:
+  std::string saved;
+  bool active;
+};
+
 static MD5Hash FillHash(u8 value)
 {
   MD5Hash h;
@@ -259,6 +335,17 @@ static Result RunPar1(const std::string &parpath,
   return par1repair(sout, serr, nlSilent, kMemoryLimit, 1, parpath, extrafiles, dorepair, false, 0, backends);
 }
 
+static Result RunCli(const std::vector<std::string> &args,
+                     std::ostringstream &sout,
+                     std::ostringstream &serr)
+{
+  std::vector<const char *> argv;
+  argv.reserve(args.size());
+  for (const std::string &a : args)
+    argv.push_back(a.c_str());
+  return par2::run(static_cast<int>(argv.size()), argv.data(), sout, serr);
+}
+
 class Par1Accessor : public Par1Repairer
 {
 public:
@@ -352,6 +439,54 @@ static bool test_offset_and_alloc_wrap(void)
   return ok;
 }
 
+// Pair 2: Relative searchpath bypasses diskfilemap dedup for extra files.
+static bool test_relative_searchpath_extra_dedup(void)
+{
+  TempDir dir("reldedup");
+  if (!dir.Valid())
+    return false;
+
+  std::vector<u8> content = MakePattern(128, 1);
+  MD5Hash hashfull = Md5(content);
+  MD5Hash hash16k = Md5_16k(content);
+
+  std::vector<u8> filelist;
+  AppendEntry(filelist, INPARITYVOLUME, content.size(), hashfull, hash16k, Utf16("a.bin"));
+  AppendEntry(filelist, INPARITYVOLUME, content.size(), hashfull, hash16k, Utf16("b.bin"));
+
+  if (!Write(dir.Join("set.par"), BuildPar1(kProgramVersionOther, 0, 2, filelist, 0, 0, {})) ||
+      !Write(dir.Join("a.bin"), content))
+    return false;
+
+  Result r = eLogicError;
+  bool a_exists = false;
+  bool b_exists = false;
+  {
+    CwdGuard cwd(dir.Path());
+    if (!cwd.Active())
+      return false;
+
+    std::ostringstream sout;
+    std::ostringstream serr;
+    r = RunCli({"par2", "repair", "set.par", "a.bin"}, sout, serr);
+    a_exists = DiskFile::FileExists("a.bin");
+    b_exists = DiskFile::FileExists("b.bin");
+  }
+
+  bool ok = true;
+  if (r != eRepairNotPossible)
+  {
+    std::cout << "  repair returned " << r << " (expected " << eRepairNotPossible << ")" << std::endl;
+    ok = false;
+  }
+  if (!a_exists)
+  {
+    std::cout << "  a.bin was renamed away (b.bin exists=" << (b_exists ? "true" : "false") << ")" << std::endl;
+    ok = false;
+  }
+  return ok;
+}
+
 int main(void)
 {
   struct TestCase
@@ -362,6 +497,7 @@ int main(void)
 
   const TestCase tests[] = {
     {"test_offset_and_alloc_wrap", test_offset_and_alloc_wrap},
+    {"test_relative_searchpath_extra_dedup", test_relative_searchpath_extra_dedup},
   };
 
   int failed = 0;
