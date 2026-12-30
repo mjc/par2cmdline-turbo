@@ -958,8 +958,16 @@ bool CommandLine::ReadArgs(int argc, const char * const *argv)
       }
 
       std::string line;
+      bool first_line = true;
       while (std::getline(*input, line))
       {
+        if (first_line)
+        {
+          first_line = false;
+          if (line.compare(0, 3, "\xEF\xBB\xBF") == 0)
+            line.erase(0, 3);
+        }
+
         // 2. Trim whitespace, and skip whitespace-only lines
         size_t first = line.find_first_not_of(" \t\r\n");
         if (first == std::string::npos)
