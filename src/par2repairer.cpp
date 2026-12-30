@@ -1400,23 +1400,13 @@ bool Par2Repairer::LoadPacketsFromOtherFiles(std::string filename)
   std::string name;
   DiskFile::SplitFilename(filename, path, name);
 
-  std::string::size_type where;
-
-  // Trim ".par2" off of the end original name
-
-  // Look for the last "." in the filename
-  while (std::string::npos != (where = name.find_last_of('.')))
-  {
-    // Trim what follows the last .
-    std::string tail = name.substr(where+1);
-    name = name.substr(0,where);
-
-    // Was what followed the last "." "par2"
-    if (0 == stricmp(tail.c_str(), "par2"))
-      break;
-  }
+  // Trim ".par2" (case-insensitive) off the end of the original name
+  if (!IsPar2Filename(name))
+    return true;
+  name.resize(name.size() - 5);
 
   // If what is left ends in ".volNNN-NNN" or ".volNNN+NNN" strip that as well
+  std::string::size_type where;
 
   // Is there another "."
   if (std::string::npos != (where = name.find_last_of('.')))
@@ -1424,12 +1414,14 @@ bool Par2Repairer::LoadPacketsFromOtherFiles(std::string filename)
     // What follows the "."
     std::string tail = name.substr(where+1);
 
-    // Scan what follows the last "." to see of it matches vol123-456 or vol123+456
+    // Scan what follows the last "." to see if it matches vol123-456 or vol123+456
     int n = 0;
+    bool havedigit1 = false;
+    bool havedigit2 = false;
     std::string::const_iterator p;
     for (p=tail.begin(); p!=tail.end(); ++p)
     {
-      char ch = *p;
+      unsigned char ch = static_cast<unsigned char>(*p);
 
       if (0 == n)
       {
@@ -1445,46 +1437,36 @@ bool Par2Repairer::LoadPacketsFromOtherFiles(std::string filename)
       }
       else if (3 == n)
       {
-        if (isdigit(ch)) {} else if (ch == '-' || ch == '+') { n++; } else { break; }
+        if (isdigit(ch)) { havedigit1 = true; } else if (ch == '-' || ch == '+') { n++; } else { break; }
       }
       else if (4 == n)
       {
-        if (isdigit(ch)) {} else { break; }
+        if (isdigit(ch)) { havedigit2 = true; } else { break; }
       }
     }
 
     // If we matched then retain only what precedes the "."
-    if (p == tail.end())
+    if (p == tail.end() && n == 4 && havedigit1 && havedigit2)
     {
       name = name.substr(0,where);
     }
   }
 
-  // Find files called "*.par2" or "name.*.par2"
-
+  // Find files matching "*.par2", "name.par2", or "name.*.par2"
+  // (case-insensitive on the extension)
   {
     const std::set<std::string> known(par2list.begin(), par2list.end());
-    auto listed = [&](const std::string &file) {return known.count(file) != 0;};
+    auto skip = [&](const std::string &file) {return !IsPar2Filename(file) || known.count(file) != 0;};
 
-    std::string wildcard = name.empty() ? "*.par2" : name + ".*.par2";
+    std::string wildcard = name.empty() ? "*" : name + ".*";
     std::unique_ptr< std::list<std::string> > files(
 					DiskFile::FindFiles(path, wildcard, false)
 					);
-    files->remove_if(listed);
+    files->remove_if(skip);
     par2list.splice(par2list.end(), *files);
-
-    std::string wildcardu = name.empty() ? "*.PAR2" : name + ".*.PAR2";
-    std::unique_ptr< std::list<std::string> > filesu(
-					 DiskFile::FindFiles(path, wildcardu, false)
-					 );
-    filesu->remove_if(listed);
-    par2list.splice(par2list.end(), *filesu);
 
     // Load packets from each file that was found
     LoadPacketsFromFiles(std::vector<std::string>(par2list.begin(), par2list.end()));
-
-    // delete files;  Taken care of by unique_ptr<>
-    // delete filesu;
   }
 
   return true;

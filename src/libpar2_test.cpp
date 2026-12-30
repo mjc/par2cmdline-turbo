@@ -717,7 +717,8 @@ int test8() {
     } else if (eSuccess != verifier.AddPar2File("libpar2_test8.vol1+2.par2")
 	       || !verifier.GetSetInfo(&info)) {
       std::cerr << "the volumes beside it could not be read" << std::endl;
-    } else if (loads.count != 3 || info.recoveryblockcount != 3) {
+    } else if (loads.count != 4 || info.recoveryblockcount != 3) {
+      // vol1+2 (alone), vol1+2 (reread), vol0+1, and the main index libpar2_test8.par2
       std::cerr << "asking for the volumes read " << loads.count << " files and "
 		<< info.recoveryblockcount << " recovery blocks" << std::endl;
     } else {
