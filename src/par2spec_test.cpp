@@ -43,6 +43,10 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+
 #include "libpar2internal.h"
 
 using namespace par2;
@@ -555,6 +559,51 @@ void RemoveFiles(const std::vector<std::string> &paths)
   for (const std::string &p : paths)
     RemoveFile(p);
 }
+
+struct TempDirGuard
+{
+  std::string path;
+
+  explicit TempDirGuard(const std::string &p) : path(p)
+  {
+    Clean();
+    DiskFile df;
+    df.CreateParentDirectory(Join(p, ".placeholder"));
+  }
+
+  ~TempDirGuard()
+  {
+    Clean();
+  }
+
+  TempDirGuard(const TempDirGuard &) = delete;
+  TempDirGuard &operator=(const TempDirGuard &) = delete;
+
+  static std::string Join(const std::string &dir, const std::string &name)
+  {
+    return dir + PATHSEP + name;
+  }
+
+  void Clean() const
+  {
+    if (DiskFile::DirectoryExists(path))
+    {
+      std::unique_ptr<std::list<std::string>> files = DiskFile::FindFiles(path, "*", false);
+      if (files)
+      {
+        for (const std::string &f : *files)
+          RemoveFile(f);
+      }
+    }
+#ifdef _WIN32
+    std::wstring wpath;
+    if (utf8::Utf8ToWide(path, wpath))
+      ::RemoveDirectoryW(wpath.c_str());
+#else
+    rmdir(path.c_str());
+#endif
+  }
+};
 
 bool IsKnownPacketType(const TypeBytes &t)
 {
@@ -2470,6 +2519,256 @@ bool TestDirectLoadAlignmentChecks()
   return ok;
 }
 
+// 15. Duplicate File IDs in MainPacket with missing target file must not crash Repair().
+bool TestDuplicateFileIdRepairCrash()
+{
+  const u64 slice_size = 512;
+  TempDirGuard dir("spec_dup_repair_tmp");
+  const std::string src_name = "dup.bin";
+  const std::string par_path = TempDirGuard::Join(dir.path, "dup.par2");
+
+  const std::vector<u8> content = MakeBytes((size_t)slice_size, 1501);
+  Digest dummy{};
+  const FileDescSpec desc = BuildFileDesc(dummy, src_name, content);
+  const std::vector<u8> main_body = BuildMainBody(slice_size, 2, {desc.fileid, desc.fileid});
+  const Digest setid = RefMd5(main_body);
+
+  std::vector<u8> stream;
+  AppendVec(stream, BuildRawPacket(kTypeMain, setid, main_body));
+  AppendVec(stream, BuildFileDesc(setid, src_name, content).packet);
+  AppendVec(stream, BuildIfscPacket(setid, desc.fileid, content, slice_size));
+  AppendVec(stream, BuildRecoveryPacket(setid, 0, MakeBytes((size_t)slice_size, 1502)));
+  AppendVec(stream, BuildRecoveryPacket(setid, 1, MakeBytes((size_t)slice_size, 1503)));
+
+  if (!WriteBinaryFile(par_path, stream))
+  {
+    std::cerr << "failed writing duplicate File ID PAR2 file" << std::endl;
+    return false;
+  }
+
+  auto run_repair = [&]() -> int {
+    Par2Verifier verifier(dir.path);
+    const Result add_res = verifier.AddPar2File(par_path, false);
+    if (add_res != eSuccess)
+      return 0;
+
+    const Result verify_res = verifier.Verify();
+    if (verify_res != eRepairPossible)
+    {
+      std::cerr << "duplicate File ID Verify() returned " << verify_res << std::endl;
+      return 0;
+    }
+
+    const Result repair_res = verifier.Repair();
+    std::cerr << "duplicate File ID Repair() returned " << repair_res << " without crashing" << std::endl;
+    return 0;
+  };
+
+#ifndef _WIN32
+  std::cout.flush();
+  std::cerr.flush();
+  const pid_t pid = fork();
+  if (pid < 0)
+  {
+    std::cerr << "fork() failed in duplicate_fileid_repair_crash" << std::endl;
+    return false;
+  }
+  if (pid == 0)
+  {
+    const int rc = run_repair();
+    std::cout.flush();
+    std::cerr.flush();
+    _exit(rc);
+  }
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0)
+  {
+    if (errno != EINTR)
+    {
+      std::cerr << "waitpid() failed in duplicate_fileid_repair_crash" << std::endl;
+      return false;
+    }
+  }
+
+  if (WIFSIGNALED(status))
+  {
+    std::cerr << "duplicate File ID Repair() crashed with signal " << WTERMSIG(status) << std::endl;
+    return false;
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+  {
+    std::cerr << "duplicate File ID Repair() child exited abnormally (status=" << status << ")" << std::endl;
+    return false;
+  }
+  return true;
+#else
+  return run_repair() == 0;
+#endif
+}
+
+// 16. Missing DescriptionPacket for f0.bin must not cause VerifyFile("f1.bin")
+//     to report eRepairPossible or Repair(false) to write silently corrupted output.
+bool TestMissingDescPacketCorruptsOutput()
+{
+  const u64 slice_size = 512;
+  const size_t file_size = 1024;
+  TempDirGuard dir("spec_missing_desc_tmp");
+  const std::string f0_name = "f0.bin";
+  const std::string f1_name = "f1.bin";
+  const std::string f0_path = TempDirGuard::Join(dir.path, f0_name);
+  const std::string f1_path = TempDirGuard::Join(dir.path, f1_name);
+  const std::string base_path = TempDirGuard::Join(dir.path, "set");
+  const std::string idx_path = base_path + ".par2";
+  const std::string vol_path = base_path + ".vol0+1.par2";
+  const std::string stripped_path = TempDirGuard::Join(dir.path, "stripped.par2");
+
+  // Choose deterministic contents so f0.bin sorts before f1.bin by little-endian File ID.
+  std::vector<u8> f0_data;
+  std::vector<u8> f1_data;
+  Digest f0_id{};
+  bool ordered = false;
+  for (u32 seed = 1600; seed < 1700; ++seed)
+  {
+    std::vector<u8> cand0 = MakeBytes(file_size, seed);
+    std::vector<u8> cand1 = MakeBytes(file_size, seed + 10000);
+    Digest dummy{};
+    const FileDescSpec d0 = BuildFileDesc(dummy, f0_name, cand0);
+    const FileDescSpec d1 = BuildFileDesc(dummy, f1_name, cand1);
+    if (DigestLessLe(d0.fileid, d1.fileid))
+    {
+      f0_data = std::move(cand0);
+      f1_data = std::move(cand1);
+      f0_id = d0.fileid;
+      ordered = true;
+      break;
+    }
+  }
+  if (!ordered)
+  {
+    std::cerr << "failed finding deterministic seeds with f0.bin < f1.bin" << std::endl;
+    return false;
+  }
+
+  if (!WriteBinaryFile(f0_path, f0_data) || !WriteBinaryFile(f1_path, f1_data))
+  {
+    std::cerr << "failed writing source files for missing_desc_packet_corrupts_output" << std::endl;
+    return false;
+  }
+
+  {
+    Par2Creator creator(dir.path);
+    creator.SetSourceFiles({f0_path, f1_path});
+    creator.SetBlockSize(slice_size);
+    creator.SetRecoveryBlockCount(1);
+    creator.SetRecoveryFileScheme(scUniform, 1);
+    if (creator.Create(base_path) != eSuccess)
+    {
+      std::cerr << "failed creating PAR2 set for missing_desc_packet_corrupts_output" << std::endl;
+      return false;
+    }
+  }
+
+  std::vector<u8> idx_bytes;
+  std::vector<u8> vol_bytes;
+  std::vector<ParsedPacket> idx_pkts;
+  std::vector<ParsedPacket> vol_pkts;
+  std::string err;
+  if (!ReadBinaryFile(idx_path, idx_bytes) || !ReadBinaryFile(vol_path, vol_bytes)
+      || !ParseAllPackets(idx_bytes, idx_pkts, err)
+      || !ParseAllPackets(vol_bytes, vol_pkts, err))
+  {
+    std::cerr << "failed parsing generated PAR2 files: " << err << std::endl;
+    return false;
+  }
+
+  std::vector<u8> stripped;
+  bool stripped_f0_desc = false;
+  size_t recv_count = 0;
+  for (const ParsedPacket &p : idx_pkts)
+  {
+    if (p.type == kTypeFileDesc && p.body.size() >= 16
+        && std::memcmp(p.body.data(), f0_id.data(), 16) == 0)
+    {
+      stripped_f0_desc = true;
+      continue;
+    }
+    AppendBytes(stripped, idx_bytes.data() + p.offset, (size_t)p.length);
+  }
+  for (const ParsedPacket &p : vol_pkts)
+  {
+    if (p.type == kTypeRecvSlic)
+    {
+      AppendBytes(stripped, vol_bytes.data() + p.offset, (size_t)p.length);
+      ++recv_count;
+    }
+  }
+
+  if (!stripped_f0_desc || recv_count != 1)
+  {
+    std::cerr << "setup error: stripped_f0_desc=" << (stripped_f0_desc ? "true" : "false")
+              << " recv_count=" << recv_count << std::endl;
+    return false;
+  }
+
+  RemoveFile(idx_path);
+  RemoveFile(vol_path);
+  if (!WriteBinaryFile(stripped_path, stripped))
+  {
+    std::cerr << "failed writing stripped PAR2 file" << std::endl;
+    return false;
+  }
+
+  // Corrupt block 1 (bytes [512, 1024)) of f1.bin.
+  std::vector<u8> damaged = f1_data;
+  damaged[(size_t)slice_size] ^= 0xFFu;
+  if (!WriteBinaryFile(f1_path, damaged))
+  {
+    std::cerr << "failed writing corrupted f1.bin" << std::endl;
+    return false;
+  }
+
+  Par2Verifier verifier(dir.path);
+  const Result add_res = verifier.AddPar2File(stripped_path, false);
+  if (add_res != eSuccess)
+  {
+    std::cerr << "AddPar2File failed unexpectedly for stripped PAR2 set: " << add_res << std::endl;
+    return false;
+  }
+
+  const Result verify_res = verifier.VerifyFile(f1_path);
+  Result repair_res = eSuccess;
+  bool output_matches = false;
+  bool repair_ran = false;
+  if (verify_res == eRepairPossible)
+  {
+    repair_ran = true;
+    repair_res = verifier.Repair(false);
+    std::vector<u8> after;
+    if (ReadBinaryFile(f1_path, after))
+      output_matches = (after == f1_data);
+  }
+
+  if (verify_res == eRepairPossible)
+  {
+    std::cerr << "missing DescriptionPacket for f0.bin: VerifyFile(f1.bin) returned eRepairPossible"
+              << " repair_ran=" << (repair_ran ? "true" : "false")
+              << " repair_res=" << repair_res
+              << " output_matches_original=" << (output_matches ? "true" : "false")
+              << std::endl;
+    return false;
+  }
+
+  if (repair_ran && repair_res == eSuccess && !output_matches)
+  {
+    std::cerr << "missing DescriptionPacket for f0.bin: Repair(false) returned eSuccess with corrupted f1.bin"
+              << std::endl;
+    return false;
+  }
+
+  return true;
+}
+
 } // namespace
 
 int main()
@@ -2494,7 +2793,9 @@ int main()
     {"filename_dotdot_escaping", TestFilenameDotDotEscaping},
     {"description_packet_invalid_names", TestDescriptionPacketInvalidNames},
     {"unicode_filename_packet_nul_bytes", TestUnicodeFilenamePacketNulBytes},
-    {"direct_load_alignment_checks", TestDirectLoadAlignmentChecks}
+    {"direct_load_alignment_checks", TestDirectLoadAlignmentChecks},
+    {"duplicate_fileid_repair_crash", TestDuplicateFileIdRepairCrash},
+    {"missing_desc_packet_corrupts_output", TestMissingDescPacketCorruptsOutput}
   };
 
   int failed = 0;
