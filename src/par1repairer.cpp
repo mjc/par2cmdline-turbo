@@ -327,6 +327,7 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
   parlist.push_back(filename);
 
   bool havevolume = false;
+  bool unsupported = false;
   u32 volumenumber = 0;
 
   // How big is the file
@@ -472,6 +473,14 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
           }
           if (fileentry->status & INPARITYVOLUME)
           {
+            if (sourcefiles.size() >= 255)
+            {
+              delete sourcefile;
+              serr << "PAR 1.0 supports at most 255 source files." << std::endl;
+              unsupported = true;
+              break;
+            }
+
             // Check the file size
             if (newblocksize < fileentry->filesize)
               newblocksize = fileentry->filesize;
@@ -572,7 +581,7 @@ bool Par1Repairer::LoadRecoveryFile(std::string filename)
   assert(success);
   (void)success;
 
-  return true;
+  return !unsupported;
 }
 
 bool Par1Repairer::LoadOtherRecoveryFiles(std::string filename)
