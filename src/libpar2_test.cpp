@@ -3918,6 +3918,40 @@ int testScanDataFileSkipleawayOverflow()
   return ok ? 0 : 1;
 }
 
+int testDataBlockReadPastEof()
+{
+  const std::string path = "libpar2_datablock_eof.bin";
+  WriteTestFile(path, TestData(10, 77));
+
+  DiskFile file(0);
+  if (!file.Open(path, 10))
+  {
+    remove(path.c_str());
+    return 1;
+  }
+
+  DataBlock block;
+  block.SetLocation(&file, 0);
+  block.SetLength(16);
+
+  u8 buf[4];
+  memset(buf, 0xaa, sizeof(buf));
+  const bool read_ok = block.ReadData(12, sizeof(buf), buf);
+  file.Close();
+  remove(path.c_str());
+
+  bool zeroed = true;
+  for (u8 byte : buf)
+    if (byte != 0)
+      zeroed = false;
+
+  if (read_ok && zeroed)
+    return 0;
+
+  std::cerr << "ReadData(12, 4) past EOF: ok=" << read_ok << " zeroed=" << zeroed << std::endl;
+  return 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -4115,6 +4149,11 @@ int main() {
 
   if (testScanDataFileSkipleawayOverflow()) {
     std::cerr << "FAILED: testScanDataFileSkipleawayOverflow" << std::endl;
+    return 1;
+  }
+
+  if (testDataBlockReadPastEof()) {
+    std::cerr << "FAILED: testDataBlockReadPastEof" << std::endl;
     return 1;
   }
 
