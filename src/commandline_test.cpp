@@ -2163,6 +2163,32 @@ int test18() {
   return result;
 }
 
+// Existing non-PAR files containing a dot must be rejected by SetParFilename.
+int test19() {
+  std::ofstream("test19_archive.zip") << "not a par2 file\n";
+  std::ofstream("test19_foo.par2") << "dummy par2 file\n";
+
+  std::ostringstream sout1, serr1;
+  CommandLine cl1(sout1, serr1);
+  const char *argv1[] = {"par2", "verify", "-a", "test19_archive.zip", "test19_foo.par2"};
+  const bool ok1 = cl1.Parse(5, argv1);
+
+  std::ostringstream sout2, serr2;
+  CommandLine cl2(sout2, serr2);
+  const char *argv2[] = {"par2", "verify", "test19_archive.zip", "test19_foo.par2"};
+  const bool ok2 = cl2.Parse(4, argv2);
+
+  remove("test19_archive.zip");
+  remove("test19_foo.par2");
+
+  if (ok1 || ok2) {
+    std::cerr << "test19 expected Parse to reject non-PAR file: -a ok=" << ok1
+              << ", positional ok=" << ok2 << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
 int main() {
   std::cout << "Tests 1 through 4 were moved to libpar2_test." << std::endl;
 
@@ -2222,6 +2248,10 @@ int main() {
   }
   if (test18()) {
     std::cerr << "FAILED: test18" << std::endl;
+    return 1;
+  }
+  if (test19()) {
+    std::cerr << "FAILED: test19" << std::endl;
     return 1;
   }
 
