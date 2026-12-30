@@ -3734,6 +3734,66 @@ int testFindMatchMispairsRenamedFiles()
   return ok ? 0 : 1;
 }
 
+int testFindMatchSameBlocksReclaim()
+{
+  const size_t blocksize = 512;
+  const std::string base = "libpar2_same_reclaim";
+  const std::string fa = base + "_a";
+  const std::string fb = base + "_b";
+  const std::string eb = base + "_extra_b";
+  const std::string par = base + ".par2";
+  const std::string vol = base + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const char *p : {fa.c_str(), fb.c_str(), eb.c_str(), par.c_str(), vol.c_str()})
+      remove(p);
+  };
+  cleanup();
+
+  const std::string z(blocksize, '\0');
+  const std::string file_a = TestData(blocksize, 41) + z + TestData(blocksize, 42);
+  const std::string file_b = TestData(blocksize, 43) + z + TestData(blocksize, 44);
+  const std::string bad_a = z + z + TestData(blocksize, 45);
+  WriteTestFile(fa, file_a);
+  WriteTestFile(fb, file_b);
+
+  bool ok = CreatePar2Set(base, blocksize, {fa, fb}, 1);
+  if (ok)
+  {
+    WriteTestFile(fa, bad_a);
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(1, 1);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify();
+      ok = verifier.GetVerifyResult(&vr) && vr.completefilecount == 1;
+      if (!ok)
+        std::cerr << "single-threaded expected complete=1, got complete="
+                  << vr.completefilecount << " damaged=" << vr.damagedfilecount << std::endl;
+    }
+  }
+  if (ok)
+  {
+    remove(fb.c_str());
+    WriteTestFile(eb, file_b);
+    Par2Verifier verifier("");
+    verifier.SetThreadCounts(4, 4);
+    Par2VerifyResult vr;
+    ok = verifier.AddPar2File(par) == eSuccess;
+    if (ok)
+    {
+      verifier.Verify({eb});
+      ok = verifier.GetVerifyResult(&vr) && vr.renamedfilecount == 1;
+      if (!ok)
+        std::cerr << "4-thread expected renamed=1, got renamed="
+                  << vr.renamedfilecount << " missing=" << vr.missingfilecount << std::endl;
+    }
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3916,6 +3976,11 @@ int main() {
 
   if (testFindMatchMispairsRenamedFiles()) {
     std::cerr << "FAILED: testFindMatchMispairsRenamedFiles" << std::endl;
+    return 1;
+  }
+
+  if (testFindMatchSameBlocksReclaim()) {
+    std::cerr << "FAILED: testFindMatchSameBlocksReclaim" << std::endl;
     return 1;
   }
 
