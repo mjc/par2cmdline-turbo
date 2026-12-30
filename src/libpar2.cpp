@@ -160,6 +160,16 @@ public:
                          [](const Par2RepairerSourceFile *sf) { return sf != 0 && sf->GetVerificationPacket() != 0; });
   }
 
+  // The names the described source files resolve to
+  std::vector<std::string> SourceFileNames(void) const
+  {
+    std::vector<std::string> names;
+    names.reserve(sourcefiles.size());
+    for (const Par2RepairerSourceFile *sf : sourcefiles)
+      names.push_back(sf ? sf->FileName() : std::string());
+    return names;
+  }
+
   // again says that the name has been added before, when finding nothing new
   // is no failure. setchanged reports whether the set the packets describe is
   // now a different shape, which is what makes an earlier scan of the data
@@ -177,6 +187,7 @@ public:
     const u32 blocksbefore = sourceblockcount;
     const size_t filesbefore = DescribedFileCount();
     const size_t verifiablebefore = VerifiableFileCount();
+    const std::vector<std::string> namesbefore = setchanged ? SourceFileNames() : std::vector<std::string>();
 
     // LoadPackets moves on quietly when nothing can be read, but a caller
     // naming one file at a time needs to know whether the name was any use.
@@ -224,13 +235,16 @@ public:
 
     if (setchanged)
       *setchanged = (sourceblockcount != blocksbefore) || (DescribedFileCount() != filesbefore)
-                    || (VerifiableFileCount() != verifiablebefore);
+                    || (VerifiableFileCount() != verifiablebefore) || (SourceFileNames() != namesbefore);
 
     return stopped ? eCancelled : prepared;
   }
 
   // Whether there is a PAR2 file which was not read to its end
   bool HasCutPar2Files(void) const {return !cutpar2files.empty();}
+
+  // Whether the last repair wrote or copied any target file
+  bool WroteFiles(void) const {return !verifylist.empty();}
 
   // What the packets read so far amount to, recorded as Add records it
   Result Prepared(void)
@@ -477,8 +491,34 @@ struct Par2Verifier::State
 // a new one. The PAR2 files that were added are read again.
 void Par2Verifier::Restart(void)
 {
+  struct RestartGuard
+  {
+    Par2Verifier &self;
+    bool finished = false;
+
+    void Finish(void)
+    {
+      if (finished)
+        return;
+      finished = true;
+
+      std::lock_guard<std::mutex> lock(self.state->cancelmutex);
+      self.state->restarting = false;
+
+      if (self.state->cancelled)
+        self.impl->Cancel();
+    }
+
+    ~RestartGuard()
+    {
+      Finish();
+      self.impl->SetObserver(self.state->observer);
+    }
+  };
+
   // A cancel which arrives while the engine is replaced and the PAR2 files
   // are read again is kept for the new one rather than given to either
+  RestartGuard guard{*this};
   {
     std::lock_guard<std::mutex> lock(state->cancelmutex);
     state->restarting = true;
@@ -514,13 +554,7 @@ void Par2Verifier::Restart(void)
   state->repaired = false;
 
   // A cancel reaches the rescan, which stops where it got to
-  {
-    std::lock_guard<std::mutex> lock(state->cancelmutex);
-    state->restarting = false;
-
-    if (state->cancelled)
-      impl->Cancel();
-  }
+  guard.Finish();
 
   const std::set<std::string> rescan = state->scannedfiles;
   state->scannedfiles.clear();
@@ -542,8 +576,6 @@ void Par2Verifier::Restart(void)
     state->scannedfiles = rescan;
     state->verified = false;
   }
-
-  impl->SetObserver(state->observer);
 }
 
 Par2Verifier::Par2Verifier(const std::string &_basepath, Backends _backends)
@@ -726,7 +758,7 @@ try
   if (result != eFileIOError && result != eCancelled)
   {
     if (known != state->par2files.end())
-      known->second = true;
+      known->second = known->second || volumes;
     else
       state->par2files.push_back(std::make_pair(parfilename, volumes));
   }
@@ -971,9 +1003,6 @@ try
     return eRepairNotPossible;
   }
 
-  Par2VerifyResult before;
-  impl->GetVerifyResult(&before);
-
   // A repair forgets every block vouched for
   for (const auto &kb : state->knownblocks)
     impl->SetKnownBlocks(kb.first, std::vector<KnownBlock>());
@@ -987,15 +1016,15 @@ try
 
   const Result result = impl->Rebuild(state->memorylimit, state->nthreads, state->filethreads, verifyafter, state->inplacerepair);
 
-  impl->ForgetDamagedRanges();
-
   // A repair found not possible has written nothing, and keeps the ranges
   if (result == eRepairNotPossible)
     state->damagedranges = std::move(damagedranges);
+  else
+    impl->ForgetDamagedRanges();
 
   // A repair which only renames files writes nothing to read back
   state->readback = result == eSuccess
-                    && (verifyafter || before.damagedfilecount + before.missingfilecount == 0);
+                    && (verifyafter || !impl->WroteFiles());
   TakeLastError(result);
 
   return result;

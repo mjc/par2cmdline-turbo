@@ -3470,6 +3470,406 @@ int testPaddedSlices()
   return ok ? 0 : 1;
 }
 
+// VerifyFile finding the target file complete clears any stale renamedlist
+// entry left by an earlier scan of a copy under another name.
+int testStaleRenamedList()
+{
+  const std::string name = "libpar2_stale_renamed";
+  const std::string target = name + ".data";
+  const std::string copy = name + ".copy";
+  const std::string par = name + ".par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {target, copy, par})
+      remove(f.c_str());
+  };
+  cleanup();
+
+  const std::string data = TestData(4096, 71);
+  WriteTestFile(target, data);
+  WriteTestFile(copy, data);
+  WriteSet(par, {target}, 1);
+  remove(target.c_str());
+
+  Par2Verifier verifier("");
+  bool ok = verifier.AddPar2File(par) == eSuccess;
+  if (ok)
+  {
+    verifier.VerifyFile(copy);
+    WriteTestFile(target, data);
+    verifier.VerifyFile(target);
+    Par2VerifyResult vr{};
+    ok = verifier.GetVerifyResult(&vr)
+         && vr.completefilecount == 1
+         && vr.renamedfilecount == 0
+         && verifier.GetRenamedFiles().empty();
+    if (!ok)
+      std::cerr << "complete=" << vr.completefilecount << " renamed=" << vr.renamedfilecount
+                << " renamedlist=" << verifier.GetRenamedFiles().size() << std::endl;
+  }
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+// Adding a UnicodeFilenamePacket in a later PAR2 file changes the target
+// filename, so Par2Verifier restarts scan state and Repair renames the file.
+int testAddPar2UnicodeRestarts()
+{
+  const std::string name = "libpar2_uni";
+  const std::string ascii = name + "_ascii.bin";
+  const std::string unicode = name + "_caf\xc3\xa9.bin";
+  const std::string p1 = name + "_p1.par2";
+  const std::string p2 = name + "_p2.par2";
+  auto removeUtf8 = [](const std::string &path) {
+#ifdef _WIN32
+    std::wstring wpath;
+    if (utf8::Utf8ToWide(path, wpath))
+      ::DeleteFileW(wpath.c_str());
+#else
+    remove(path.c_str());
+#endif
+  };
+  auto cleanup = [&]() {
+    for (const std::string &f : {ascii, unicode, p1, p2})
+      removeUtf8(f);
+  };
+  cleanup();
+
+  const std::string data = TestData(4096, 23);
+  WriteTestFile(ascii, data);
+  WriteSet(p1, {ascii}, 1);
+
+  const std::vector<char> p1bytes = ReadFile(p1);
+  const std::string setid(p1bytes.begin() + 32, p1bytes.begin() + 48);
+  const std::string fileid = MD5Text(MD5Text(data.substr(0, 16384))
+                                     + LittleEndian(data.size(), 8) + ascii);
+
+  std::string uni = fileid;
+  for (size_t i = 0; i < unicode.size(); ++i)
+  {
+    const unsigned char c = (unsigned char)unicode[i];
+    if (c == 0xc3u && i + 1 < unicode.size() && (unsigned char)unicode[i + 1] == 0xa9u)
+    {
+      uni += LittleEndian(0x00e9u, 2);
+      ++i;
+    }
+    else
+    {
+      uni += LittleEndian(c, 2);
+    }
+  }
+  uni.append((4 - (uni.size() - fileid.size()) % 4) % 4, '\0');
+  const std::string payload = setid + std::string("PAR 2.0\0UniFileN", 16) + uni;
+  WriteTestFile(p2, std::string("PAR2\0PKT", 8) + LittleEndian(32 + payload.size(), 8)
+                    + MD5Text(payload) + payload);
+
+  bool ok = true;
+  // After Verify(), adding p2 invalidates the stale verify result.
+  {
+    Par2Verifier verifier("");
+    Par2VerifyResult vr{};
+    ok = verifier.AddPar2File(p1, false) == eSuccess
+         && verifier.Verify() == eSuccess
+         && verifier.AddPar2File(p2, false) == eSuccess
+         && !verifier.GetVerifyResult(&vr)
+         && verifier.Verify() == eRepairPossible
+         && verifier.Repair() == eSuccess
+         && DiskFile::FileExists(unicode);
+    if (!ok)
+      std::cerr << "Verify()+AddPar2File(unicode) did not restart and rename" << std::endl;
+  }
+
+  // After VerifyFile(), adding p2 restarts and replays the scanned file.
+  if (ok)
+  {
+    removeUtf8(unicode);
+    WriteTestFile(ascii, data);
+    Par2Verifier verifier("");
+    ok = !DiskFile::FileExists(unicode)
+         && verifier.AddPar2File(p1, false) == eSuccess
+         && verifier.VerifyFile(ascii) == eSuccess
+         && verifier.AddPar2File(p2, false) == eSuccess
+         && verifier.Repair() == eSuccess
+         && DiskFile::FileExists(unicode);
+    if (!ok)
+      std::cerr << "VerifyFile()+AddPar2File(unicode) did not restart and replay" << std::endl;
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+// Re-adding a known PAR2 file with volumes=false while another file is cut
+// must not latch known->second so a later AddPar2File(par, true) loads volumes.
+int testVolumesFlagLatch()
+{
+  const std::string name = "libpar2_vol_latch";
+  const std::string data = name + ".data";
+  const std::string other = name + ".other";
+  const std::string setpar = name + ".par2";
+  const std::string volpar = name + ".vol0+1.par2";
+  const std::string otherpar = name + "_other.par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {data, other, setpar, volpar, otherpar})
+      remove(f.c_str());
+  };
+  cleanup();
+
+  WriteTestFile(data, TestData(4096, 37));
+  WriteTestFile(other, TestData(512, 91));
+  WriteSet(otherpar, {other}, 0);
+
+  Par2Creator creator("");
+  creator.SetSourceFiles({data});
+  creator.SetBlockSize(4096);
+  creator.SetRecoveryBlockCount(1);
+  creator.SetRecoveryFileScheme(scUniform, 1);
+
+  Par2Verifier verifier("");
+  Par2SetInfo info{};
+  bool ok = creator.Create(setpar) == eSuccess
+            && verifier.AddPar2File(setpar, false) == eSuccess;
+  if (ok)
+  {
+    verifier.Cancel();
+    ok = verifier.AddPar2File(otherpar, false) == eCancelled;
+    verifier.ClearCancel();
+  }
+  if (ok)
+  {
+    ok = verifier.AddPar2File(setpar, false) == eSuccess
+         && verifier.AddPar2File(otherpar, false) == eSuccess
+         && verifier.AddPar2File(setpar, true) == eSuccess
+         && verifier.GetSetInfo(&info)
+         && info.recoveryblockcount == 1;
+    if (!ok)
+      std::cerr << "recoveryblockcount=" << info.recoveryblockcount << ", expected 1" << std::endl;
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+// Copying a complete file from outside basepath with Repair(false) does not
+// read it back, so GetFoundBlocks must return false.
+int testOutsideCopyReadback()
+{
+  const std::string inside = "libpar2_copy_readback_a";
+  const std::string outside = "libpar2_copy_readback_b";
+  const std::string datafile = inside + PATHSEP "file.data";
+  const std::string copy = outside + PATHSEP "copy.data";
+  const std::string par = inside + PATHSEP "file.par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {datafile, copy, par})
+      remove(f.c_str());
+    RemoveTestDirectory(inside);
+    RemoveTestDirectory(outside);
+  };
+  cleanup();
+
+  DiskFile dirs(0);
+  dirs.CreateParentDirectory(datafile);
+  dirs.CreateParentDirectory(copy);
+
+  const std::string data = TestData(8192, 41);
+  WriteTestFile(datafile, data);
+  Par2Creator creator(inside);
+  creator.SetSourceFiles({datafile});
+  creator.SetBlockSize(4096);
+  creator.SetRecoveryBlockCount(1);
+  bool ok = creator.Create(par) == eSuccess;
+  remove(datafile.c_str());
+  remove((inside + PATHSEP "file.vol0+1.par2").c_str());
+  WriteTestFile(copy, data);
+
+  for (bool verifyafter : {false, true})
+  {
+    if (!ok)
+      break;
+    remove(datafile.c_str());
+    Par2Verifier verifier(inside);
+    std::vector<bool> blocks;
+    ok = verifier.AddPar2File(par, false) == eSuccess
+         && verifier.Verify({copy}) == eRepairPossible
+         && verifier.Repair(verifyafter) == eSuccess
+         && DiskFile::FileExists(datafile);
+    if (!ok)
+    {
+      std::cerr << "verifyafter=" << verifyafter << " setup/repair failed" << std::endl;
+      break;
+    }
+
+    const bool got = verifier.GetFoundBlocks("file.data", &blocks);
+    if (got != verifyafter || (verifyafter && blocks != std::vector<bool>{true, true}))
+    {
+      std::cerr << "verifyafter=" << verifyafter << " GetFoundBlocks=" << got << std::endl;
+      ok = false;
+      break;
+    }
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+// Refusing in-place repair with eRepairNotPossible must keep impl and state
+// damaged ranges in sync so GetVerifyResult matches GetDamagedRanges.
+int testDoRepairDamagedRangesSync()
+{
+  RangedSet set("libpar2_dr_sync");
+  if (set.created != eSuccess)
+    return 1;
+
+  const std::vector<Par2ByteRange> ranges = {{0, 2}, {4096 + 512, 2}};
+  set.Damage(ranges);
+  const std::string linkpath = set.datafile + ".link";
+  remove(linkpath.c_str());
+#ifdef _WIN32
+  std::wstring wsrc, wdst;
+  const bool linked = utf8::Utf8ToWide(set.datafile, wsrc)
+                      && utf8::Utf8ToWide(linkpath, wdst)
+                      && ::CreateHardLinkW(wdst.c_str(), wsrc.c_str(), nullptr) != 0;
+#else
+  const bool linked = ::link(set.datafile.c_str(), linkpath.c_str()) == 0;
+#endif
+  if (!linked)
+    return 1;
+
+  Par2Verifier verifier("");
+  verifier.SetInPlaceRepair(true);
+  Par2VerifyResult before{}, after{};
+  bool ok = verifier.SetDamagedRanges(set.datafile, ranges)
+            && set.Add(verifier, 1) == eSuccess
+            && verifier.Verify() == eRepairPossible
+            && verifier.GetVerifyResult(&before)
+            && before.recoveryblocksneeded == 1
+            && verifier.Repair() == eRepairNotPossible
+            && verifier.GetDamagedRanges().size() == 1
+            && verifier.GetVerifyResult(&after)
+            && after.recoveryblocksneeded == before.recoveryblocksneeded;
+  if (!ok)
+    std::cerr << "needed_before=" << before.recoveryblocksneeded
+              << " needed_after=" << after.recoveryblocksneeded
+              << " ranges=" << verifier.GetDamagedRanges().size() << std::endl;
+
+  remove(linkpath.c_str());
+  return ok ? 0 : 1;
+}
+
+// If impl->Add throws std::bad_alloc inside Par2Verifier::Restart(),
+// state->restarting must reset so Cancel() forwards and the observer must be
+// restored on impl.
+int testRestartBadAlloc()
+{
+  const std::string name = "libpar2_restart_oom";
+  const std::string datafile = name + ".data";
+  const std::string setpar = name + ".par2";
+  const std::string volpar = name + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {datafile, setpar, volpar})
+      remove(f.c_str());
+  };
+  cleanup();
+
+  WriteTestFile(datafile, TestData(4096, 67));
+  Par2Creator creator("");
+  creator.SetSourceFiles({datafile});
+  creator.SetBlockSize(4096);
+  creator.SetRecoveryBlockCount(1);
+  creator.SetRecoveryFileScheme(scUniform, 1);
+  if (creator.Create(setpar) != eSuccess)
+  {
+    cleanup();
+    return 1;
+  }
+
+  std::atomic<bool> arm(false);
+  std::atomic<bool> threw(false);
+  struct Observer : public Par2Observer
+  {
+    std::atomic<bool> &arm;
+    int filedone = 0;
+    explicit Observer(std::atomic<bool> &a) : arm(a) {}
+    void OnSetInfo(const Par2SetInfo &) override { arm.store(true); }
+    void OnFileDone(Phase, const Par2FileResult &) override { ++filedone; }
+  } observer(arm);
+
+  Backends backends;
+  backends.md5stream = [&arm, &threw]() -> std::unique_ptr<MD5Stream> {
+    bool expected = false;
+    if (arm.load() && threw.compare_exchange_strong(expected, true))
+      throw std::bad_alloc();
+    return nullptr;
+  };
+
+  Par2Verifier verifier("", backends);
+  verifier.SetObserver(&observer);
+
+  bool ok = verifier.VerifyFile(datafile) == eInsufficientCriticalData
+            && verifier.AddPar2File(setpar, false) == eMemoryError
+            && threw.load();
+  if (ok)
+  {
+    verifier.Cancel();
+    const Result after_cancel = verifier.AddPar2File(volpar, false);
+    verifier.ClearCancel();
+    const int before_done = observer.filedone;
+    const Result after_clear = verifier.AddPar2File(volpar, false);
+    ok = after_cancel == eCancelled
+         && after_clear == eSuccess
+         && observer.filedone > before_done;
+    if (!ok)
+      std::cerr << "after_cancel=" << after_cancel << " after_clear=" << after_clear
+                << " filedone_delta=" << (observer.filedone - before_done) << std::endl;
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
+// Calling AddPar2File on an already-scanned data file containing zero PAR2
+// packets must not poison packetfiles and block later VerifyFile or Verify.
+int testAddPacketFilePoisonsDataFile()
+{
+  const std::string name = "libpar2_poison_data";
+  const std::string datafile = name + ".data";
+  const std::string setpar = name + ".par2";
+  const std::string volpar = name + ".vol0+1.par2";
+  auto cleanup = [&]() {
+    for (const std::string &f : {datafile, setpar, volpar})
+      remove(f.c_str());
+  };
+  cleanup();
+
+  std::string data = TestData(8192, 55);
+  WriteTestFile(datafile, data);
+  Par2Creator creator("");
+  creator.SetSourceFiles({datafile});
+  creator.SetBlockSize(4096);
+  creator.SetRecoveryBlockCount(1);
+  creator.SetRecoveryFileScheme(scUniform, 1);
+
+  Par2Verifier verifier("");
+  bool ok = creator.Create(setpar) == eSuccess
+            && verifier.AddPar2File(setpar, true) == eSuccess
+            && verifier.VerifyFile(datafile) == eSuccess;
+  if (ok)
+  {
+    verifier.AddPar2File(datafile, false);
+    data[0] = (char)(data[0] ^ 0xff);
+    WriteTestFile(datafile, data);
+
+    const Result vf = verifier.VerifyFile(datafile);
+    const Result ver = verifier.Verify();
+    ok = vf == eRepairPossible && ver == eRepairPossible;
+    if (!ok)
+      std::cerr << "VerifyFile=" << vf << " Verify=" << ver
+                << ", expected " << eRepairPossible << std::endl;
+  }
+
+  cleanup();
+  return ok ? 0 : 1;
+}
+
 int main() {
   if (test1()) {
     std::cerr << "FAILED: test1" << std::endl;
@@ -3632,6 +4032,41 @@ int main() {
 
   if (testPaddedSlices()) {
     std::cerr << "FAILED: testPaddedSlices" << std::endl;
+    return 1;
+  }
+
+  if (testStaleRenamedList()) {
+    std::cerr << "FAILED: testStaleRenamedList" << std::endl;
+    return 1;
+  }
+
+  if (testAddPar2UnicodeRestarts()) {
+    std::cerr << "FAILED: testAddPar2UnicodeRestarts" << std::endl;
+    return 1;
+  }
+
+  if (testVolumesFlagLatch()) {
+    std::cerr << "FAILED: testVolumesFlagLatch" << std::endl;
+    return 1;
+  }
+
+  if (testOutsideCopyReadback()) {
+    std::cerr << "FAILED: testOutsideCopyReadback" << std::endl;
+    return 1;
+  }
+
+  if (testDoRepairDamagedRangesSync()) {
+    std::cerr << "FAILED: testDoRepairDamagedRangesSync" << std::endl;
+    return 1;
+  }
+
+  if (testRestartBadAlloc()) {
+    std::cerr << "FAILED: testRestartBadAlloc" << std::endl;
+    return 1;
+  }
+
+  if (testAddPacketFilePoisonsDataFile()) {
+    std::cerr << "FAILED: testAddPacketFilePoisonsDataFile" << std::endl;
     return 1;
   }
 

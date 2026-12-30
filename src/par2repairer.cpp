@@ -307,6 +307,8 @@ Result Par2Repairer::ScanFile(const std::string &filename, const std::string &ba
   {
     if (0 == sourcefile->GetCompleteFile())
       sourcefile->SetCompleteFile(copy);
+    else if (sourcefile->GetCompleteFile() == diskfile)
+      renamedlist.erase(sourcefile->TargetFileName());
 
     auto block = sourcefile->SourceBlocks();
     for (size_t i = 0; i < heldelsewhere.size(); ++i, ++block)
@@ -1196,10 +1198,6 @@ void Par2Repairer::AddPacketFile(PacketFile &file)
     // Remembered by name only
     if (file.found.ending == PacketsRead::atend)
       emptypar2files.insert(file.filename);
-  }
-  else
-  {
-    packetfiles.insert(file.diskfile);
   }
 
   if (file.found.ending == PacketsRead::atend)
@@ -3884,6 +3882,15 @@ bool Par2Repairer::DeleteIncompleteTargetFiles(void)
 
     if (restored)
     {
+      for (Par2RepairerSourceFile *sourcefile : sourcefiles)
+      {
+        if (sourcefile && !sourcefile->GetTargetExists() && sourcefile->TargetFileName() == original->second)
+        {
+          sourcefile->SetTargetFile(backup);
+          sourcefile->SetTargetExists(true);
+        }
+      }
+
       backupnames.erase(original);
       backuplist.erase(backuplist.begin() + i);
     }
