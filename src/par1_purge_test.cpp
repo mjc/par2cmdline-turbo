@@ -333,6 +333,66 @@ static bool test_par1_corrupt_verify_purge(void)
   return ok;
 }
 
+// Pair 3: verify -p only purges PAR2 files that contributed packets
+// (packetsfound > 0), preserving unrelated foreign-setid files.
+static bool test_par2_purge_preserves_foreign_set(void)
+{
+  TempDir dir("foreign");
+  if (!dir.Valid())
+  {
+    std::cout << "  failed to create temp dir" << std::endl;
+    return false;
+  }
+
+  auto make_set = [&](const std::string &data_name, u8 fill, const std::string &par_name) -> bool
+  {
+    const std::string data_path = dir.Join(data_name);
+    const std::vector<u8> data(2048, fill);
+    if (!WriteBytes(data_path, data))
+      return false;
+
+    Par2Creator creator(dir.Path());
+    std::vector<std::string> sources = {data_path};
+    creator.SetSourceFiles(sources);
+    creator.SetBlockSize(512);
+    creator.SetRecoveryBlockCount(1);
+    creator.SetRecoveryFileScheme(scUniform, 1);
+    return creator.Create(dir.Join(par_name)) == eSuccess;
+  };
+
+  const std::string archive = dir.Join("archive.par2");
+  const std::string archive_other = dir.Join("archive.other.par2");
+  if (!make_set("f1.bin", 0x11, "archive.par2") ||
+      !make_set("f2.bin", 0x22, "archive.other.par2"))
+  {
+    std::cout << "  failed to create PAR2 test sets" << std::endl;
+    return false;
+  }
+
+  std::ostringstream sout;
+  std::ostringstream serr;
+  const char *argv[] = {"par2", "verify", "-p", archive.c_str()};
+  const Result rc = run(4, argv, sout, serr);
+
+  bool ok = true;
+  if (rc != eSuccess)
+  {
+    std::cout << "  verify returned " << static_cast<int>(rc) << " (expected eSuccess)" << std::endl;
+    ok = false;
+  }
+  if (DiskFile::FileExists(archive))
+  {
+    std::cout << "  archive.par2 was not purged" << std::endl;
+    ok = false;
+  }
+  if (!DiskFile::FileExists(archive_other))
+  {
+    std::cout << "  foreign archive.other.par2 was purged" << std::endl;
+    ok = false;
+  }
+  return ok;
+}
+
 int main(void)
 {
   bool all_ok = true;
@@ -355,6 +415,16 @@ int main(void)
   else
   {
     std::cout << "PASS test_par1_corrupt_verify_purge" << std::endl;
+  }
+
+  if (!test_par2_purge_preserves_foreign_set())
+  {
+    std::cout << "FAIL test_par2_purge_preserves_foreign_set" << std::endl;
+    all_ok = false;
+  }
+  else
+  {
+    std::cout << "PASS test_par2_purge_preserves_foreign_set" << std::endl;
   }
 
   return all_ok ? 0 : 1;
